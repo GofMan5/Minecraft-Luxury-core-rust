@@ -1,0 +1,351 @@
+int	[]	err Expected integer at position 0: <--[HERE] @0
+long	[]	err Expected long at position 0: <--[HERE] @0
+double	[]	err Expected double at position 0: <--[HERE] @0
+float	[]	err Expected float at position 0: <--[HERE] @0
+bool	[]	err Expected bool at position 0: <--[HERE] @0
+quoted	[]	ok [] @0
+unquoted	[]	ok [] @0
+string	[]	ok [] @0
+ws_int	[]	err Expected integer at position 0: <--[HERE] @0
+int	[0]	ok 0 @1
+long	[0]	ok 0 @1
+double	[0]	ok 0000000000000000 @1
+float	[0]	ok 00000000 @1
+bool	[0]	err Invalid bool, expected true or false but found '0' at position 0: <--[HERE] @0
+quoted	[0]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[0]	ok [0] @1
+string	[0]	ok [0] @1
+ws_int	[0]	ok 0 @1
+int	[123]	ok 123 @3
+long	[123]	ok 123 @3
+double	[123]	ok 405ec00000000000 @3
+float	[123]	ok 42f60000 @3
+bool	[123]	err Invalid bool, expected true or false but found '123' at position 0: <--[HERE] @0
+quoted	[123]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[123]	ok [123] @3
+string	[123]	ok [123] @3
+ws_int	[123]	ok 123 @3
+int	[-123]	ok -123 @4
+long	[-123]	ok -123 @4
+double	[-123]	ok c05ec00000000000 @4
+float	[-123]	ok c2f60000 @4
+bool	[-123]	err Invalid bool, expected true or false but found '-123' at position 0: <--[HERE] @0
+quoted	[-123]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[-123]	ok [-123] @4
+string	[-123]	ok [-123] @4
+ws_int	[-123]	ok -123 @4
+int	[2147483647]	ok 2147483647 @10
+long	[2147483647]	ok 2147483647 @10
+double	[2147483647]	ok 41dfffffffc00000 @10
+float	[2147483647]	ok 4f000000 @10
+bool	[2147483647]	err Invalid bool, expected true or false but found '2147483647' at position 0: <--[HERE] @0
+quoted	[2147483647]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[2147483647]	ok [2147483647] @10
+string	[2147483647]	ok [2147483647] @10
+ws_int	[2147483647]	ok 2147483647 @10
+int	[2147483648]	err Invalid integer '2147483648' at position 0: <--[HERE] @0
+long	[2147483648]	ok 2147483648 @10
+double	[2147483648]	ok 41e0000000000000 @10
+float	[2147483648]	ok 4f000000 @10
+bool	[2147483648]	err Invalid bool, expected true or false but found '2147483648' at position 0: <--[HERE] @0
+quoted	[2147483648]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[2147483648]	ok [2147483648] @10
+string	[2147483648]	ok [2147483648] @10
+ws_int	[2147483648]	err Invalid integer '2147483648' at position 0: <--[HERE] @0
+int	[-2147483648]	ok -2147483648 @11
+long	[-2147483648]	ok -2147483648 @11
+double	[-2147483648]	ok c1e0000000000000 @11
+float	[-2147483648]	ok cf000000 @11
+bool	[-2147483648]	err Invalid bool, expected true or false but found '-2147483648' at position 0: <--[HERE] @0
+quoted	[-2147483648]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[-2147483648]	ok [-2147483648] @11
+string	[-2147483648]	ok [-2147483648] @11
+ws_int	[-2147483648]	ok -2147483648 @11
+int	[-]	err Invalid integer '-' at position 0: <--[HERE] @0
+long	[-]	err Invalid long '-' at position 0: <--[HERE] @0
+double	[-]	err Invalid double '-' at position 0: <--[HERE] @0
+float	[-]	err Invalid float '-' at position 0: <--[HERE] @0
+bool	[-]	err Invalid bool, expected true or false but found '-' at position 0: <--[HERE] @0
+quoted	[-]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[-]	ok [-] @1
+string	[-]	ok [-] @1
+ws_int	[-]	err Invalid integer '-' at position 0: <--[HERE] @0
+int	[.]	err Invalid integer '.' at position 0: <--[HERE] @0
+long	[.]	err Invalid long '.' at position 0: <--[HERE] @0
+double	[.]	err Invalid double '.' at position 0: <--[HERE] @0
+float	[.]	err Invalid float '.' at position 0: <--[HERE] @0
+bool	[.]	err Invalid bool, expected true or false but found '.' at position 0: <--[HERE] @0
+quoted	[.]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[.]	ok [.] @1
+string	[.]	ok [.] @1
+ws_int	[.]	err Invalid integer '.' at position 0: <--[HERE] @0
+int	[1.]	err Invalid integer '1.' at position 0: <--[HERE] @0
+long	[1.]	err Invalid long '1.' at position 0: <--[HERE] @0
+double	[1.]	ok 3ff0000000000000 @2
+float	[1.]	ok 3f800000 @2
+bool	[1.]	err Invalid bool, expected true or false but found '1.' at position 0: <--[HERE] @0
+quoted	[1.]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[1.]	ok [1.] @2
+string	[1.]	ok [1.] @2
+ws_int	[1.]	err Invalid integer '1.' at position 0: <--[HERE] @0
+int	[.5]	err Invalid integer '.5' at position 0: <--[HERE] @0
+long	[.5]	err Invalid long '.5' at position 0: <--[HERE] @0
+double	[.5]	ok 3fe0000000000000 @2
+float	[.5]	ok 3f000000 @2
+bool	[.5]	err Invalid bool, expected true or false but found '.5' at position 0: <--[HERE] @0
+quoted	[.5]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[.5]	ok [.5] @2
+string	[.5]	ok [.5] @2
+ws_int	[.5]	err Invalid integer '.5' at position 0: <--[HERE] @0
+int	[-.5]	err Invalid integer '-.5' at position 0: <--[HERE] @0
+long	[-.5]	err Invalid long '-.5' at position 0: <--[HERE] @0
+double	[-.5]	ok bfe0000000000000 @3
+float	[-.5]	ok bf000000 @3
+bool	[-.5]	err Invalid bool, expected true or false but found '-.5' at position 0: <--[HERE] @0
+quoted	[-.5]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[-.5]	ok [-.5] @3
+string	[-.5]	ok [-.5] @3
+ws_int	[-.5]	err Invalid integer '-.5' at position 0: <--[HERE] @0
+int	[1.2.3]	err Invalid integer '1.2.3' at position 0: <--[HERE] @0
+long	[1.2.3]	err Invalid long '1.2.3' at position 0: <--[HERE] @0
+double	[1.2.3]	err Invalid double '1.2.3' at position 0: <--[HERE] @0
+float	[1.2.3]	err Invalid float '1.2.3' at position 0: <--[HERE] @0
+bool	[1.2.3]	err Invalid bool, expected true or false but found '1.2.3' at position 0: <--[HERE] @0
+quoted	[1.2.3]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[1.2.3]	ok [1.2.3] @5
+string	[1.2.3]	ok [1.2.3] @5
+ws_int	[1.2.3]	err Invalid integer '1.2.3' at position 0: <--[HERE] @0
+int	[12abc]	ok 12 @2
+long	[12abc]	ok 12 @2
+double	[12abc]	ok 4028000000000000 @2
+float	[12abc]	ok 41400000 @2
+bool	[12abc]	err Invalid bool, expected true or false but found '12abc' at position 0: <--[HERE] @0
+quoted	[12abc]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[12abc]	ok [12abc] @5
+string	[12abc]	ok [12abc] @5
+ws_int	[12abc]	ok 12 @2
+int	[1-2]	err Invalid integer '1-2' at position 0: <--[HERE] @0
+long	[1-2]	err Invalid long '1-2' at position 0: <--[HERE] @0
+double	[1-2]	err Invalid double '1-2' at position 0: <--[HERE] @0
+float	[1-2]	err Invalid float '1-2' at position 0: <--[HERE] @0
+bool	[1-2]	err Invalid bool, expected true or false but found '1-2' at position 0: <--[HERE] @0
+quoted	[1-2]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[1-2]	ok [1-2] @3
+string	[1-2]	ok [1-2] @3
+ws_int	[1-2]	err Invalid integer '1-2' at position 0: <--[HERE] @0
+int	[9223372036854775807]	err Invalid integer '9223372036854775807' at position 0: <--[HERE] @0
+long	[9223372036854775807]	ok 9223372036854775807 @19
+double	[9223372036854775807]	ok 43e0000000000000 @19
+float	[9223372036854775807]	ok 5f000000 @19
+bool	[9223372036854775807]	err Invalid bool, expected true or false but found '9223372036854775807' at position 0: <--[HERE] @0
+quoted	[9223372036854775807]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[9223372036854775807]	ok [9223372036854775807] @19
+string	[9223372036854775807]	ok [9223372036854775807] @19
+ws_int	[9223372036854775807]	err Invalid integer '9223372036854775807' at position 0: <--[HERE] @0
+int	[9223372036854775808]	err Invalid integer '9223372036854775808' at position 0: <--[HERE] @0
+long	[9223372036854775808]	err Invalid long '9223372036854775808' at position 0: <--[HERE] @0
+double	[9223372036854775808]	ok 43e0000000000000 @19
+float	[9223372036854775808]	ok 5f000000 @19
+bool	[9223372036854775808]	err Invalid bool, expected true or false but found '9223372036854775808' at position 0: <--[HERE] @0
+quoted	[9223372036854775808]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[9223372036854775808]	ok [9223372036854775808] @19
+string	[9223372036854775808]	ok [9223372036854775808] @19
+ws_int	[9223372036854775808]	err Invalid integer '9223372036854775808' at position 0: <--[HERE] @0
+int	[1e5]	ok 1 @1
+long	[1e5]	ok 1 @1
+double	[1e5]	ok 3ff0000000000000 @1
+float	[1e5]	ok 3f800000 @1
+bool	[1e5]	err Invalid bool, expected true or false but found '1e5' at position 0: <--[HERE] @0
+quoted	[1e5]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[1e5]	ok [1e5] @3
+string	[1e5]	ok [1e5] @3
+ws_int	[1e5]	ok 1 @1
+int	[0.1]	err Invalid integer '0.1' at position 0: <--[HERE] @0
+long	[0.1]	err Invalid long '0.1' at position 0: <--[HERE] @0
+double	[0.1]	ok 3fb999999999999a @3
+float	[0.1]	ok 3dcccccd @3
+bool	[0.1]	err Invalid bool, expected true or false but found '0.1' at position 0: <--[HERE] @0
+quoted	[0.1]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[0.1]	ok [0.1] @3
+string	[0.1]	ok [0.1] @3
+ws_int	[0.1]	err Invalid integer '0.1' at position 0: <--[HERE] @0
+int	[340282350000000000000000000000000000000.0]	err Invalid integer '340282350000000000000000000000000000000.0' at position 0: <--[HERE] @0
+long	[340282350000000000000000000000000000000.0]	err Invalid long '340282350000000000000000000000000000000.0' at position 0: <--[HERE] @0
+double	[340282350000000000000000000000000000000.0]	ok 47efffffe54daff8 @41
+float	[340282350000000000000000000000000000000.0]	ok 7f7fffff @41
+bool	[340282350000000000000000000000000000000.0]	err Invalid bool, expected true or false but found '340282350000000000000000000000000000000.0' at position 0: <--[HERE] @0
+quoted	[340282350000000000000000000000000000000.0]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[340282350000000000000000000000000000000.0]	ok [340282350000000000000000000000000000000.0] @41
+string	[340282350000000000000000000000000000000.0]	ok [340282350000000000000000000000000000000.0] @41
+ws_int	[340282350000000000000000000000000000000.0]	err Invalid integer '340282350000000000000000000000000000000.0' at position 0: <--[HERE] @0
+int	[10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]	err Invalid integer '10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000' at position 0: <--[HERE] @0
+long	[10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]	err Invalid long '10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000' at position 0: <--[HERE] @0
+double	[10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]	ok 7ff0000000000000 @401
+float	[10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]	ok 7f800000 @401
+bool	[10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]	err Invalid bool, expected true or false but found '10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000' at position 0: <--[HERE] @0
+quoted	[10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]	ok [10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000] @401
+string	[10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]	ok [10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000] @401
+ws_int	[10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]	err Invalid integer '10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000' at position 0: <--[HERE] @0
+int	[true]	err Expected integer at position 0: <--[HERE] @0
+long	[true]	err Expected long at position 0: <--[HERE] @0
+double	[true]	err Expected double at position 0: <--[HERE] @0
+float	[true]	err Expected float at position 0: <--[HERE] @0
+bool	[true]	ok true @4
+quoted	[true]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[true]	ok [true] @4
+string	[true]	ok [true] @4
+ws_int	[true]	err Expected integer at position 0: <--[HERE] @0
+int	[false]	err Expected integer at position 0: <--[HERE] @0
+long	[false]	err Expected long at position 0: <--[HERE] @0
+double	[false]	err Expected double at position 0: <--[HERE] @0
+float	[false]	err Expected float at position 0: <--[HERE] @0
+bool	[false]	ok false @5
+quoted	[false]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[false]	ok [false] @5
+string	[false]	ok [false] @5
+ws_int	[false]	err Expected integer at position 0: <--[HERE] @0
+int	[TRUE]	err Expected integer at position 0: <--[HERE] @0
+long	[TRUE]	err Expected long at position 0: <--[HERE] @0
+double	[TRUE]	err Expected double at position 0: <--[HERE] @0
+float	[TRUE]	err Expected float at position 0: <--[HERE] @0
+bool	[TRUE]	err Invalid bool, expected true or false but found 'TRUE' at position 0: <--[HERE] @0
+quoted	[TRUE]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[TRUE]	ok [TRUE] @4
+string	[TRUE]	ok [TRUE] @4
+ws_int	[TRUE]	err Expected integer at position 0: <--[HERE] @0
+int	[tru]	err Expected integer at position 0: <--[HERE] @0
+long	[tru]	err Expected long at position 0: <--[HERE] @0
+double	[tru]	err Expected double at position 0: <--[HERE] @0
+float	[tru]	err Expected float at position 0: <--[HERE] @0
+bool	[tru]	err Invalid bool, expected true or false but found 'tru' at position 0: <--[HERE] @0
+quoted	[tru]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[tru]	ok [tru] @3
+string	[tru]	ok [tru] @3
+ws_int	[tru]	err Expected integer at position 0: <--[HERE] @0
+int	["quoted"]	err Expected integer at position 0: <--[HERE] @0
+long	["quoted"]	err Expected long at position 0: <--[HERE] @0
+double	["quoted"]	err Expected double at position 0: <--[HERE] @0
+float	["quoted"]	err Expected float at position 0: <--[HERE] @0
+bool	["quoted"]	err Invalid bool, expected true or false but found 'quoted' at position 0: <--[HERE] @0
+quoted	["quoted"]	ok [quoted] @8
+unquoted	["quoted"]	ok [] @0
+string	["quoted"]	ok [quoted] @8
+ws_int	["quoted"]	err Expected integer at position 0: <--[HERE] @0
+int	['single']	err Expected integer at position 0: <--[HERE] @0
+long	['single']	err Expected long at position 0: <--[HERE] @0
+double	['single']	err Expected double at position 0: <--[HERE] @0
+float	['single']	err Expected float at position 0: <--[HERE] @0
+bool	['single']	err Invalid bool, expected true or false but found 'single' at position 0: <--[HERE] @0
+quoted	['single']	ok [single] @8
+unquoted	['single']	ok [] @0
+string	['single']	ok [single] @8
+ws_int	['single']	err Expected integer at position 0: <--[HERE] @0
+int	["esc \" q"]	err Expected integer at position 0: <--[HERE] @0
+long	["esc \" q"]	err Expected long at position 0: <--[HERE] @0
+double	["esc \" q"]	err Expected double at position 0: <--[HERE] @0
+float	["esc \" q"]	err Expected float at position 0: <--[HERE] @0
+bool	["esc \" q"]	err Invalid bool, expected true or false but found 'esc " q' at position 0: <--[HERE] @0
+quoted	["esc \" q"]	ok [esc " q] @10
+unquoted	["esc \" q"]	ok [] @0
+string	["esc \" q"]	ok [esc " q] @10
+ws_int	["esc \" q"]	err Expected integer at position 0: <--[HERE] @0
+int	["bad \n"]	err Expected integer at position 0: <--[HERE] @0
+long	["bad \n"]	err Expected long at position 0: <--[HERE] @0
+double	["bad \n"]	err Expected double at position 0: <--[HERE] @0
+float	["bad \n"]	err Expected float at position 0: <--[HERE] @0
+bool	["bad \n"]	err Invalid escape sequence 'n' in quoted string at position 6: "bad \<--[HERE] @6
+quoted	["bad \n"]	err Invalid escape sequence 'n' in quoted string at position 6: "bad \<--[HERE] @6
+unquoted	["bad \n"]	ok [] @0
+string	["bad \n"]	err Invalid escape sequence 'n' in quoted string at position 6: "bad \<--[HERE] @6
+ws_int	["bad \n"]	err Expected integer at position 0: <--[HERE] @0
+int	["open]	err Expected integer at position 0: <--[HERE] @0
+long	["open]	err Expected long at position 0: <--[HERE] @0
+double	["open]	err Expected double at position 0: <--[HERE] @0
+float	["open]	err Expected float at position 0: <--[HERE] @0
+bool	["open]	err Unclosed quoted string at position 5: "open<--[HERE] @5
+quoted	["open]	err Unclosed quoted string at position 5: "open<--[HERE] @5
+unquoted	["open]	ok [] @0
+string	["open]	err Unclosed quoted string at position 5: "open<--[HERE] @5
+ws_int	["open]	err Expected integer at position 0: <--[HERE] @0
+int	[unquoted rest]	err Expected integer at position 0: <--[HERE] @0
+long	[unquoted rest]	err Expected long at position 0: <--[HERE] @0
+double	[unquoted rest]	err Expected double at position 0: <--[HERE] @0
+float	[unquoted rest]	err Expected float at position 0: <--[HERE] @0
+bool	[unquoted rest]	err Invalid bool, expected true or false but found 'unquoted' at position 0: <--[HERE] @0
+quoted	[unquoted rest]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[unquoted rest]	ok [unquoted] @8
+string	[unquoted rest]	ok [unquoted] @8
+ws_int	[unquoted rest]	err Expected integer at position 0: <--[HERE] @0
+int	[""]	err Expected integer at position 0: <--[HERE] @0
+long	[""]	err Expected long at position 0: <--[HERE] @0
+double	[""]	err Expected double at position 0: <--[HERE] @0
+float	[""]	err Expected float at position 0: <--[HERE] @0
+bool	[""]	err Expected bool at position 2: ""<--[HERE] @2
+quoted	[""]	ok [] @2
+unquoted	[""]	ok [] @0
+string	[""]	ok [] @2
+ws_int	[""]	err Expected integer at position 0: <--[HERE] @0
+int	['']	err Expected integer at position 0: <--[HERE] @0
+long	['']	err Expected long at position 0: <--[HERE] @0
+double	['']	err Expected double at position 0: <--[HERE] @0
+float	['']	err Expected float at position 0: <--[HERE] @0
+bool	['']	err Expected bool at position 2: ''<--[HERE] @2
+quoted	['']	ok [] @2
+unquoted	['']	ok [] @0
+string	['']	ok [] @2
+ws_int	['']	err Expected integer at position 0: <--[HERE] @0
+int	["mixed']	err Expected integer at position 0: <--[HERE] @0
+long	["mixed']	err Expected long at position 0: <--[HERE] @0
+double	["mixed']	err Expected double at position 0: <--[HERE] @0
+float	["mixed']	err Expected float at position 0: <--[HERE] @0
+bool	["mixed']	err Unclosed quoted string at position 7: "mixed'<--[HERE] @7
+quoted	["mixed']	err Unclosed quoted string at position 7: "mixed'<--[HERE] @7
+unquoted	["mixed']	ok [] @0
+string	["mixed']	err Unclosed quoted string at position 7: "mixed'<--[HERE] @7
+ws_int	["mixed']	err Expected integer at position 0: <--[HERE] @0
+int	[a_b-c.d+e f]	err Expected integer at position 0: <--[HERE] @0
+long	[a_b-c.d+e f]	err Expected long at position 0: <--[HERE] @0
+double	[a_b-c.d+e f]	err Expected double at position 0: <--[HERE] @0
+float	[a_b-c.d+e f]	err Expected float at position 0: <--[HERE] @0
+bool	[a_b-c.d+e f]	err Invalid bool, expected true or false but found 'a_b-c.d+e' at position 0: <--[HERE] @0
+quoted	[a_b-c.d+e f]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[a_b-c.d+e f]	ok [a_b-c.d+e] @9
+string	[a_b-c.d+e f]	ok [a_b-c.d+e] @9
+ws_int	[a_b-c.d+e f]	err Expected integer at position 0: <--[HERE] @0
+int	[😀]	err Expected integer at position 0: <--[HERE] @0
+long	[😀]	err Expected long at position 0: <--[HERE] @0
+double	[😀]	err Expected double at position 0: <--[HERE] @0
+float	[😀]	err Expected float at position 0: <--[HERE] @0
+bool	[😀]	err Expected bool at position 0: <--[HERE] @0
+quoted	[😀]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[😀]	ok [] @0
+string	[😀]	ok [] @0
+ws_int	[😀]	err Expected integer at position 0: <--[HERE] @0
+int	[  spaced]	err Expected integer at position 0: <--[HERE] @0
+long	[  spaced]	err Expected long at position 0: <--[HERE] @0
+double	[  spaced]	err Expected double at position 0: <--[HERE] @0
+float	[  spaced]	err Expected float at position 0: <--[HERE] @0
+bool	[  spaced]	err Expected bool at position 0: <--[HERE] @0
+quoted	[  spaced]	err Expected quote to start a string at position 0: <--[HERE] @0
+unquoted	[  spaced]	ok [] @0
+string	[  spaced]	ok [] @0
+ws_int	[  spaced]	err Expected integer at position 2:   <--[HERE] @2
+int	["tail\]	err Expected integer at position 0: <--[HERE] @0
+long	["tail\]	err Expected long at position 0: <--[HERE] @0
+double	["tail\]	err Expected double at position 0: <--[HERE] @0
+float	["tail\]	err Expected float at position 0: <--[HERE] @0
+bool	["tail\]	err Unclosed quoted string at position 6: "tail\<--[HERE] @6
+quoted	["tail\]	err Unclosed quoted string at position 6: "tail\<--[HERE] @6
+unquoted	["tail\]	ok [] @0
+string	["tail\]	err Unclosed quoted string at position 6: "tail\<--[HERE] @6
+ws_int	["tail\]	err Expected integer at position 0: <--[HERE] @0
+int	['it\'s']	err Expected integer at position 0: <--[HERE] @0
+long	['it\'s']	err Expected long at position 0: <--[HERE] @0
+double	['it\'s']	err Expected double at position 0: <--[HERE] @0
+float	['it\'s']	err Expected float at position 0: <--[HERE] @0
+bool	['it\'s']	err Invalid bool, expected true or false but found 'it's' at position 0: <--[HERE] @0
+quoted	['it\'s']	ok [it's] @7
+unquoted	['it\'s']	ok [] @0
+string	['it\'s']	ok [it's] @7
+ws_int	['it\'s']	err Expected integer at position 0: <--[HERE] @0

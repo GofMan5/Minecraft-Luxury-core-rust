@@ -1,0 +1,18 @@
+# Parity rules (docs/ARCHITECTURE.md §7.3). Applied to every crate; crates that legitimately
+# need one of these (e.g. lux-jcompat implementing mth) use a scoped #[allow] with a reason.
+disallowed-methods = [
+  { path = "f32::mul_add", reason = "changes rounding vs Java; write a*b+c" },
+  { path = "f64::mul_add", reason = "changes rounding vs Java; write a*b+c" },
+  { path = "f32::sin", reason = "use lux_jcompat::mth::sin (vanilla sin table)" },
+  { path = "f32::cos", reason = "use lux_jcompat::mth::cos (vanilla sin table)" },
+  { path = "f64::sin", reason = "use lux_jcompat::mth::strict (fdlibm)" },
+  { path = "f64::cos", reason = "use lux_jcompat::mth::strict (fdlibm)" },
+  { path = "f64::atan2", reason = "use lux_jcompat::mth (Mth.atan2)" },
+  { path = "f64::exp", reason = "use lux_jcompat::mth::strict (fdlibm)" },
+  { path = "f64::ln", reason = "use lux_jcompat::mth::strict (fdlibm)" },
+  { path = "f64::powf", reason = "use lux_jcompat::mth::strict (fdlibm)" },
+  { path = "std::collections::HashMap::iter", reason = "iteration order differs from Java; use lux_jcompat maps" },
+  { path = "std::collections::HashMap::keys", reason = "iteration order differs from Java; use lux_jcompat maps" },
+  { path = "std::collections::HashMap::values", reason = "iteration order differs from Java; use lux_jcompat maps" },
+  { path = "std::collections::HashSet::iter", reason = "iteration order differs from Java; use lux_jcompat sets" },
+]

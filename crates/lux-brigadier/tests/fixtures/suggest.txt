@@ -1,0 +1,128 @@
+suggest 0 [] @0
+  0..0 [0..0:admin, 0..0:again, 0..0:alias, 0..0:amb, 0..0:as, 0..0:bool, 0..0:double, 0..0:empty, 0..0:fail, 0..0:float, 0..0:fork, 0..0:greedy, 0..0:int, 0..0:long, 0..0:MiXeD, 0..0:opt, 0..0:quoted, 0..0:suggest, 0..0:word]
+suggest 0 [i] @1
+  0..1 [0..1:int]
+suggest 0 [in] @2
+  0..2 [0..2:int]
+suggest 0 [int] @3
+  0..0 []
+suggest 0 [int ] @4
+  0..0 []
+suggest 0 [int 1] @5
+  0..0 []
+suggest 0 [b] @1
+  0..1 [0..1:bool]
+suggest 0 [bool ] @5
+  5..5 [5..5:false, 5..5:true]
+suggest 0 [bool t] @6
+  5..6 [5..6:true]
+suggest 0 [bool F] @6
+  5..6 [5..6:false]
+suggest 0 [a] @1
+  0..1 [0..1:admin, 0..1:again, 0..1:alias, 0..1:amb, 0..1:as]
+suggest 0 [admin ] @6
+  0..0 []
+suggest 0 [admin k] @7
+  0..0 []
+suggest 0 [suggest ] @8
+  8..8 [8..8:5, 8..8:alpha, 8..8:beta(B)]
+suggest 0 [suggest a] @9
+  8..9 [8..9:5, 8..9:alpha, 8..9:beta(B)]
+suggest 0 [m] @1
+  0..1 [0..1:MiXeD]
+suggest 0 [MI] @2
+  0..2 [0..2:MiXeD]
+suggest 0 [opt 1 2 ] @8
+  8..8 [8..8:end]
+suggest 0 [again ] @6
+  6..6 [6..6:admin, 6..6:again, 6..6:alias, 6..6:amb, 6..6:as, 6..6:bool, 6..6:double, 6..6:empty, 6..6:fail, 6..6:float, 6..6:fork, 6..6:greedy, 6..6:int, 6..6:long, 6..6:MiXeD, 6..6:opt, 6..6:quoted, 6..6:suggest, 6..6:word]
+suggest 0 [again a] @7
+  6..7 [6..7:admin, 6..7:again, 6..7:alias, 6..7:amb, 6..7:as]
+suggest 0 [alias ] @6
+  0..0 []
+suggest 0 [as 1 ] @5
+  5..5 [5..5:admin, 5..5:again, 5..5:alias, 5..5:amb, 5..5:as, 5..5:bool, 5..5:double, 5..5:empty, 5..5:fail, 5..5:float, 5..5:fork, 5..5:greedy, 5..5:int, 5..5:long, 5..5:MiXeD, 5..5:opt, 5..5:quoted, 5..5:suggest, 5..5:word]
+suggest 0 [fork a] @6
+  5..6 [5..6:admin, 5..6:again, 5..6:alias, 5..6:amb, 5..6:as]
+suggest 0 [amb ] @4
+  4..4 [4..4:1]
+suggest 0 [x] @1
+  0..0 []
+suggest 0 [word 😀] @7
+  0..0 []
+suggest 0 [quoted "😀 ] @11
+  0..0 []
+suggest 0 [int 5] @2
+  0..2 [0..2:int]
+suggest 0 [admin kick bob] @6
+  0..0 []
+suggest 0 [bool true] @5
+  5..5 [5..5:false, 5..5:true]
+suggest 0 [again int 3] @7
+  6..7 [6..7:int]
+suggest 0 [as 1 admin] @3
+  0..0 []
+suggest 2 [] @0
+  0..0 [0..0:admin, 0..0:again, 0..0:alias, 0..0:amb, 0..0:as, 0..0:bool, 0..0:double, 0..0:empty, 0..0:fail, 0..0:float, 0..0:fork, 0..0:greedy, 0..0:int, 0..0:long, 0..0:MiXeD, 0..0:opt, 0..0:quoted, 0..0:suggest, 0..0:word]
+suggest 2 [i] @1
+  0..1 [0..1:int]
+suggest 2 [in] @2
+  0..2 [0..2:int]
+suggest 2 [int] @3
+  0..0 []
+suggest 2 [int ] @4
+  0..0 []
+suggest 2 [int 1] @5
+  0..0 []
+suggest 2 [b] @1
+  0..1 [0..1:bool]
+suggest 2 [bool ] @5
+  5..5 [5..5:false, 5..5:true]
+suggest 2 [bool t] @6
+  5..6 [5..6:true]
+suggest 2 [bool F] @6
+  5..6 [5..6:false]
+suggest 2 [a] @1
+  0..1 [0..1:admin, 0..1:again, 0..1:alias, 0..1:amb, 0..1:as]
+suggest 2 [admin ] @6
+  6..6 [6..6:kick]
+suggest 2 [admin k] @7
+  6..7 [6..7:kick]
+suggest 2 [suggest ] @8
+  8..8 [8..8:5, 8..8:alpha, 8..8:beta(B)]
+suggest 2 [suggest a] @9
+  8..9 [8..9:5, 8..9:alpha, 8..9:beta(B)]
+suggest 2 [m] @1
+  0..1 [0..1:MiXeD]
+suggest 2 [MI] @2
+  0..2 [0..2:MiXeD]
+suggest 2 [opt 1 2 ] @8
+  8..8 [8..8:end]
+suggest 2 [again ] @6
+  6..6 [6..6:admin, 6..6:again, 6..6:alias, 6..6:amb, 6..6:as, 6..6:bool, 6..6:double, 6..6:empty, 6..6:fail, 6..6:float, 6..6:fork, 6..6:greedy, 6..6:int, 6..6:long, 6..6:MiXeD, 6..6:opt, 6..6:quoted, 6..6:suggest, 6..6:word]
+suggest 2 [again a] @7
+  6..7 [6..7:admin, 6..7:again, 6..7:alias, 6..7:amb, 6..7:as]
+suggest 2 [alias ] @6
+  0..0 []
+suggest 2 [as 1 ] @5
+  5..5 [5..5:admin, 5..5:again, 5..5:alias, 5..5:amb, 5..5:as, 5..5:bool, 5..5:double, 5..5:empty, 5..5:fail, 5..5:float, 5..5:fork, 5..5:greedy, 5..5:int, 5..5:long, 5..5:MiXeD, 5..5:opt, 5..5:quoted, 5..5:suggest, 5..5:word]
+suggest 2 [fork a] @6
+  5..6 [5..6:admin, 5..6:again, 5..6:alias, 5..6:amb, 5..6:as]
+suggest 2 [amb ] @4
+  4..4 [4..4:1]
+suggest 2 [x] @1
+  0..0 []
+suggest 2 [word 😀] @7
+  0..0 []
+suggest 2 [quoted "😀 ] @11
+  0..0 []
+suggest 2 [int 5] @2
+  0..2 [0..2:int]
+suggest 2 [admin kick bob] @6
+  6..6 [6..6:kick]
+suggest 2 [bool true] @5
+  5..5 [5..5:false, 5..5:true]
+suggest 2 [again int 3] @7
+  6..7 [6..7:int]
+suggest 2 [as 1 admin] @3
+  0..0 []

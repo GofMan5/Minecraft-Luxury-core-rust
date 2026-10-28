@@ -1,0 +1,701 @@
+case 0 []
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  consumer false 0
+  exec err Unknown command at position 0: <--[HERE] @0
+case 0 [int 5]
+  reader cursor=5
+  context range=0..5 nodes=[int@0..3, i@4..5] args=[i@4..5]
+  consumer true 5
+  exec ok 5
+case 0 [int 11]
+  reader cursor=4
+  context range=0..3 nodes=[int@0..3] args=[]
+  error i: Integer must not be more than 10, found 11 at position 4: int <--[HERE]
+  exec err Integer must not be more than 10, found 11 at position 4: int <--[HERE] @4
+case 0 [int -11]
+  reader cursor=4
+  context range=0..3 nodes=[int@0..3] args=[]
+  error i: Integer must not be less than -10, found -11 at position 4: int <--[HERE]
+  exec err Integer must not be less than -10, found -11 at position 4: int <--[HERE] @4
+case 0 [int abc]
+  reader cursor=4
+  context range=0..3 nodes=[int@0..3] args=[]
+  error i: Expected integer at position 4: int <--[HERE]
+  exec err Expected integer at position 4: int <--[HERE] @4
+case 0 [int 5 6]
+  reader cursor=6
+  context range=0..5 nodes=[int@0..3, i@4..5] args=[i@4..5]
+  exec err Incorrect argument for command at position 6: int 5 <--[HERE] @6
+case 0 [int]
+  reader cursor=3
+  context range=0..3 nodes=[int@0..3] args=[]
+  consumer false 0
+  exec err Unknown command at position 3: int<--[HERE] @3
+case 0 [int ]
+  reader cursor=3
+  context range=0..3 nodes=[int@0..3] args=[]
+  exec err Incorrect argument for command at position 3: int<--[HERE] @3
+case 0 [int  5]
+  reader cursor=4
+  context range=0..3 nodes=[int@0..3] args=[]
+  error i: Expected integer at position 4: int <--[HERE]
+  exec err Expected integer at position 4: int <--[HERE] @4
+case 0 [intx]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 0 [nope]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 0 [long -10]
+  reader cursor=8
+  context range=0..8 nodes=[long@0..4, l@5..8] args=[l@5..8]
+  consumer true -10
+  exec ok -10
+case 0 [long 3000000000]
+  reader cursor=5
+  context range=0..4 nodes=[long@0..4] args=[]
+  error l: Long must not be more than 10, found 3000000000 at position 5: long <--[HERE]
+  exec err Long must not be more than 10, found 3000000000 at position 5: long <--[HERE] @5
+case 0 [float 2.5]
+  reader cursor=9
+  context range=0..9 nodes=[float@0..5, f@6..9] args=[f@6..9]
+  consumer true 250
+  exec ok 250
+case 0 [float 2.6]
+  reader cursor=6
+  context range=0..5 nodes=[float@0..5] args=[]
+  error f: Float must not be more than 2.5, found 2.6 at position 6: float <--[HERE]
+  exec err Float must not be more than 2.5, found 2.6 at position 6: float <--[HERE] @6
+case 0 [float -1.5001]
+  reader cursor=6
+  context range=0..5 nodes=[float@0..5] args=[]
+  error f: Float must not be less than -1.5, found -1.5001 at position 6: float <--[HERE]
+  exec err Float must not be less than -1.5, found -1.5001 at position 6: float <--[HERE] @6
+case 0 [float 1.]
+  reader cursor=8
+  context range=0..8 nodes=[float@0..5, f@6..8] args=[f@6..8]
+  consumer true 100
+  exec ok 100
+case 0 [double 1e5]
+  reader cursor=7
+  context range=0..6 nodes=[double@0..6] args=[]
+  error d: Expected whitespace to end one argument, but found trailing data at position 8: double 1<--[HERE]
+  exec err Expected whitespace to end one argument, but found trailing data at position 8: double 1<--[HERE] @8
+case 0 [double -.5]
+  reader cursor=10
+  context range=0..10 nodes=[double@0..6, d@7..10] args=[d@7..10]
+  consumer true -5
+  exec ok -5
+case 0 [double 12345678.9]
+  reader cursor=17
+  context range=0..17 nodes=[double@0..6, d@7..17] args=[d@7..17]
+  consumer true 123456789
+  exec ok 123456789
+case 0 [double 0.1]
+  reader cursor=10
+  context range=0..10 nodes=[double@0..6, d@7..10] args=[d@7..10]
+  consumer true 1
+  exec ok 1
+case 0 [double 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]
+  reader cursor=7
+  context range=0..6 nodes=[double@0..6] args=[]
+  error d: Double must not be more than 1.7976931348623157E308, found Infinity at position 7: double <--[HERE]
+  exec err Double must not be more than 1.7976931348623157E308, found Infinity at position 7: double <--[HERE] @7
+case 0 [double .]
+  reader cursor=7
+  context range=0..6 nodes=[double@0..6] args=[]
+  error d: Invalid double '.' at position 7: double <--[HERE]
+  exec err Invalid double '.' at position 7: double <--[HERE] @7
+case 0 [double -]
+  reader cursor=7
+  context range=0..6 nodes=[double@0..6] args=[]
+  error d: Invalid double '-' at position 7: double <--[HERE]
+  exec err Invalid double '-' at position 7: double <--[HERE] @7
+case 0 [bool true]
+  reader cursor=9
+  context range=0..9 nodes=[bool@0..4, b@5..9] args=[b@5..9]
+  consumer true 1
+  exec ok 1
+case 0 [bool TRUE]
+  reader cursor=5
+  context range=0..4 nodes=[bool@0..4] args=[]
+  error b: Invalid bool, expected true or false but found 'TRUE' at position 5: bool <--[HERE]
+  exec err Invalid bool, expected true or false but found 'TRUE' at position 5: bool <--[HERE] @5
+case 0 [bool yes]
+  reader cursor=5
+  context range=0..4 nodes=[bool@0..4] args=[]
+  error b: Invalid bool, expected true or false but found 'yes' at position 5: bool <--[HERE]
+  exec err Invalid bool, expected true or false but found 'yes' at position 5: bool <--[HERE] @5
+case 0 [word hello_world]
+  reader cursor=16
+  context range=0..16 nodes=[word@0..4, w@5..16] args=[w@5..16]
+  consumer true 11
+  exec ok 11
+case 0 [word a.b+c-d]
+  reader cursor=12
+  context range=0..12 nodes=[word@0..4, w@5..12] args=[w@5..12]
+  consumer true 7
+  exec ok 7
+case 0 [word héllo]
+  reader cursor=5
+  context range=0..4 nodes=[word@0..4] args=[]
+  error w: Expected whitespace to end one argument, but found trailing data at position 6: word h<--[HERE]
+  exec err Expected whitespace to end one argument, but found trailing data at position 6: word h<--[HERE] @6
+case 0 [quoted "hi there"]
+  reader cursor=17
+  context range=0..17 nodes=[quoted@0..6, s@7..17] args=[s@7..17]
+  consumer true 8
+  exec ok 8
+case 0 [quoted 'single \' esc']
+  reader cursor=22
+  context range=0..22 nodes=[quoted@0..6, s@7..22] args=[s@7..22]
+  consumer true 12
+  exec ok 12
+case 0 [quoted "unterminated]
+  reader cursor=7
+  context range=0..6 nodes=[quoted@0..6] args=[]
+  error s: Unclosed quoted string at position 20: ...terminated<--[HERE]
+  exec err Unclosed quoted string at position 20: ...terminated<--[HERE] @20
+case 0 [quoted "bad \x"]
+  reader cursor=7
+  context range=0..6 nodes=[quoted@0..6] args=[]
+  error s: Invalid escape sequence 'x' in quoted string at position 13: ...ted "bad \<--[HERE]
+  exec err Invalid escape sequence 'x' in quoted string at position 13: ...ted "bad \<--[HERE] @13
+case 0 [quoted plain]
+  reader cursor=12
+  context range=0..12 nodes=[quoted@0..6, s@7..12] args=[s@7..12]
+  consumer true 5
+  exec ok 5
+case 0 [quoted "a"b]
+  reader cursor=7
+  context range=0..6 nodes=[quoted@0..6] args=[]
+  error s: Expected whitespace to end one argument, but found trailing data at position 10: quoted "a"<--[HERE]
+  exec err Expected whitespace to end one argument, but found trailing data at position 10: quoted "a"<--[HERE] @10
+case 0 [quoted "😀 emoji" ]
+  reader cursor=17
+  context range=0..17 nodes=[quoted@0..6, s@7..17] args=[s@7..17]
+  exec err Incorrect argument for command at position 17: ..."😀 emoji"<--[HERE] @17
+case 0 [greedy anything goes "here" 😀]
+  reader cursor=30
+  context range=0..30 nodes=[greedy@0..6, g@7..30] args=[g@7..30]
+  consumer true 23
+  exec ok 23
+case 0 [admin]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 0 [admin kick bob]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 0 [admin kick]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 0 [opt]
+  reader cursor=3
+  context range=0..3 nodes=[opt@0..3] args=[]
+  consumer true 1
+  exec ok 1
+case 0 [opt 1]
+  reader cursor=5
+  context range=0..5 nodes=[opt@0..3, a@4..5] args=[a@4..5]
+  consumer true 1
+  exec ok 1
+case 0 [opt 1 2]
+  reader cursor=7
+  context range=0..7 nodes=[opt@0..3, a@4..5, b@6..7] args=[a@4..5, b@6..7]
+  consumer false 0
+  exec err Unknown command at position 7: opt 1 2<--[HERE] @7
+case 0 [opt 1 2 end]
+  reader cursor=11
+  context range=0..11 nodes=[opt@0..3, a@4..5, b@6..7, end@8..11] args=[a@4..5, b@6..7]
+  consumer true 3
+  exec ok 3
+case 0 [opt 1 2 nope]
+  reader cursor=8
+  context range=0..7 nodes=[opt@0..3, a@4..5, b@6..7] args=[a@4..5, b@6..7]
+  exec err Incorrect argument for command at position 8: opt 1 2 <--[HERE] @8
+case 0 [again int 3]
+  reader cursor=11
+  context range=0..5 nodes=[again@0..5] args=[]
+  child range=6..11 nodes=[int@6..9, i@10..11] args=[i@10..11]
+  consumer true 3
+  exec ok 3
+case 0 [again again admin]
+  reader cursor=12
+  context range=0..5 nodes=[again@0..5] args=[]
+  child range=6..11 nodes=[again@6..11] args=[]
+  child range=12..12 nodes=[] args=[]
+  exec err Incorrect argument for command at position 12: ...ain again <--[HERE] @12
+case 0 [alias 4]
+  reader cursor=7
+  context range=0..5 nodes=[alias@0..5] args=[]
+  child range=6..7 nodes=[i@6..7] args=[i@6..7]
+  consumer true 4
+  exec ok 4
+case 0 [alias]
+  reader cursor=5
+  context range=0..5 nodes=[alias@0..5] args=[]
+  consumer false 0
+  exec err Unknown command at position 5: alias<--[HERE] @5
+case 0 [as 2 admin]
+  reader cursor=5
+  context range=0..4 nodes=[as@0..2, n@3..4] args=[n@3..4]
+  child range=5..5 nodes=[] args=[]
+  exec err Incorrect argument for command at position 5: as 2 <--[HERE] @5
+case 0 [as 2 admin kick x]
+  reader cursor=5
+  context range=0..4 nodes=[as@0..2, n@3..4] args=[n@3..4]
+  child range=5..5 nodes=[] args=[]
+  exec err Incorrect argument for command at position 5: as 2 <--[HERE] @5
+case 0 [as x]
+  reader cursor=3
+  context range=0..2 nodes=[as@0..2] args=[]
+  error n: Expected integer at position 3: as <--[HERE]
+  exec err Expected integer at position 3: as <--[HERE] @3
+case 0 [fork admin]
+  reader cursor=5
+  context range=0..4 nodes=[fork@0..4] args=[]
+  child range=5..5 nodes=[] args=[]
+  exec err Incorrect argument for command at position 5: fork <--[HERE] @5
+case 0 [fork fail]
+  reader cursor=9
+  context range=0..4 nodes=[fork@0..4] args=[]
+  child range=5..9 nodes=[fail@5..9] args=[]
+  consumer false 0
+  consumer false 0
+  consumer false 0
+  exec ok 0
+case 0 [fork int 3]
+  reader cursor=10
+  context range=0..4 nodes=[fork@0..4] args=[]
+  child range=5..10 nodes=[int@5..8, i@9..10] args=[i@9..10]
+  consumer true 3
+  consumer true 3
+  consumer true 3
+  exec ok 3
+case 0 [as 1 fork int 2]
+  reader cursor=15
+  context range=0..4 nodes=[as@0..2, n@3..4] args=[n@3..4]
+  child range=5..9 nodes=[fork@5..9] args=[]
+  child range=10..15 nodes=[int@10..13, i@14..15] args=[i@14..15]
+  consumer true 2
+  consumer true 2
+  consumer true 2
+  exec ok 3
+case 0 [fail]
+  reader cursor=4
+  context range=0..4 nodes=[fail@0..4] args=[]
+  consumer false 0
+  exec err boom @-1
+case 0 [suggest q]
+  reader cursor=9
+  context range=0..9 nodes=[suggest@0..7, x@8..9] args=[x@8..9]
+  consumer true 3
+  exec ok 3
+case 0 [MiXeD]
+  reader cursor=5
+  context range=0..5 nodes=[MiXeD@0..5] args=[]
+  consumer true 9
+  exec ok 9
+case 0 [mixed]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 0 [empty]
+  reader cursor=5
+  context range=0..5 nodes=[empty@0..5] args=[]
+  consumer false 0
+  exec err Unknown command at position 5: empty<--[HERE] @5
+case 0 [amb 1]
+  reader cursor=5
+  context range=0..5 nodes=[amb@0..3, 1@4..5] args=[]
+  consumer true 3
+  exec ok 3
+case 0 [amb 5]
+  reader cursor=5
+  context range=0..5 nodes=[amb@0..3, a@4..5] args=[a@4..5]
+  consumer true 1
+  exec ok 1
+case 0 [amb x]
+  reader cursor=5
+  context range=0..5 nodes=[amb@0..3, b@4..5] args=[b@4..5]
+  consumer true 2
+  exec ok 2
+case 0 [amb -3]
+  reader cursor=6
+  context range=0..6 nodes=[amb@0..3, a@4..6] args=[a@4..6]
+  consumer true 1
+  exec ok 1
+case 0 [int 5 ]
+  reader cursor=5
+  context range=0..5 nodes=[int@0..3, i@4..5] args=[i@4..5]
+  exec err Incorrect argument for command at position 5: int 5<--[HERE] @5
+case 0 [ int 5]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 0 [word 😀]
+  reader cursor=5
+  context range=0..4 nodes=[word@0..4] args=[]
+  error w: Expected whitespace to end one argument, but found trailing data at position 5: word <--[HERE]
+  exec err Expected whitespace to end one argument, but found trailing data at position 5: word <--[HERE] @5
+case 2 []
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  consumer false 0
+  exec err Unknown command at position 0: <--[HERE] @0
+case 2 [int 5]
+  reader cursor=5
+  context range=0..5 nodes=[int@0..3, i@4..5] args=[i@4..5]
+  consumer true 5
+  exec ok 5
+case 2 [int 11]
+  reader cursor=4
+  context range=0..3 nodes=[int@0..3] args=[]
+  error i: Integer must not be more than 10, found 11 at position 4: int <--[HERE]
+  exec err Integer must not be more than 10, found 11 at position 4: int <--[HERE] @4
+case 2 [int -11]
+  reader cursor=4
+  context range=0..3 nodes=[int@0..3] args=[]
+  error i: Integer must not be less than -10, found -11 at position 4: int <--[HERE]
+  exec err Integer must not be less than -10, found -11 at position 4: int <--[HERE] @4
+case 2 [int abc]
+  reader cursor=4
+  context range=0..3 nodes=[int@0..3] args=[]
+  error i: Expected integer at position 4: int <--[HERE]
+  exec err Expected integer at position 4: int <--[HERE] @4
+case 2 [int 5 6]
+  reader cursor=6
+  context range=0..5 nodes=[int@0..3, i@4..5] args=[i@4..5]
+  exec err Incorrect argument for command at position 6: int 5 <--[HERE] @6
+case 2 [int]
+  reader cursor=3
+  context range=0..3 nodes=[int@0..3] args=[]
+  consumer false 0
+  exec err Unknown command at position 3: int<--[HERE] @3
+case 2 [int ]
+  reader cursor=3
+  context range=0..3 nodes=[int@0..3] args=[]
+  exec err Incorrect argument for command at position 3: int<--[HERE] @3
+case 2 [int  5]
+  reader cursor=4
+  context range=0..3 nodes=[int@0..3] args=[]
+  error i: Expected integer at position 4: int <--[HERE]
+  exec err Expected integer at position 4: int <--[HERE] @4
+case 2 [intx]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 2 [nope]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 2 [long -10]
+  reader cursor=8
+  context range=0..8 nodes=[long@0..4, l@5..8] args=[l@5..8]
+  consumer true -10
+  exec ok -10
+case 2 [long 3000000000]
+  reader cursor=5
+  context range=0..4 nodes=[long@0..4] args=[]
+  error l: Long must not be more than 10, found 3000000000 at position 5: long <--[HERE]
+  exec err Long must not be more than 10, found 3000000000 at position 5: long <--[HERE] @5
+case 2 [float 2.5]
+  reader cursor=9
+  context range=0..9 nodes=[float@0..5, f@6..9] args=[f@6..9]
+  consumer true 250
+  exec ok 250
+case 2 [float 2.6]
+  reader cursor=6
+  context range=0..5 nodes=[float@0..5] args=[]
+  error f: Float must not be more than 2.5, found 2.6 at position 6: float <--[HERE]
+  exec err Float must not be more than 2.5, found 2.6 at position 6: float <--[HERE] @6
+case 2 [float -1.5001]
+  reader cursor=6
+  context range=0..5 nodes=[float@0..5] args=[]
+  error f: Float must not be less than -1.5, found -1.5001 at position 6: float <--[HERE]
+  exec err Float must not be less than -1.5, found -1.5001 at position 6: float <--[HERE] @6
+case 2 [float 1.]
+  reader cursor=8
+  context range=0..8 nodes=[float@0..5, f@6..8] args=[f@6..8]
+  consumer true 100
+  exec ok 100
+case 2 [double 1e5]
+  reader cursor=7
+  context range=0..6 nodes=[double@0..6] args=[]
+  error d: Expected whitespace to end one argument, but found trailing data at position 8: double 1<--[HERE]
+  exec err Expected whitespace to end one argument, but found trailing data at position 8: double 1<--[HERE] @8
+case 2 [double -.5]
+  reader cursor=10
+  context range=0..10 nodes=[double@0..6, d@7..10] args=[d@7..10]
+  consumer true -5
+  exec ok -5
+case 2 [double 12345678.9]
+  reader cursor=17
+  context range=0..17 nodes=[double@0..6, d@7..17] args=[d@7..17]
+  consumer true 123456789
+  exec ok 123456789
+case 2 [double 0.1]
+  reader cursor=10
+  context range=0..10 nodes=[double@0..6, d@7..10] args=[d@7..10]
+  consumer true 1
+  exec ok 1
+case 2 [double 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]
+  reader cursor=7
+  context range=0..6 nodes=[double@0..6] args=[]
+  error d: Double must not be more than 1.7976931348623157E308, found Infinity at position 7: double <--[HERE]
+  exec err Double must not be more than 1.7976931348623157E308, found Infinity at position 7: double <--[HERE] @7
+case 2 [double .]
+  reader cursor=7
+  context range=0..6 nodes=[double@0..6] args=[]
+  error d: Invalid double '.' at position 7: double <--[HERE]
+  exec err Invalid double '.' at position 7: double <--[HERE] @7
+case 2 [double -]
+  reader cursor=7
+  context range=0..6 nodes=[double@0..6] args=[]
+  error d: Invalid double '-' at position 7: double <--[HERE]
+  exec err Invalid double '-' at position 7: double <--[HERE] @7
+case 2 [bool true]
+  reader cursor=9
+  context range=0..9 nodes=[bool@0..4, b@5..9] args=[b@5..9]
+  consumer true 1
+  exec ok 1
+case 2 [bool TRUE]
+  reader cursor=5
+  context range=0..4 nodes=[bool@0..4] args=[]
+  error b: Invalid bool, expected true or false but found 'TRUE' at position 5: bool <--[HERE]
+  exec err Invalid bool, expected true or false but found 'TRUE' at position 5: bool <--[HERE] @5
+case 2 [bool yes]
+  reader cursor=5
+  context range=0..4 nodes=[bool@0..4] args=[]
+  error b: Invalid bool, expected true or false but found 'yes' at position 5: bool <--[HERE]
+  exec err Invalid bool, expected true or false but found 'yes' at position 5: bool <--[HERE] @5
+case 2 [word hello_world]
+  reader cursor=16
+  context range=0..16 nodes=[word@0..4, w@5..16] args=[w@5..16]
+  consumer true 11
+  exec ok 11
+case 2 [word a.b+c-d]
+  reader cursor=12
+  context range=0..12 nodes=[word@0..4, w@5..12] args=[w@5..12]
+  consumer true 7
+  exec ok 7
+case 2 [word héllo]
+  reader cursor=5
+  context range=0..4 nodes=[word@0..4] args=[]
+  error w: Expected whitespace to end one argument, but found trailing data at position 6: word h<--[HERE]
+  exec err Expected whitespace to end one argument, but found trailing data at position 6: word h<--[HERE] @6
+case 2 [quoted "hi there"]
+  reader cursor=17
+  context range=0..17 nodes=[quoted@0..6, s@7..17] args=[s@7..17]
+  consumer true 8
+  exec ok 8
+case 2 [quoted 'single \' esc']
+  reader cursor=22
+  context range=0..22 nodes=[quoted@0..6, s@7..22] args=[s@7..22]
+  consumer true 12
+  exec ok 12
+case 2 [quoted "unterminated]
+  reader cursor=7
+  context range=0..6 nodes=[quoted@0..6] args=[]
+  error s: Unclosed quoted string at position 20: ...terminated<--[HERE]
+  exec err Unclosed quoted string at position 20: ...terminated<--[HERE] @20
+case 2 [quoted "bad \x"]
+  reader cursor=7
+  context range=0..6 nodes=[quoted@0..6] args=[]
+  error s: Invalid escape sequence 'x' in quoted string at position 13: ...ted "bad \<--[HERE]
+  exec err Invalid escape sequence 'x' in quoted string at position 13: ...ted "bad \<--[HERE] @13
+case 2 [quoted plain]
+  reader cursor=12
+  context range=0..12 nodes=[quoted@0..6, s@7..12] args=[s@7..12]
+  consumer true 5
+  exec ok 5
+case 2 [quoted "a"b]
+  reader cursor=7
+  context range=0..6 nodes=[quoted@0..6] args=[]
+  error s: Expected whitespace to end one argument, but found trailing data at position 10: quoted "a"<--[HERE]
+  exec err Expected whitespace to end one argument, but found trailing data at position 10: quoted "a"<--[HERE] @10
+case 2 [quoted "😀 emoji" ]
+  reader cursor=17
+  context range=0..17 nodes=[quoted@0..6, s@7..17] args=[s@7..17]
+  exec err Incorrect argument for command at position 17: ..."😀 emoji"<--[HERE] @17
+case 2 [greedy anything goes "here" 😀]
+  reader cursor=30
+  context range=0..30 nodes=[greedy@0..6, g@7..30] args=[g@7..30]
+  consumer true 23
+  exec ok 23
+case 2 [admin]
+  reader cursor=5
+  context range=0..5 nodes=[admin@0..5] args=[]
+  consumer true 42
+  exec ok 42
+case 2 [admin kick bob]
+  reader cursor=14
+  context range=0..14 nodes=[admin@0..5, kick@6..10, target@11..14] args=[target@11..14]
+  consumer true 7
+  exec ok 7
+case 2 [admin kick]
+  reader cursor=10
+  context range=0..10 nodes=[admin@0..5, kick@6..10] args=[]
+  consumer false 0
+  exec err Unknown command at position 10: admin kick<--[HERE] @10
+case 2 [opt]
+  reader cursor=3
+  context range=0..3 nodes=[opt@0..3] args=[]
+  consumer true 1
+  exec ok 1
+case 2 [opt 1]
+  reader cursor=5
+  context range=0..5 nodes=[opt@0..3, a@4..5] args=[a@4..5]
+  consumer true 1
+  exec ok 1
+case 2 [opt 1 2]
+  reader cursor=7
+  context range=0..7 nodes=[opt@0..3, a@4..5, b@6..7] args=[a@4..5, b@6..7]
+  consumer false 0
+  exec err Unknown command at position 7: opt 1 2<--[HERE] @7
+case 2 [opt 1 2 end]
+  reader cursor=11
+  context range=0..11 nodes=[opt@0..3, a@4..5, b@6..7, end@8..11] args=[a@4..5, b@6..7]
+  consumer true 3
+  exec ok 3
+case 2 [opt 1 2 nope]
+  reader cursor=8
+  context range=0..7 nodes=[opt@0..3, a@4..5, b@6..7] args=[a@4..5, b@6..7]
+  exec err Incorrect argument for command at position 8: opt 1 2 <--[HERE] @8
+case 2 [again int 3]
+  reader cursor=11
+  context range=0..5 nodes=[again@0..5] args=[]
+  child range=6..11 nodes=[int@6..9, i@10..11] args=[i@10..11]
+  consumer true 3
+  exec ok 3
+case 2 [again again admin]
+  reader cursor=17
+  context range=0..5 nodes=[again@0..5] args=[]
+  child range=6..11 nodes=[again@6..11] args=[]
+  child range=12..17 nodes=[admin@12..17] args=[]
+  consumer true 42
+  exec ok 42
+case 2 [alias 4]
+  reader cursor=7
+  context range=0..5 nodes=[alias@0..5] args=[]
+  child range=6..7 nodes=[i@6..7] args=[i@6..7]
+  consumer true 4
+  exec ok 4
+case 2 [alias]
+  reader cursor=5
+  context range=0..5 nodes=[alias@0..5] args=[]
+  consumer false 0
+  exec err Unknown command at position 5: alias<--[HERE] @5
+case 2 [as 2 admin]
+  reader cursor=10
+  context range=0..4 nodes=[as@0..2, n@3..4] args=[n@3..4]
+  child range=5..10 nodes=[admin@5..10] args=[]
+  consumer true 42
+  exec ok 42
+case 2 [as 2 admin kick x]
+  reader cursor=17
+  context range=0..4 nodes=[as@0..2, n@3..4] args=[n@3..4]
+  child range=5..17 nodes=[admin@5..10, kick@11..15, target@16..17] args=[target@16..17]
+  consumer true 7
+  exec ok 7
+case 2 [as x]
+  reader cursor=3
+  context range=0..2 nodes=[as@0..2] args=[]
+  error n: Expected integer at position 3: as <--[HERE]
+  exec err Expected integer at position 3: as <--[HERE] @3
+case 2 [fork admin]
+  reader cursor=10
+  context range=0..4 nodes=[fork@0..4] args=[]
+  child range=5..10 nodes=[admin@5..10] args=[]
+  consumer true 42
+  consumer true 42
+  consumer true 42
+  exec ok 3
+case 2 [fork fail]
+  reader cursor=9
+  context range=0..4 nodes=[fork@0..4] args=[]
+  child range=5..9 nodes=[fail@5..9] args=[]
+  consumer false 0
+  consumer false 0
+  consumer false 0
+  exec ok 0
+case 2 [fork int 3]
+  reader cursor=10
+  context range=0..4 nodes=[fork@0..4] args=[]
+  child range=5..10 nodes=[int@5..8, i@9..10] args=[i@9..10]
+  consumer true 3
+  consumer true 3
+  consumer true 3
+  exec ok 3
+case 2 [as 1 fork int 2]
+  reader cursor=15
+  context range=0..4 nodes=[as@0..2, n@3..4] args=[n@3..4]
+  child range=5..9 nodes=[fork@5..9] args=[]
+  child range=10..15 nodes=[int@10..13, i@14..15] args=[i@14..15]
+  consumer true 2
+  consumer true 2
+  consumer true 2
+  exec ok 3
+case 2 [fail]
+  reader cursor=4
+  context range=0..4 nodes=[fail@0..4] args=[]
+  consumer false 0
+  exec err boom @-1
+case 2 [suggest q]
+  reader cursor=9
+  context range=0..9 nodes=[suggest@0..7, x@8..9] args=[x@8..9]
+  consumer true 3
+  exec ok 3
+case 2 [MiXeD]
+  reader cursor=5
+  context range=0..5 nodes=[MiXeD@0..5] args=[]
+  consumer true 9
+  exec ok 9
+case 2 [mixed]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 2 [empty]
+  reader cursor=5
+  context range=0..5 nodes=[empty@0..5] args=[]
+  consumer false 0
+  exec err Unknown command at position 5: empty<--[HERE] @5
+case 2 [amb 1]
+  reader cursor=5
+  context range=0..5 nodes=[amb@0..3, 1@4..5] args=[]
+  consumer true 3
+  exec ok 3
+case 2 [amb 5]
+  reader cursor=5
+  context range=0..5 nodes=[amb@0..3, a@4..5] args=[a@4..5]
+  consumer true 1
+  exec ok 1
+case 2 [amb x]
+  reader cursor=5
+  context range=0..5 nodes=[amb@0..3, b@4..5] args=[b@4..5]
+  consumer true 2
+  exec ok 2
+case 2 [amb -3]
+  reader cursor=6
+  context range=0..6 nodes=[amb@0..3, a@4..6] args=[a@4..6]
+  consumer true 1
+  exec ok 1
+case 2 [int 5 ]
+  reader cursor=5
+  context range=0..5 nodes=[int@0..3, i@4..5] args=[i@4..5]
+  exec err Incorrect argument for command at position 5: int 5<--[HERE] @5
+case 2 [ int 5]
+  reader cursor=0
+  context range=0..0 nodes=[] args=[]
+  exec err Unknown command at position 0: <--[HERE] @0
+case 2 [word 😀]
+  reader cursor=5
+  context range=0..4 nodes=[word@0..4] args=[]
+  error w: Expected whitespace to end one argument, but found trailing data at position 5: word <--[HERE]
+  exec err Expected whitespace to end one argument, but found trailing data at position 5: word <--[HERE] @5
