@@ -2,17 +2,19 @@
 
 use bytes::BytesMut;
 use lux_protocol::codec::decode_exact;
-use lux_protocol::{ConnectionProtocol, Decode, DecodeError, Encode, Packet, PacketFlow};
+use lux_protocol::{
+    ConnectionProtocol, Decode, DecodeError, Encode, EncodeError, Packet, PacketFlow,
+};
 
 fn hex<T: Encode>(v: &T) -> String {
     let mut w = BytesMut::new();
-    v.encode(&mut w);
+    v.encode(&mut w).unwrap();
     w.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn rt<T: Encode + Decode + PartialEq + std::fmt::Debug>(v: T) {
     let mut w = BytesMut::new();
-    v.encode(&mut w);
+    v.encode(&mut w).unwrap();
     assert_eq!(decode_exact::<T>(&w).unwrap(), v);
 }
 
@@ -77,7 +79,7 @@ fn limits_apply() {
     // host of 256 UTF-16 units > 255
     let mut w = BytesMut::new();
     w.extend_from_slice(&[0x89, 0x06]);
-    lux_protocol::codec::write_string(&mut w, &"a".repeat(256), 32767);
+    lux_protocol::codec::write_string(&mut w, &"a".repeat(256), 32767).unwrap();
     assert!(matches!(
         Intention::decode(&mut &w[..]),
         Err(DecodeError::TooLarge { .. })
@@ -92,9 +94,15 @@ fn limits_apply() {
 }
 
 #[test]
-#[should_panic(expected = "3 elements exceeded max size of: 2")]
-fn limit_on_encode_panics() {
-    Tuple(0, 0, vec![true; 3]).encode(&mut BytesMut::new());
+fn limit_on_encode_fails() {
+    assert!(matches!(
+        Tuple(0, 0, vec![true; 3]).encode(&mut BytesMut::new()),
+        Err(EncodeError::TooLarge {
+            what: "collection",
+            len: 3,
+            max: 2
+        })
+    ));
 }
 
 #[test]

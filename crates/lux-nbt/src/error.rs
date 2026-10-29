@@ -2,6 +2,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum NbtError {
     /// `EOFException` from `DataInput`.
+    // deviation: Java's EOFException has a null message; we print a readable one instead.
     #[error("unexpected end of NBT data")]
     Eof,
     #[error(transparent)]
@@ -24,8 +25,13 @@ pub enum NbtError {
     #[error("{0}")]
     MalformedUtf(String),
     /// `UTFDataFormatException` from `DataOutput.writeUTF`: encoded form exceeds 65535 bytes.
-    #[error("encoded string too long: {0} bytes")]
-    StringTooLong(usize),
+    /// `head`/`tail` are the first/last 8 UTF-16 units (lossy where a surrogate pair is cut).
+    #[error("encoded string ({head}...{tail}) too long: {len} bytes")]
+    StringTooLong {
+        head: String,
+        tail: String,
+        len: usize,
+    },
     #[error("Root tag must be a named compound tag")]
     RootNotCompound,
 }

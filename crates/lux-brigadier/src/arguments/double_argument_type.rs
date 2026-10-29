@@ -1,7 +1,7 @@
 //! port: com.mojang.brigadier.arguments.DoubleArgumentType @1.3.11
 
 use crate::context::CommandContext;
-use crate::java_number::double_to_string;
+use lux_jcompat::number::double_to_string;
 
 numeric_argument_type!(
     DoubleArgumentType,

@@ -23,7 +23,8 @@ pub trait RandomSource: Send {
 
     // port: net.minecraft.util.RandomSource#nextIntBetweenInclusive
     fn next_int_between_inclusive(&mut self, min: i32, max_inclusive: i32) -> i32 {
-        self.next_int_bounded(max_inclusive - min + 1) + min
+        self.next_int_bounded(max_inclusive.wrapping_sub(min).wrapping_add(1))
+            .wrapping_add(min)
     }
 
     // port: net.minecraft.util.RandomSource#triangle(double,double)
@@ -47,7 +48,7 @@ pub trait RandomSource: Send {
     // port: net.minecraft.util.RandomSource#nextInt(int,int)
     fn next_int_range(&mut self, origin: i32, bound: i32) -> i32 {
         assert!(origin < bound, "bound - origin is non positive");
-        origin + self.next_int_bounded(bound - origin)
+        origin.wrapping_add(self.next_int_bounded(bound.wrapping_sub(origin)))
     }
 }
 

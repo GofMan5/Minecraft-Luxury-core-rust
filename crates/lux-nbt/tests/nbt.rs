@@ -1,6 +1,7 @@
 use std::io::Read;
 
 use flate2::read::MultiGzDecoder;
+use lux_jcompat::JavaString;
 use lux_nbt::{CompoundTag, ListTag, NbtAccounter, NbtError, Tag, io, read_network, write_network};
 use proptest::prelude::*;
 
@@ -134,7 +135,7 @@ fn compound_key_order_is_java_hashmap_order() {
         .map(|(k, v)| (k, Tag::Byte(v)))
         .into_iter()
         .collect();
-    let keys: Vec<&str> = c.iter().map(|(k, _)| k.as_str()).collect();
+    let keys: Vec<String> = c.iter().map(|(k, _)| k.to_string()).collect();
     assert_eq!(keys, ["a", "b", "c"]);
 }
 
@@ -145,17 +146,19 @@ fn long_string_network_fails_file_falls_back() {
     let long = "a".repeat(65536);
     let mut out = vec![0xAA];
     assert!(matches!(
-        write_network(&Tag::String(long.clone()), &mut out),
-        Err(NbtError::StringTooLong(65536))
+        write_network(&Tag::String(long.as_str().into()), &mut out),
+        Err(NbtError::StringTooLong { len: 65536, .. })
     ));
     assert_eq!(out, [0xAA], "nothing written on failure");
 
-    let c: CompoundTag = [(long.clone(), Tag::String(long))].into_iter().collect();
+    let c: CompoundTag = [(long.clone(), Tag::String(long.into()))]
+        .into_iter()
+        .collect();
     let mut file = Vec::new();
     io::write(&c, &mut file).unwrap();
     assert_eq!(file, [10, 0, 0, 8, 0, 0, 0, 0, 0]);
 
-    let ok = Tag::String("a".repeat(65535));
+    let ok = Tag::String("a".repeat(65535).into());
     assert_eq!(net(&ok).len(), 1 + 2 + 65535);
 }
 
@@ -165,11 +168,80 @@ fn mutf8_on_the_wire() {
         net(&Tag::String("😀".into())),
         [8, 0, 6, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]
     );
-    // Lone surrogate → U+FFFD (deviation), still accounted as one UTF-16 unit.
+    // A lone surrogate is kept as-is and accounted as one UTF-16 unit.
+    let bytes = [8, 0, 3, 0xED, 0xA0, 0xBD];
     let mut acc = NbtAccounter::unlimited_heap();
-    let t = read_net(&[8, 0, 3, 0xED, 0xA0, 0xBD], &mut acc).unwrap();
-    assert_eq!(t, Tag::String("\u{FFFD}".into()));
+    let t = read_net(&bytes, &mut acc).unwrap();
+    assert_eq!(t, Tag::String(JavaString::from_utf16(vec![0xD83D])));
     assert_eq!(acc.usage(), 36 + 2);
+    assert_eq!(net(&t), bytes);
+}
+
+/// Keys U+D800 and U+DC00 are distinct Java strings: two entries, both charged as new keys,
+/// and the bytes survive a round trip (Java writes them back unchanged).
+#[test]
+fn lone_surrogate_keys_stay_distinct() {
+    let bytes = [
+        10, // compound
+        1, 0, 3, 0xED, 0xA0, 0x80, 1, // "\uD800": Byte 1
+        1, 0, 3, 0xED, 0xB0, 0x80, 2, // "\uDC00": Byte 2
+        0,
+    ];
+    let mut acc = NbtAccounter::unlimited_heap();
+    let Tag::Compound(c) = read_net(&bytes, &mut acc).unwrap() else {
+        panic!("not a compound")
+    };
+    assert_eq!(c.len(), 2);
+    // compound 48 + per entry (key 28 + 2·1, byte 9, new key 36).
+    assert_eq!(acc.usage(), 48 + 2 * (28 + 2 + 9 + 36));
+    let mut sorted: Vec<Vec<u16>> = c.iter().map(|(k, _)| k.units().collect()).collect();
+    sorted.sort();
+    assert_eq!(sorted, [[0xD800], [0xDC00]]);
+    assert!(c.get("\u{FFFD}").is_none());
+    assert_eq!(net(&Tag::Compound(c)), bytes);
+}
+
+/// `NbtIo.write` goes through `DataOutputStream.writeFloat/writeDouble`
+/// (`floatToIntBits`/`doubleToLongBits`): every NaN becomes canonical. The network path
+/// (Netty `ByteBuf`) keeps the raw bits.
+#[test]
+fn nan_bits_file_canonical_network_raw() {
+    let f = f32::from_bits(0xFFC0_0001);
+    let d = f64::from_bits(0x7FF0_0000_0000_0001);
+    assert_eq!(net(&Tag::Float(f)), [5, 0xFF, 0xC0, 0, 1]);
+    assert_eq!(net(&Tag::Double(d)), [6, 0x7F, 0xF0, 0, 0, 0, 0, 0, 1]);
+
+    let c: CompoundTag = [("f", Tag::Float(f)), ("d", Tag::Double(d))]
+        .into_iter()
+        .collect();
+    let mut file = Vec::new();
+    io::write(&c, &mut file).unwrap();
+    let back = io::read(&mut &file[..], &mut NbtAccounter::unlimited_heap()).unwrap();
+    let Some(Tag::Float(f2)) = back.get("f") else {
+        panic!()
+    };
+    let Some(Tag::Double(d2)) = back.get("d") else {
+        panic!()
+    };
+    assert_eq!(f2.to_bits(), 0x7FC0_0000);
+    assert_eq!(d2.to_bits(), 0x7FF8_0000_0000_0000);
+
+    let mut unnamed = Vec::new();
+    io::write_unnamed(&Tag::Float(f), &mut unnamed);
+    assert_eq!(unnamed, [5, 0, 0, 0x7F, 0xC0, 0, 0]);
+}
+
+/// `FloatTag`/`DoubleTag.TYPE.load` go through `valueOf`: -0.0 on the wire reads as `ZERO`.
+#[test]
+fn negative_zero_reads_as_zero() {
+    let mut acc = NbtAccounter::unlimited_heap();
+    let f = read_net(&net(&Tag::Float(-0.0)), &mut acc).unwrap();
+    let d = read_net(&net(&Tag::Double(-0.0)), &mut acc).unwrap();
+    assert!(matches!(f, Tag::Float(v) if v.to_bits() == 0));
+    assert!(matches!(d, Tag::Double(v) if v.to_bits() == 0));
+    assert_eq!(net(&f), [5, 0, 0, 0, 0]);
+    assert!(matches!(Tag::float(-1.5), Tag::Float(v) if v == -1.5));
+    assert!(matches!(Tag::double(f64::NAN), Tag::Double(v) if v.is_nan()));
 }
 
 // ------------------------------------------------------------ accounter
@@ -238,7 +310,7 @@ fn nested_compounds(n: usize) -> Vec<u8> {
     v
 }
 
-/// Runs `f` on a thread with `mb` MiB of stack: 512 nested levels need ~2.5 KiB/level in debug (release fits in 2 MiB).
+/// Runs `f` on a thread with `mb` MiB of stack (reading is iterative, so depth needs none).
 fn with_stack(mb: usize, f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(mb << 20)
@@ -250,18 +322,35 @@ fn with_stack(mb: usize, f: impl FnOnce() + Send + 'static) {
 
 #[test]
 fn depth_boundary() {
-    with_stack(4, depth_boundary_inner);
+    with_stack(1, depth_boundary_inner);
 }
 
 fn depth_boundary_inner() {
+    let deep = nested_compounds(512);
     let mut acc = NbtAccounter::unlimited_heap();
-    read_net(&nested_compounds(512), &mut acc).unwrap();
+    let tag = read_net(&deep, &mut acc).unwrap();
     assert_eq!(acc.depth(), 0);
-    let err = read_net(&nested_compounds(513), &mut NbtAccounter::unlimited_heap()).unwrap_err();
+    // Both writers handle the same depth (they are iterative too).
+    assert_eq!(net(&tag), deep);
+    let Tag::Compound(c) = &tag else { panic!() };
+    let mut file = Vec::new();
+    io::write(c, &mut file).unwrap();
+    assert_eq!(file[..3], [10, 0, 0]);
+    assert_eq!(file[3..], deep[1..]);
+
+    let mut acc = NbtAccounter::unlimited_heap();
+    let err = read_net(&nested_compounds(513), &mut acc).unwrap_err();
     assert_eq!(
         err.to_string(),
         "Tried to read NBT tag with too high complexity, depth > 512"
     );
+    assert_eq!(acc.depth(), 0);
+    // Truncated mid-nesting: every open container is popped.
+    let cut = nested_compounds(300);
+    let mut acc = NbtAccounter::unlimited_heap();
+    let err = read_net(&cut[..cut.len() - 5], &mut acc).unwrap_err();
+    assert!(matches!(err, NbtError::Eof));
+    assert_eq!(acc.depth(), 0);
 
     // Lists count too: 511 compounds + 1 list at the bottom.
     let with_list = |compounds: usize| {
@@ -313,10 +402,14 @@ fn arb_tag() -> impl Strategy<Value = Tag> {
         any::<i32>().prop_map(Tag::Int),
         any::<i64>().prop_map(Tag::Long),
         // Any bits, NaN included: NaN trees are compared by bytes only.
-        any::<u32>().prop_map(|b| Tag::Float(f32::from_bits(b))),
-        any::<u64>().prop_map(|b| Tag::Double(f64::from_bits(b))),
+        // Built through valueOf like every vanilla tag, so no -0.0.
+        any::<u32>().prop_map(|b| Tag::float(f32::from_bits(b))),
+        any::<u64>().prop_map(|b| Tag::double(f64::from_bits(b))),
         prop::collection::vec(any::<i8>(), 0..8).prop_map(Tag::ByteArray),
-        "\\PC{0,6}".prop_map(Tag::String),
+        "\\PC{0,6}".prop_map(|s| Tag::String(s.into())),
+        // Arbitrary UTF-16, lone surrogates included.
+        prop::collection::vec(any::<u16>(), 0..4)
+            .prop_map(|u| Tag::String(JavaString::from_utf16(u))),
         prop::collection::vec(any::<i32>(), 0..4).prop_map(Tag::IntArray),
         prop::collection::vec(any::<i64>(), 0..4).prop_map(Tag::LongArray),
     ];

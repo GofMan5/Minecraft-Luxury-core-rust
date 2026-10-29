@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::ambiguity_consumer::AmbiguityConsumer;
+use crate::arguments::ArgumentParseError;
 use crate::builder::{ArgumentBuilder, LiteralArgumentBuilder};
 use crate::context::{CommandContextBuilder, ContextChain};
 use crate::exceptions::{CommandSyntaxException, built_in_exceptions};
@@ -108,8 +109,6 @@ impl<S: Clone + 'static> CommandDispatcher<S> {
     }
 
     // port: com.mojang.brigadier.CommandDispatcher#parseNodes h=f33940b3
-    // deviation: Java maps a RuntimeException thrown by a node's parse to
-    // `dispatcherParseException`; Rust panics propagate instead.
     fn parse_nodes(
         &self,
         node: &Arc<CommandNode<S>>,
@@ -125,7 +124,14 @@ impl<S: Clone + 'static> CommandDispatcher<S> {
             }
             let mut context = context_so_far.copy();
             let mut reader = original_reader.clone();
-            let parsed = child.parse(&mut reader, &mut context).and_then(|()| {
+            let parsed = match child.parse(&mut reader, &mut context) {
+                Ok(()) => Ok(()),
+                Err(ArgumentParseError::Syntax(e)) => Err(e),
+                Err(ArgumentParseError::Runtime(m)) => Err(built_in_exceptions()
+                    .dispatcher_parse_exception()
+                    .create_with_context(&reader, &m)),
+            };
+            let parsed = parsed.and_then(|()| {
                 if reader.can_read() && reader.peek() != ARGUMENT_SEPARATOR_CHAR {
                     Err(built_in_exceptions()
                         .dispatcher_expected_argument_separator()

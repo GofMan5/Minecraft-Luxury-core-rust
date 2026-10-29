@@ -9,6 +9,7 @@ pub mod java_util;
 mod md5;
 pub mod mth;
 mod mth_atan_tab;
+pub mod number;
 pub mod random;
 pub mod string;
 
@@ -17,4 +18,5 @@ pub use fastutil::{
     ObjOpenHashSet,
 };
 pub use java_hash::JavaHash;
-pub use java_util::{JavaHashMap, JavaHashSet};
+pub use java_util::{Equivalent, JavaHashMap, JavaHashSet};
+pub use string::JavaString;

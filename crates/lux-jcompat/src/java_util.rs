@@ -11,6 +11,23 @@ use std::fmt;
 
 use crate::java_hash::JavaHash;
 
+/// A lookup key for maps keyed by `K`: hashes like `K` (Java `hashCode`) and compares
+/// equal to the matching `K`. Blanket-implemented for everything `K` borrows as.
+pub trait Equivalent<K: ?Sized>: JavaHash {
+    fn equivalent(&self, key: &K) -> bool;
+    /// `compareTo` against the key, if both are `Comparable` (tree-bin descent).
+    fn compare_key(&self, key: &K) -> Option<Ordering>;
+}
+
+impl<Q: JavaHash + Eq + ?Sized, K: Borrow<Q> + ?Sized> Equivalent<K> for Q {
+    fn equivalent(&self, key: &K) -> bool {
+        self == key.borrow()
+    }
+    fn compare_key(&self, key: &K) -> Option<Ordering> {
+        self.java_compare(key.borrow())
+    }
+}
+
 const DEFAULT_INITIAL_CAPACITY: usize = 16;
 const MAXIMUM_CAPACITY: usize = 1 << 30;
 const TREEIFY_THRESHOLD: i32 = 8;
@@ -758,43 +775,27 @@ impl<K: JavaHash + Eq, V> JavaHashMap<K, V> {
         None
     }
 
-    pub fn get<Q>(&self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-        Q: JavaHash + Eq + ?Sized,
-    {
+    pub fn get<Q: Equivalent<K> + ?Sized>(&self, key: &Q) -> Option<&V> {
         self.get_node(key).map(|i| &self.nd(i).value)
     }
 
-    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-        Q: JavaHash + Eq + ?Sized,
-    {
+    pub fn get_mut<Q: Equivalent<K> + ?Sized>(&mut self, key: &Q) -> Option<&mut V> {
         self.get_node(key).map(|i| &mut self.nm(i).value)
     }
 
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: JavaHash + Eq + ?Sized,
-    {
+    pub fn contains_key<Q: Equivalent<K> + ?Sized>(&self, key: &Q) -> bool {
         self.get_node(key).is_some()
     }
 
     // port: java.util.HashMap#getNode
-    fn get_node<Q>(&self, key: &Q) -> Link
-    where
-        K: Borrow<Q>,
-        Q: JavaHash + Eq + ?Sized,
-    {
+    fn get_node<Q: Equivalent<K> + ?Sized>(&self, key: &Q) -> Link {
         if self.table.is_empty() {
             return None;
         }
         let h = spread(key.java_hash());
         let first = self.table[self.index_in(h)]?;
         let f = self.nd(first);
-        if f.hash == h && f.key.borrow() == key {
+        if f.hash == h && key.equivalent(&f.key) {
             return Some(first);
         }
         let mut e = f.next?;
@@ -803,7 +804,7 @@ impl<K: JavaHash + Eq, V> JavaHashMap<K, V> {
         }
         loop {
             let n = self.nd(e);
-            if n.hash == h && n.key.borrow() == key {
+            if n.hash == h && key.equivalent(&n.key) {
                 return Some(e);
             }
             e = n.next?;
@@ -811,11 +812,7 @@ impl<K: JavaHash + Eq, V> JavaHashMap<K, V> {
     }
 
     // port: java.util.HashMap.TreeNode#find
-    fn find<Q>(&self, p: usize, h: i32, key: &Q) -> Link
-    where
-        K: Borrow<Q>,
-        Q: JavaHash + Eq + ?Sized,
-    {
+    fn find<Q: Equivalent<K> + ?Sized>(&self, p: usize, h: i32, key: &Q) -> Link {
         let mut p = Some(p);
         while let Some(pi) = p {
             let n = self.nd(pi);
@@ -824,13 +821,13 @@ impl<K: JavaHash + Eq, V> JavaHashMap<K, V> {
                 p = pl;
             } else if n.hash < h {
                 p = pr;
-            } else if n.key.borrow() == key {
+            } else if key.equivalent(&n.key) {
                 return Some(pi);
             } else if pl.is_none() {
                 p = pr;
             } else if pr.is_none() {
                 p = pl;
-            } else if let Some(o) = key.java_compare(n.key.borrow()).filter(|o| o.is_ne()) {
+            } else if let Some(o) = key.compare_key(&n.key).filter(|o| o.is_ne()) {
                 p = if o.is_lt() { pl } else { pr };
             } else if let Some(q) = pr.and_then(|r| self.find(r, h, key)) {
                 return Some(q);
@@ -959,18 +956,14 @@ impl<K: JavaHash + Eq, V> JavaHashMap<K, V> {
     }
 
     // port: java.util.HashMap#removeNode
-    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: JavaHash + Eq + ?Sized,
-    {
+    pub fn remove<Q: Equivalent<K> + ?Sized>(&mut self, key: &Q) -> Option<V> {
         if self.table.is_empty() {
             return None;
         }
         let h = spread(key.java_hash());
         let index = self.index_in(h);
         let mut p = self.table[index]?;
-        let node = if self.nd(p).hash == h && self.nd(p).key.borrow() == key {
+        let node = if self.nd(p).hash == h && key.equivalent(&self.nd(p).key) {
             p
         } else {
             let mut e = self.nd(p).next?;
@@ -979,7 +972,7 @@ impl<K: JavaHash + Eq, V> JavaHashMap<K, V> {
             } else {
                 loop {
                     let n = self.nd(e);
-                    if n.hash == h && n.key.borrow() == key {
+                    if n.hash == h && key.equivalent(&n.key) {
                         break e;
                     }
                     p = e;
@@ -1165,19 +1158,11 @@ impl<K: JavaHash + Eq> JavaHashSet<K> {
         self.map.insert(k, ()).is_none()
     }
 
-    pub fn contains<Q>(&self, k: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: JavaHash + Eq + ?Sized,
-    {
+    pub fn contains<Q: Equivalent<K> + ?Sized>(&self, k: &Q) -> bool {
         self.map.contains_key(k)
     }
 
-    pub fn remove<Q>(&mut self, k: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: JavaHash + Eq + ?Sized,
-    {
+    pub fn remove<Q: Equivalent<K> + ?Sized>(&mut self, k: &Q) -> bool {
         self.map.remove(k).is_some()
     }
 }

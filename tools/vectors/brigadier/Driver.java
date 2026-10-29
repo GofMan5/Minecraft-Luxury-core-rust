@@ -14,7 +14,6 @@
 //   suggest.txt    completion suggestions at a cursor
 //   usage.txt      getAllUsage / getSmartUsage / getPath / findAmbiguities
 //   reader.txt     StringReader reads: value (doubles/floats as raw bits) or message, end cursor
-//   numbers.txt    Double.toString / Float.toString keyed by raw bits
 
 import static com.mojang.brigadier.arguments.BoolArgumentType.bool;
 import static com.mojang.brigadier.arguments.BoolArgumentType.getBool;
@@ -256,32 +255,6 @@ public class Driver {
         }
     }
 
-    static void numbers(PrintWriter w) {
-        List<Double> ds = new ArrayList<>(List.of(
-            0.0, -0.0, 1.0, -1.0, 0.1, 0.5, 1e-3, 9.999e-4, 1e7, 9999999.999, 1e-5, 123456789.0, 1e21, 1e22,
-            1e23, 2e-323, Double.MIN_VALUE, Double.MIN_NORMAL, Double.MAX_VALUE, 1.0 / 3, 2.0 / 3, 100.0,
-            Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NaN, 4.35, 0.3, 5e-324, 1.7976931348623157e308));
-        Random rnd = new Random(42);
-        for (int i = 0; i < 300; i++) {
-            ds.add(Double.longBitsToDouble(rnd.nextLong()));
-            ds.add((rnd.nextDouble() - 0.5) * Math.pow(10, rnd.nextInt(30) - 10));
-        }
-        for (double d : ds) {
-            w.println(String.format("d %016x %s", Double.doubleToRawLongBits(d), Double.toString(d)));
-        }
-        List<Float> fs = new ArrayList<>(List.of(
-            0.0f, -0.0f, 1.0f, 0.1f, 1e-3f, 9.999e-4f, 1e7f, 9999999f, 1e10f, Float.MIN_VALUE,
-            Float.MIN_NORMAL, Float.MAX_VALUE, 1.0f / 3, 16777216f, 16777217f, 2.5f, -1.5f, 1.4e-45f,
-            Float.POSITIVE_INFINITY, Float.NaN));
-        for (int i = 0; i < 300; i++) {
-            fs.add(Float.intBitsToFloat(rnd.nextInt()));
-            fs.add((float) ((rnd.nextDouble() - 0.5) * Math.pow(10, rnd.nextInt(20) - 6)));
-        }
-        for (float f : fs) {
-            w.println(String.format("f %08x %s", Float.floatToRawIntBits(f), Float.toString(f)));
-        }
-    }
-
     interface Writer {
         void write(PrintWriter w) throws Exception;
     }
@@ -298,6 +271,5 @@ public class Driver {
         file(dir, "suggest.txt", Driver::suggest);
         file(dir, "usage.txt", Driver::usage);
         file(dir, "reader.txt", Driver::reader);
-        file(dir, "numbers.txt", Driver::numbers);
     }
 }

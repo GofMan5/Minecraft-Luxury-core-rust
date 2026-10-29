@@ -192,7 +192,7 @@ pub fn chessboard_distance(x0: i32, z0: i32, x1: i32, z1: i32) -> i32 {
 pub fn floor_div(a: i32, b: i32) -> i32 {
     let q = a.wrapping_div(b);
     if (a ^ b) < 0 && q.wrapping_mul(b) != a {
-        q - 1
+        q.wrapping_sub(1)
     } else {
         q
     }
@@ -202,7 +202,7 @@ pub fn floor_div(a: i32, b: i32) -> i32 {
 pub fn floor_div_i64(a: i64, b: i64) -> i64 {
     let q = a.wrapping_div(b);
     if (a ^ b) < 0 && q.wrapping_mul(b) != a {
-        q - 1
+        q.wrapping_sub(1)
     } else {
         q
     }
@@ -213,7 +213,9 @@ pub fn next_int(random: &mut dyn RandomSource, min_inclusive: i32, max_inclusive
     if min_inclusive >= max_inclusive {
         min_inclusive
     } else {
-        random.next_int_bounded(max_inclusive - min_inclusive + 1) + min_inclusive
+        random
+            .next_int_bounded(max_inclusive.wrapping_sub(min_inclusive).wrapping_add(1))
+            .wrapping_add(min_inclusive)
     }
 }
 
@@ -398,7 +400,7 @@ pub fn ceillog2(input: i32) -> i32 {
 
 // port: net.minecraft.util.Mth#log2
 pub fn log2(input: i32) -> i32 {
-    ceillog2(input) - i32::from(!is_power_of_two(input))
+    ceillog2(input).wrapping_sub(i32::from(!is_power_of_two(input)))
 }
 
 // port: net.minecraft.util.Mth#frac(float)
@@ -519,15 +521,15 @@ pub fn murmur_hash3_mixer(hash: i32) -> i32 {
 
 // port: net.minecraft.util.Mth#binarySearch
 pub fn binary_search(mut from: i32, to: i32, condition: impl Fn(i32) -> bool) -> i32 {
-    let mut len = to - from;
+    let mut len = to.wrapping_sub(from);
     while len > 0 {
         let half = len / 2;
-        let middle = from + half;
+        let middle = from.wrapping_add(half);
         if condition(middle) {
             len = half;
         } else {
-            from = middle + 1;
-            len -= half + 1;
+            from = middle.wrapping_add(1);
+            len = len.wrapping_sub(half.wrapping_add(1));
         }
     }
     from
@@ -535,13 +537,14 @@ pub fn binary_search(mut from: i32, to: i32, condition: impl Fn(i32) -> bool) ->
 
 // port: net.minecraft.util.Mth#lerpInt
 pub fn lerp_int(alpha: f32, p0: i32, p1: i32) -> i32 {
-    p0 + floor_f32(alpha * (p1 - p0) as f32)
+    p0.wrapping_add(floor_f32(alpha * p1.wrapping_sub(p0) as f32))
 }
 
 // port: net.minecraft.util.Mth#lerpDiscrete
 pub fn lerp_discrete(alpha: f32, p0: i32, p1: i32) -> i32 {
-    let delta = p1 - p0;
-    p0 + floor_f32(alpha * (delta - 1) as f32) + i32::from(alpha > 0.0)
+    let delta = p1.wrapping_sub(p0);
+    p0.wrapping_add(floor_f32(alpha * delta.wrapping_sub(1) as f32))
+        .wrapping_add(i32::from(alpha > 0.0))
 }
 
 // port: net.minecraft.util.Mth#lerp(float,float,float)
@@ -626,7 +629,9 @@ pub fn random_between_inclusive(
     min: i32,
     max_inclusive: i32,
 ) -> i32 {
-    random.next_int_bounded(max_inclusive - min + 1) + min
+    random
+        .next_int_bounded(max_inclusive.wrapping_sub(min).wrapping_add(1))
+        .wrapping_add(min)
 }
 
 // port: net.minecraft.util.Mth#randomBetween

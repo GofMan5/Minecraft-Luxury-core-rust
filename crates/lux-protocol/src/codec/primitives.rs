@@ -1,5 +1,6 @@
 //! `Encode`/`Decode` for primitives and small composites (docs/protocol/00-primitives.md §1–§11, §18).
 
+use crate::EncodeError;
 use bytes::{BufMut, Bytes, BytesMut};
 use uuid::Uuid;
 
@@ -12,7 +13,9 @@ use super::{
 macro_rules! be_num {
     ($($t:ty => $put:ident),* $(,)?) => {$(
         impl Encode for $t {
-            fn encode(&self, w: &mut BytesMut) { w.$put(*self); }
+            fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> { w.$put(*self);
+                Ok(())
+            }
         }
         impl Decode for $t {
             fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
@@ -25,8 +28,9 @@ be_num!(i8 => put_i8, u8 => put_u8, i16 => put_i16, u16 => put_u16, i32 => put_i
         f32 => put_f32, f64 => put_f64);
 
 impl Encode for bool {
-    fn encode(&self, w: &mut BytesMut) {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
         w.put_u8(*self as u8);
+        Ok(())
     }
 }
 impl Decode for bool {
@@ -38,8 +42,9 @@ impl Decode for bool {
 
 // port: net.minecraft.core.UUIDUtil#STREAM_CODEC h=dd299946
 impl Encode for Uuid {
-    fn encode(&self, w: &mut BytesMut) {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
         w.put_slice(self.as_bytes());
+        Ok(())
     }
 }
 impl Decode for Uuid {
@@ -50,8 +55,9 @@ impl Decode for Uuid {
 
 /// `String` without an explicit limit uses the vanilla default of 32767 UTF-16 units.
 impl Encode for String {
-    fn encode(&self, w: &mut BytesMut) {
-        write_string(w, self, MAX_STRING_LENGTH);
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        write_string(w, self, MAX_STRING_LENGTH)?;
+        Ok(())
     }
 }
 impl Decode for String {
@@ -60,8 +66,9 @@ impl Decode for String {
     }
 }
 impl EncodeLimited for String {
-    fn encode_limited(&self, w: &mut BytesMut, max: usize) {
-        write_string(w, self, max);
+    fn encode_limited(&self, w: &mut BytesMut, max: usize) -> Result<(), EncodeError> {
+        write_string(w, self, max)?;
+        Ok(())
     }
 }
 impl DecodeLimited for String {
@@ -72,11 +79,12 @@ impl DecodeLimited for String {
 
 /// Optional / nullable: bool presence prefix, then the value.
 impl<T: Encode> Encode for Option<T> {
-    fn encode(&self, w: &mut BytesMut) {
-        self.is_some().encode(w);
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.is_some().encode(w)?;
         if let Some(v) = self {
-            v.encode(w);
+            v.encode(w)?;
         }
+        Ok(())
     }
 }
 impl<T: Decode> Decode for Option<T> {
@@ -89,11 +97,12 @@ impl<T: Decode> Decode for Option<T> {
     }
 }
 impl<T: EncodeLimited> EncodeLimited for Option<T> {
-    fn encode_limited(&self, w: &mut BytesMut, max: usize) {
-        self.is_some().encode(w);
+    fn encode_limited(&self, w: &mut BytesMut, max: usize) -> Result<(), EncodeError> {
+        self.is_some().encode(w)?;
         if let Some(v) = self {
-            v.encode_limited(w, max);
+            v.encode_limited(w, max)?;
         }
+        Ok(())
     }
 }
 impl<T: DecodeLimited> DecodeLimited for Option<T> {
@@ -108,8 +117,9 @@ impl<T: DecodeLimited> DecodeLimited for Option<T> {
 
 /// Collection: VarInt count + elements. Unlimited means `Integer.MAX_VALUE` like vanilla `list()`.
 impl<T: Encode> Encode for Vec<T> {
-    fn encode(&self, w: &mut BytesMut) {
-        self.encode_limited(w, i32::MAX as usize);
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.encode_limited(w, i32::MAX as usize)?;
+        Ok(())
     }
 }
 impl<T: Decode> Decode for Vec<T> {
@@ -118,9 +128,10 @@ impl<T: Decode> Decode for Vec<T> {
     }
 }
 impl<T: Encode> EncodeLimited for Vec<T> {
-    fn encode_limited(&self, w: &mut BytesMut, max: usize) {
-        write_count(w, self.len(), max);
-        self.iter().for_each(|v| v.encode(w));
+    fn encode_limited(&self, w: &mut BytesMut, max: usize) -> Result<(), EncodeError> {
+        write_count(w, self.len(), max)?;
+        self.iter().try_for_each(|v| v.encode(w))?;
+        Ok(())
     }
 }
 impl<T: Decode> DecodeLimited for Vec<T> {
@@ -144,8 +155,9 @@ impl<T: Decode> DecodeLimited for Vec<T> {
 
 /// Byte array (`FriendlyByteBuf.writeByteArray`). Unlimited decode is bounded by the buffer.
 impl Encode for Bytes {
-    fn encode(&self, w: &mut BytesMut) {
-        write_byte_array(w, self, usize::MAX);
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        write_byte_array(w, self, usize::MAX)?;
+        Ok(())
     }
 }
 impl Decode for Bytes {
@@ -154,8 +166,9 @@ impl Decode for Bytes {
     }
 }
 impl EncodeLimited for Bytes {
-    fn encode_limited(&self, w: &mut BytesMut, max: usize) {
-        write_byte_array(w, self, max);
+    fn encode_limited(&self, w: &mut BytesMut, max: usize) -> Result<(), EncodeError> {
+        write_byte_array(w, self, max)?;
+        Ok(())
     }
 }
 impl DecodeLimited for Bytes {
@@ -166,8 +179,9 @@ impl DecodeLimited for Bytes {
 
 /// Fixed-length run without a prefix: RGB_COLOR `[u8; 3]`, VECTOR3F `[f32; 3]`, QUATERNIONF `[f32; 4]`.
 impl<T: Encode, const N: usize> Encode for [T; N] {
-    fn encode(&self, w: &mut BytesMut) {
-        self.iter().for_each(|v| v.encode(w));
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.iter().try_for_each(|v| v.encode(w))?;
+        Ok(())
     }
 }
 impl<T: Decode, const N: usize> Decode for [T; N] {
@@ -183,8 +197,9 @@ impl<T: Decode, const N: usize> Decode for [T; N] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VarInt(pub i32);
 impl Encode for VarInt {
-    fn encode(&self, w: &mut BytesMut) {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
         write_varint(w, self.0);
+        Ok(())
     }
 }
 impl Decode for VarInt {
@@ -196,8 +211,9 @@ impl Decode for VarInt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VarLong(pub i64);
 impl Encode for VarLong {
-    fn encode(&self, w: &mut BytesMut) {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
         write_varlong(w, self.0);
+        Ok(())
     }
 }
 impl Decode for VarLong {
@@ -211,8 +227,9 @@ impl Decode for VarLong {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct OptionalVarInt(pub Option<i32>);
 impl Encode for OptionalVarInt {
-    fn encode(&self, w: &mut BytesMut) {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
         write_varint(w, self.0.map_or(0, |v| v.wrapping_add(1)));
+        Ok(())
     }
 }
 impl Decode for OptionalVarInt {
@@ -237,8 +254,9 @@ impl Angle {
     }
 }
 impl Encode for Angle {
-    fn encode(&self, w: &mut BytesMut) {
-        self.0.encode(w);
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.0.encode(w)?;
+        Ok(())
     }
 }
 impl Decode for Angle {
@@ -271,7 +289,7 @@ fn lp_pack(v: f64) -> i64 {
 
 // port: net.minecraft.network.LpVec3#write h=180e13ec
 impl Encode for LpVec3 {
-    fn encode(&self, w: &mut BytesMut) {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
         let [x, y, z] = self.0.map(|v| {
             if v.is_nan() {
                 0.0
@@ -282,7 +300,7 @@ impl Encode for LpVec3 {
         let m = x.abs().max(y.abs()).max(z.abs());
         if m < LP_ABS_MIN {
             w.put_u8(0);
-            return;
+            return Ok(());
         }
         let scale = m.ceil() as i64;
         let partial = (scale & 3) != scale;
@@ -295,6 +313,7 @@ impl Encode for LpVec3 {
         if partial {
             write_varint(w, (scale >> 2) as i32);
         }
+        Ok(())
     }
 }
 
@@ -318,5 +337,20 @@ impl Decode for LpVec3 {
             lp_unpack(buf >> 18) * s,
             lp_unpack(buf >> 33) * s,
         ]))
+    }
+}
+
+/// Pair written as its two fields back to back: map entries (`ByteBufCodecs.map`) and
+/// `Pair`/record codecs of two components.
+impl<A: Encode, B: Encode> Encode for (A, B) {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.0.encode(w)?;
+        self.1.encode(w)?;
+        Ok(())
+    }
+}
+impl<A: Decode, B: Decode> Decode for (A, B) {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        Ok((A::decode(r)?, B::decode(r)?))
     }
 }

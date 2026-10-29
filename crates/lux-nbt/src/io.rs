@@ -8,6 +8,9 @@ use std::io::{self, BufReader, Read, Write};
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
+use lux_jcompat::JavaString;
+use lux_jcompat::java_hash::{double_to_long_bits, float_to_int_bits};
+use lux_jcompat::java_util::Iter;
 
 use crate::{CompoundTag, ListTag, NbtAccounter, NbtError, Tag, mutf8};
 
@@ -19,10 +22,7 @@ use crate::{CompoundTag, ListTag, NbtAccounter, NbtError, Tag, mutf8};
 // port: net.minecraft.nbt.NbtIo#writeAnyTag h=031a285e
 pub fn write_network(tag: &Tag, out: &mut Vec<u8>) -> Result<(), NbtError> {
     let start = out.len();
-    let mut w = Writer {
-        out,
-        fallback: false,
-    };
+    let mut w = Writer { out, file: false };
     let r = w.root(tag, false);
     if r.is_err() {
         out.truncate(start);
@@ -70,18 +70,17 @@ pub fn read_compressed<R: Read>(r: R, acc: &mut NbtAccounter) -> Result<Compound
 }
 
 /// `NbtIo.writeUnnamedTagWithFallback` bytes: type byte, empty name, payload. A string over
-/// 65535 encoded bytes is written as `""` (vanilla's `StringFallbackDataOutput`).
+/// 65535 encoded bytes is written as `""` (vanilla's `StringFallbackDataOutput`); floats and
+/// doubles go through `floatToIntBits`/`doubleToLongBits`, so every NaN is canonical.
 // port: net.minecraft.nbt.NbtIo#writeUnnamedTagWithFallback h=f2903220
 pub fn write_unnamed(tag: &Tag, out: &mut Vec<u8>) {
-    let mut w = Writer {
-        out,
-        fallback: true,
-    };
+    let mut w = Writer { out, file: true };
     // Fallback mode never fails.
     let _ = w.root(tag, true);
 }
 
-/// `NbtIo.write(CompoundTag, DataOutput)`: uncompressed named root.
+/// `NbtIo.write(CompoundTag, DataOutput)`: uncompressed named root. As with
+/// [`write_unnamed`], NaNs are written canonical (`floatToIntBits`/`doubleToLongBits`).
 // port: net.minecraft.nbt.NbtIo#write(CompoundTag,DataOutput) h=7eec89a3
 pub fn write<W: Write>(tag: &CompoundTag, mut w: W) -> io::Result<()> {
     let mut buf = Vec::new();
@@ -102,12 +101,9 @@ pub fn write_compressed<W: Write>(tag: &CompoundTag, w: W) -> io::Result<()> {
 }
 
 fn write_unnamed_compound(tag: &CompoundTag, out: &mut Vec<u8>) {
-    let mut w = Writer {
-        out,
-        fallback: true,
-    };
+    let mut w = Writer { out, file: true };
     w.out.push(10);
-    let _ = w.string("");
+    let _ = w.string(&JavaString::EMPTY);
     let _ = w.compound(tag);
 }
 
@@ -156,7 +152,7 @@ fn skip<R: Read>(r: &mut R, len: u64) -> Result<(), NbtError> {
 }
 
 /// `readUTF`; returns the string and its UTF-16 length.
-fn read_utf<R: Read>(r: &mut R) -> Result<(String, usize), NbtError> {
+fn read_utf<R: Read>(r: &mut R) -> Result<(JavaString, usize), NbtError> {
     let len = read_u16(r)?;
     mutf8::decode(&read_vec(r, u64::from(len))?)
 }
@@ -175,9 +171,127 @@ fn read_array<const N: usize, R: Read, T>(
     Ok(bytes.as_chunks::<N>().0.iter().map(|c| from(*c)).collect())
 }
 
+/// A list or compound whose children are still being read.
+enum Open {
+    List {
+        list: ListTag,
+        ty: i8,
+        left: i32,
+    },
+    /// `key` is the name of the child being read.
+    Compound {
+        c: CompoundTag,
+        key: JavaString,
+    },
+}
+
 /// `TagTypes.getType(id).load(input, accounter)`.
+///
+/// Iterative rather than recursive (vanilla recurses), so depth 512 needs no deep native
+/// stack; the order of reads, accounting and depth push/pop is vanilla's.
 // port: net.minecraft.nbt.TagTypes#getType h=593f0357
+// deviation: vanilla's `NbtIo.readTagSafe` wraps an IOException from here (EOF, bad UTF,
+// invalid tag id) in `ReportedNbtException` (crash report "Loading NBT data"); the port
+// returns the underlying `NbtError` (`Eof`, `InvalidTagId`, ...) unwrapped.
 fn load<R: Read>(r: &mut R, id: i8, acc: &mut NbtAccounter) -> Result<Tag, NbtError> {
+    let mut open = Vec::new();
+    let res = load_open(r, id, acc, &mut open);
+    if res.is_err() {
+        // Vanilla's `finally { accounter.popDepth(); }` of every container still open.
+        open.iter().for_each(|_| acc.pop_depth());
+    }
+    res
+}
+
+fn load_open<R: Read>(
+    r: &mut R,
+    mut id: i8,
+    acc: &mut NbtAccounter,
+    open: &mut Vec<Open>,
+) -> Result<Tag, NbtError> {
+    loop {
+        // Start a tag of type `id`; `done` is set once a whole tag has been read.
+        let mut done = match id {
+            // port: net.minecraft.nbt.ListTag#TYPE h=d8d07be0
+            9 => {
+                acc.push_depth()?;
+                open.push(Open::List {
+                    list: ListTag::new(),
+                    ty: 0,
+                    left: 0,
+                });
+                acc.account_bytes(36)?;
+                let ty = read_i8(r)?;
+                let count = read_i32(r)?;
+                if count < 0 {
+                    return Err(NbtError::NegativeListLength(count));
+                }
+                if ty == 0 && count > 0 {
+                    return Err(NbtError::MissingListType);
+                }
+                acc.account_bytes_n(4, count)?;
+                if let Some(Open::List { ty: t, left, .. }) = open.last_mut() {
+                    (*t, *left) = (ty, count);
+                }
+                None
+            }
+            // port: net.minecraft.nbt.CompoundTag#TYPE h=bbfa3f62
+            10 => {
+                acc.push_depth()?;
+                open.push(Open::Compound {
+                    c: CompoundTag::new(),
+                    key: JavaString::EMPTY,
+                });
+                acc.account_bytes(48)?;
+                None
+            }
+            _ => Some(load_leaf(r, id, acc)?),
+        };
+        // Hand finished tags to their parent until one needs another child.
+        loop {
+            let Some(top) = open.last_mut() else {
+                return Ok(done.expect("a tag finishes before the stack empties"));
+            };
+            match top {
+                Open::List { list, ty, left } => {
+                    if let Some(t) = done.take() {
+                        list.push_and_unwrap(t);
+                    }
+                    if *left > 0 {
+                        *left -= 1;
+                        id = *ty;
+                        break;
+                    }
+                }
+                Open::Compound { c, key } => {
+                    if let Some(t) = done.take()
+                        && c.insert(std::mem::take(key), t).is_none()
+                    {
+                        acc.account_bytes(36)?;
+                    }
+                    let ty = read_i8(r)?;
+                    if ty != 0 {
+                        let (k, units) = read_utf(r)?;
+                        acc.account_bytes(28)?;
+                        acc.account_bytes_n(2, units as i32)?;
+                        *key = k;
+                        id = ty;
+                        break;
+                    }
+                }
+            }
+            acc.pop_depth();
+            done = Some(match open.pop() {
+                Some(Open::List { list, .. }) => Tag::List(list),
+                Some(Open::Compound { c, .. }) => Tag::Compound(c),
+                None => unreachable!(),
+            });
+        }
+    }
+}
+
+/// Every tag type except list and compound.
+fn load_leaf<R: Read>(r: &mut R, id: i8, acc: &mut NbtAccounter) -> Result<Tag, NbtError> {
     Ok(match id {
         // port: net.minecraft.nbt.EndTag#TYPE h=44e6b242
         0 => {
@@ -202,11 +316,11 @@ fn load<R: Read>(r: &mut R, id: i8, acc: &mut NbtAccounter) -> Result<Tag, NbtEr
         }
         5 => {
             acc.account_bytes(12)?;
-            Tag::Float(f32::from_be_bytes(read_n(r)?))
+            Tag::float(f32::from_be_bytes(read_n(r)?))
         }
         6 => {
             acc.account_bytes(16)?;
-            Tag::Double(f64::from_be_bytes(read_n(r)?))
+            Tag::double(f64::from_be_bytes(read_n(r)?))
         }
         // port: net.minecraft.nbt.ByteArrayTag#TYPE h=ef5ad0e5
         7 => Tag::ByteArray(read_array(r, acc, i8::from_be_bytes)?),
@@ -217,18 +331,6 @@ fn load<R: Read>(r: &mut R, id: i8, acc: &mut NbtAccounter) -> Result<Tag, NbtEr
             acc.account_bytes_n(2, units as i32)?;
             Tag::String(s)
         }
-        9 => {
-            acc.push_depth()?;
-            let l = load_list(r, acc);
-            acc.pop_depth();
-            Tag::List(l?)
-        }
-        10 => {
-            acc.push_depth()?;
-            let c = load_compound(r, acc);
-            acc.pop_depth();
-            Tag::Compound(c?)
-        }
         // port: net.minecraft.nbt.IntArrayTag#TYPE h=0556a769
         11 => Tag::IntArray(read_array(r, acc, i32::from_be_bytes)?),
         // port: net.minecraft.nbt.LongArrayTag#TYPE h=1bf03b8c
@@ -237,50 +339,14 @@ fn load<R: Read>(r: &mut R, id: i8, acc: &mut NbtAccounter) -> Result<Tag, NbtEr
     })
 }
 
-// port: net.minecraft.nbt.ListTag#TYPE h=d8d07be0
-fn load_list<R: Read>(r: &mut R, acc: &mut NbtAccounter) -> Result<ListTag, NbtError> {
-    acc.account_bytes(36)?;
-    let ty = read_i8(r)?;
-    let count = read_i32(r)?;
-    if count < 0 {
-        return Err(NbtError::NegativeListLength(count));
-    }
-    if ty == 0 && count > 0 {
-        return Err(NbtError::MissingListType);
-    }
-    acc.account_bytes_n(4, count)?;
-    let mut list = ListTag::new();
-    for _ in 0..count {
-        list.push_and_unwrap(load(r, ty, acc)?);
-    }
-    Ok(list)
-}
-
-// port: net.minecraft.nbt.CompoundTag#TYPE h=bbfa3f62
-fn load_compound<R: Read>(r: &mut R, acc: &mut NbtAccounter) -> Result<CompoundTag, NbtError> {
-    acc.account_bytes(48)?;
-    let mut c = CompoundTag::new();
-    loop {
-        let ty = read_i8(r)?;
-        if ty == 0 {
-            return Ok(c);
-        }
-        let (key, units) = read_utf(r)?;
-        acc.account_bytes(28)?;
-        acc.account_bytes_n(2, units as i32)?;
-        let tag = load(r, ty, acc)?;
-        if c.insert(key, tag).is_none() {
-            acc.account_bytes(36)?;
-        }
-    }
-}
-
 // ---------------------------------------------------------------- writing
 
 struct Writer<'a> {
     out: &'a mut Vec<u8>,
-    /// File path: over-long strings become `""` instead of failing.
-    fallback: bool,
+    /// File path (`DataOutputStream`): over-long strings become `""` instead of failing, and
+    /// floats go through `floatToIntBits`/`doubleToLongBits` (canonical NaN). The network
+    /// path (Netty `ByteBuf.writeFloat`) writes the raw bits.
+    file: bool,
 }
 
 impl Writer<'_> {
@@ -288,7 +354,7 @@ impl Writer<'_> {
         self.out.push(tag.id());
         if tag.id() != 0 {
             if named {
-                self.string("")?;
+                self.string(&JavaString::EMPTY)?;
             }
             self.payload(tag)?;
         }
@@ -296,9 +362,11 @@ impl Writer<'_> {
     }
 
     // port: net.minecraft.nbt.NbtIo$StringFallbackDataOutput#writeUTF h=4a08e5c1
-    fn string(&mut self, s: &str) -> Result<(), NbtError> {
+    fn string(&mut self, s: &JavaString) -> Result<(), NbtError> {
         match mutf8::write(s, self.out) {
-            Err(NbtError::StringTooLong(_)) if self.fallback => mutf8::write("", self.out),
+            Err(NbtError::StringTooLong { .. }) if self.file => {
+                mutf8::write(&JavaString::EMPTY, self.out)
+            }
             r => r,
         }
     }
@@ -309,12 +377,95 @@ impl Writer<'_> {
     }
 
     fn payload(&mut self, tag: &Tag) -> Result<(), NbtError> {
+        self.nested(Vec::new(), Some(tag))
+    }
+
+    fn compound(&mut self, c: &CompoundTag) -> Result<(), NbtError> {
+        self.nested(vec![Frame::Compound(c.iter())], None)
+    }
+
+    /// Lists and compounds, iterative rather than recursive (vanilla recurses) so depth 512
+    /// needs no deep native stack; the bytes are vanilla's. `next` is a payload to write before
+    /// resuming the innermost open container.
+    fn nested<'t>(
+        &mut self,
+        mut open: Vec<Frame<'t>>,
+        mut next: Option<&'t Tag>,
+    ) -> Result<(), NbtError> {
+        loop {
+            match next.take() {
+                // port: net.minecraft.nbt.ListTag#write h=15d89e92
+                Some(Tag::List(l)) => {
+                    let ty = l.element_type();
+                    self.out.push(ty);
+                    self.len(l.0.len());
+                    open.push(Frame::List {
+                        wrap: ty == 10,
+                        items: l.0.iter(),
+                    });
+                }
+                Some(Tag::Compound(c)) => open.push(Frame::Compound(c.iter())),
+                Some(t) => self.leaf(t)?,
+                None => {}
+            }
+            let Some(top) = open.last_mut() else {
+                return Ok(());
+            };
+            match top {
+                Frame::List { wrap, items } => match items.next() {
+                    // wrapIfNeeded: a compound list writes non-wrapper compounds as-is…
+                    Some(t @ Tag::Compound(c)) if *wrap && !c.is_wrapper() => next = Some(t),
+                    // …and everything else as {"": t}.
+                    Some(t) if *wrap => {
+                        open.push(Frame::End);
+                        next = self.named(&JavaString::EMPTY, t)?;
+                    }
+                    Some(t) => next = Some(t),
+                    None => {
+                        open.pop();
+                    }
+                },
+                // port: net.minecraft.nbt.CompoundTag#write h=f9cbd86a
+                Frame::Compound(entries) => match entries.next() {
+                    Some((k, v)) => next = self.named(k, v)?,
+                    None => {
+                        self.out.push(0);
+                        open.pop();
+                    }
+                },
+                Frame::End => {
+                    self.out.push(0);
+                    open.pop();
+                }
+            }
+        }
+    }
+
+    /// Writes the type byte and, unless End, the name; returns the payload still to write.
+    // port: net.minecraft.nbt.CompoundTag#writeNamedTag h=2a6796fd
+    fn named<'t>(&mut self, name: &JavaString, tag: &'t Tag) -> Result<Option<&'t Tag>, NbtError> {
+        self.out.push(tag.id());
+        if tag.id() == 0 {
+            return Ok(None);
+        }
+        self.string(name)?;
+        Ok(Some(tag))
+    }
+
+    /// Payload of every tag type except list and compound.
+    fn leaf(&mut self, tag: &Tag) -> Result<(), NbtError> {
         match tag {
             Tag::End => {}
             Tag::Byte(v) => self.out.extend_from_slice(&v.to_be_bytes()),
             Tag::Short(v) => self.out.extend_from_slice(&v.to_be_bytes()),
             Tag::Int(v) => self.out.extend_from_slice(&v.to_be_bytes()),
             Tag::Long(v) => self.out.extend_from_slice(&v.to_be_bytes()),
+            Tag::Float(v) if self.file => self
+                .out
+                .extend_from_slice(&float_to_int_bits(*v).to_be_bytes()),
+            Tag::Double(v) if self.file => self
+                .out
+                .extend_from_slice(&double_to_long_bits(*v).to_be_bytes()),
             Tag::Float(v) => self.out.extend_from_slice(&v.to_be_bytes()),
             Tag::Double(v) => self.out.extend_from_slice(&v.to_be_bytes()),
             Tag::ByteArray(v) => {
@@ -322,8 +473,6 @@ impl Writer<'_> {
                 self.out.extend(v.iter().map(|b| *b as u8));
             }
             Tag::String(s) => self.string(s)?,
-            Tag::List(l) => self.list(l)?,
-            Tag::Compound(c) => self.compound(c)?,
             Tag::IntArray(v) => {
                 self.len(v.len());
                 v.iter()
@@ -334,46 +483,20 @@ impl Writer<'_> {
                 v.iter()
                     .for_each(|x| self.out.extend_from_slice(&x.to_be_bytes()));
             }
+            Tag::List(_) | Tag::Compound(_) => unreachable!("handled by `nested`"),
         }
         Ok(())
     }
+}
 
-    // port: net.minecraft.nbt.ListTag#write h=15d89e92
-    fn list(&mut self, l: &ListTag) -> Result<(), NbtError> {
-        let ty = l.element_type();
-        self.out.push(ty);
-        self.len(l.0.len());
-        for t in &l.0 {
-            match t {
-                // wrapIfNeeded: a compound list writes non-wrapper compounds as-is…
-                Tag::Compound(c) if ty == 10 && !c.is_wrapper() => self.compound(c)?,
-                // …and everything else as {"": t}.
-                _ if ty == 10 => {
-                    self.named("", t)?;
-                    self.out.push(0);
-                }
-                _ => self.payload(t)?,
-            }
-        }
-        Ok(())
-    }
-
-    // port: net.minecraft.nbt.CompoundTag#write h=f9cbd86a
-    fn compound(&mut self, c: &CompoundTag) -> Result<(), NbtError> {
-        for (k, v) in c {
-            self.named(k, v)?;
-        }
-        self.out.push(0);
-        Ok(())
-    }
-
-    // port: net.minecraft.nbt.CompoundTag#writeNamedTag h=2a6796fd
-    fn named(&mut self, name: &str, tag: &Tag) -> Result<(), NbtError> {
-        self.out.push(tag.id());
-        if tag.id() != 0 {
-            self.string(name)?;
-            self.payload(tag)?;
-        }
-        Ok(())
-    }
+/// A list or compound whose children are still being written.
+enum Frame<'t> {
+    /// `wrap`: a compound-typed list, whose other elements are written as `{"": t}`.
+    List {
+        wrap: bool,
+        items: std::slice::Iter<'t, Tag>,
+    },
+    Compound(Iter<'t, JavaString, Tag>),
+    /// Closes a `{"": t}` wrapper once `t` is written.
+    End,
 }

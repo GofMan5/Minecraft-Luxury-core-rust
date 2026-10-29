@@ -3,6 +3,11 @@
 //! that every `cargo test` replays. `cargo test -p lux-protocol --test jvm -- --ignored` re-runs
 //! the JVM live (skips if the reference tree is absent). Regenerate the fixture by redirecting the
 //! JVM's stdout into it after a vanilla update.
+//!
+//! Packet level: `tests/fixtures/vanilla_packets.txt` holds every `via!` frame of `tests/packets.rs`
+//! with the verdict of `tools/vectors/packets/Driver.java` (vanilla decodes it with registries
+//! loaded, leaves no bytes, re-encodes it identically). `vanilla_packets` replays it on every run;
+//! `cargo test -p lux-protocol --test jvm -- --ignored regen_vanilla_packets` rebuilds it.
 
 use bytes::{Bytes, BytesMut};
 use lux_protocol::Encode;
@@ -39,7 +44,7 @@ fn from_utf16hex(s: &str) -> String {
 
 fn enc<T: Encode>(v: &T) -> String {
     let mut w = BytesMut::new();
-    v.encode(&mut w);
+    v.encode(&mut w).unwrap();
     hex(&w)
 }
 
@@ -53,6 +58,12 @@ fn f64s(s: &str) -> [u64; 3] {
 }
 
 fn run_java() -> Option<String> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/jvm/Vectors.java");
+    java(&src, &[])
+}
+
+/// Runs a single-file Java program on JDK 25 with the vanilla server classpath (cwd = vanilla).
+fn java(src: &Path, args: &[&std::ffi::OsStr]) -> Option<String> {
     let java = Path::new(REF).join("jdk25/bin/java.exe");
     let java = if java.exists() {
         java
@@ -78,11 +89,11 @@ fn run_java() -> Option<String> {
         }
     }
     let cp = std::env::join_paths(cp).unwrap();
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/jvm/Vectors.java");
     let out = Command::new(java)
         .arg("-cp")
         .arg(cp)
         .arg(src)
+        .args(args)
         .current_dir(&vanilla)
         .output()
         .unwrap();
@@ -212,4 +223,104 @@ fn check(out: &str) {
         ("zlib", 1),
     ];
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), want);
+}
+
+const PACKETS_FIXTURE: &str = "tests/fixtures/vanilla_packets.txt";
+
+/// Verdicts other than `OK` that are vanilla behaviour, not codec bugs.
+fn expected_non_ok(verdict: &str) -> bool {
+    // Vanilla reads an unknown custom payload / query / query answer into a Discarded payload and
+    // writes its body back empty (a discarded answer as present: `01`).
+    verdict.starts_with("DIFF minecraft:custom_payload ")
+        || verdict.starts_with("DIFF minecraft:custom_query ")
+        || verdict.starts_with("DIFF minecraft:custom_query_answer ")
+        // `command_node_props` is a codec-coverage tree with a self-redirecting root.
+        || verdict.contains("Server sent an impossible command tree")
+}
+
+/// Our decoder must also take the frame and give back the same bytes.
+fn rust_round_trip(dispatch: &str, frame: &[u8]) -> Result<Vec<u8>, String> {
+    use lux_protocol::packets::{configuration, handshake, login, play, status};
+    macro_rules! rt {
+        ($($name:literal => $d:ty),* $(,)?) => {
+            match dispatch {
+                $($name => {
+                    let mut r = frame;
+                    let id = read_varint(&mut r).map_err(|e| format!("{e:?}"))?;
+                    let p = <$d>::decode(id, r).map_err(|e| format!("{e:?}"))?;
+                    let mut w = BytesMut::new();
+                    p.encode_with_id(&mut w).map_err(|e| format!("{e:?}"))?;
+                    Ok(w.to_vec())
+                })*
+                _ => Err(format!("unknown dispatch {dispatch}")),
+            }
+        };
+    }
+    rt! {
+        "handshake::Serverbound" => handshake::Serverbound,
+        "status::Serverbound" => status::Serverbound,
+        "status::Clientbound" => status::Clientbound,
+        "login::Serverbound" => login::Serverbound,
+        "login::Clientbound" => login::Clientbound,
+        "cfg::Serverbound" => configuration::Serverbound,
+        "cfg::Clientbound" => configuration::Clientbound,
+        "Serverbound" => play::Serverbound,
+        "Clientbound" => play::Clientbound,
+    }
+}
+
+fn check_packets(fixture: &str) {
+    let mut n = 0;
+    for line in fixture.lines() {
+        let [dispatch, h, verdict]: [&str; 3] = line.splitn(3, '|').collect::<Vec<_>>()[..]
+            .try_into()
+            .unwrap();
+        assert!(
+            verdict.starts_with("OK ") || expected_non_ok(verdict),
+            "vanilla: {line}"
+        );
+        assert_eq!(
+            hex(&rust_round_trip(dispatch, &unhex(h)).unwrap()),
+            h,
+            "{line}"
+        );
+        n += 1;
+    }
+    assert!(n > 100, "only {n} frames");
+}
+
+#[test]
+fn vanilla_packets() {
+    check_packets(include_str!("fixtures/vanilla_packets.txt"));
+}
+
+#[test]
+#[ignore = "needs D:/Projects/mc-reference (JDK 25 + vanilla 26.3 jar); rewrites the fixture"]
+fn regen_vanilla_packets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let frames = std::env::temp_dir().join(format!("lux_frames_{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&frames);
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let st = Command::new(cargo)
+        .args(["test", "-p", "lux-protocol", "--test", "packets"])
+        .env("LUX_DUMP_FRAMES", &frames)
+        .current_dir(root)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    // sorted and deduplicated so reruns diff cleanly
+    let set: std::collections::BTreeSet<String> = std::fs::read_to_string(&frames)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let lines: Vec<String> = set.into_iter().collect();
+    std::fs::write(&frames, lines.join("\n") + "\n").unwrap();
+    let driver = root.join("../../tools/vectors/packets/Driver.java");
+    let Some(out) = java(&driver, &[frames.as_os_str()]) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&frames);
+    check_packets(&out);
+    std::fs::write(root.join(PACKETS_FIXTURE), out).unwrap();
 }

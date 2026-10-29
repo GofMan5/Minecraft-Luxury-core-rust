@@ -38,26 +38,24 @@ macro_rules! numeric_argument_type {
             fn parse(
                 &self,
                 reader: &mut $crate::StringReader,
-            ) -> Result<$num, $crate::exceptions::CommandSyntaxException> {
+            ) -> Result<$num, $crate::arguments::ArgumentParseError> {
                 use $crate::ImmutableStringReader as _;
                 let start = reader.get_cursor();
                 let result = reader.$read()?;
                 let provider = $crate::exceptions::built_in_exceptions();
                 if result < self.minimum {
                     reader.set_cursor(start);
-                    return Err(provider.$too_low().create_with_context(
-                        reader,
-                        &result,
-                        &self.minimum,
-                    ));
+                    return Err(provider
+                        .$too_low()
+                        .create_with_context(reader, &result, &self.minimum)
+                        .into());
                 }
                 if result > self.maximum {
                     reader.set_cursor(start);
-                    return Err(provider.$too_high().create_with_context(
-                        reader,
-                        &result,
-                        &self.maximum,
-                    ));
+                    return Err(provider
+                        .$too_high()
+                        .create_with_context(reader, &result, &self.maximum)
+                        .into());
                 }
                 Ok(result)
             }
@@ -98,7 +96,7 @@ pub mod integer_argument_type;
 pub mod long_argument_type;
 pub mod string_argument_type;
 
-pub use argument_type::{ArgumentType, ErasedArgumentType};
+pub use argument_type::{ArgumentParseError, ArgumentType, ErasedArgumentType};
 pub use bool_argument_type::{BoolArgumentType, bool_arg, get_bool};
 pub use double_argument_type::{
     DoubleArgumentType, double_arg, double_arg_min, double_arg_range, get_double,

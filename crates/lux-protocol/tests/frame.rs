@@ -45,7 +45,8 @@ fn plain_frame_bytes() {
     let f = PreparedFrame::new(&Blob {
         n: 1,
         data: Bytes::from_static(b"hi"),
-    });
+    })
+    .unwrap();
     assert_eq!(
         &f.frame_for(None).unwrap()[..],
         &[5, 0x2A, 1, 2, b'h', b'i']
@@ -106,7 +107,7 @@ fn encrypted_stream_is_continuous() {
     let mut enc = BytesMut::new();
     for p in [blob(1, 10), blob(2, 20)] {
         w.write(&p, &mut enc).unwrap();
-        plain.extend_from_slice(&PreparedFrame::new(&p).frame_for(None).unwrap());
+        plain.extend_from_slice(&PreparedFrame::new(&p).unwrap().frame_for(None).unwrap());
     }
     let (mut whole, _) = lux_protocol::crypto::cipher_pair(&secret);
     whole.encrypt(&mut plain);
@@ -116,7 +117,7 @@ fn encrypted_stream_is_continuous() {
 #[test]
 fn prepared_frame_reuse() {
     let p = blob(7, 1000);
-    let f = PreparedFrame::new(&p);
+    let f = PreparedFrame::new(&p).unwrap();
     let a = f.frame_for(Some(64)).unwrap();
     assert_eq!(a, f.frame_for(Some(64)).unwrap());
     // a different threshold reuses the same deflated stream
@@ -199,10 +200,11 @@ fn reader_errors_and_waiting() {
             declared: 301
         })
     ));
-    assert!(matches!(
-        read_one(Some(256), &envelope(299, &z)),
-        Err(FrameError::OverlongInflate { declared: 299 })
-    ));
+    // An over-long stream is truncated to the declared size, like vanilla.
+    assert_eq!(
+        &read_one(Some(256), &envelope(299, &z)).unwrap().unwrap()[..],
+        &raw[..299]
+    );
     assert!(matches!(
         read_one(Some(256), &envelope(300, b"garbage")),
         Err(FrameError::Inflate(_))
@@ -242,7 +244,7 @@ fn jvm_zlib_vector() {
 #[test]
 fn writer_size_limits() {
     // uncompressed body over the 21-bit header limit
-    let big = PreparedFrame::new(&blob(0, MAX_FRAME_BODY));
+    let big = PreparedFrame::new(&blob(0, MAX_FRAME_BODY)).unwrap();
     assert!(matches!(
         big.frame_for(None),
         Err(FrameError::FrameTooLarge(_))
@@ -253,7 +255,8 @@ fn writer_size_limits() {
     let huge = PreparedFrame::new(&Blob {
         n: 0,
         data: vec![0; 8_388_608].into(),
-    });
+    })
+    .unwrap();
     assert!(matches!(
         huge.frame_for(Some(256)),
         Err(FrameError::PacketTooBig(_))

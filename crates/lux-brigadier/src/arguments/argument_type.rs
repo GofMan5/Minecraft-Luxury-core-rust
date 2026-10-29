@@ -9,17 +9,34 @@ use crate::context::CommandContext;
 use crate::exceptions::CommandSyntaxException;
 use crate::suggestion::{Suggestions, SuggestionsBuilder};
 
+/// What an argument's `parse` can throw.
+#[derive(Clone, Debug)]
+pub enum ArgumentParseError {
+    /// `CommandSyntaxException`.
+    Syntax(CommandSyntaxException),
+    /// Any `RuntimeException`, carrying its `getMessage()`. `CommandDispatcher.parse` reports it
+    /// as `dispatcherParseException`; everywhere else it propagates, as in Java (a panic).
+    /// A Java `getMessage()` of `null` prints as `"null"`, so pass `"null"` for that case.
+    Runtime(String),
+}
+
+impl From<CommandSyntaxException> for ArgumentParseError {
+    fn from(e: CommandSyntaxException) -> Self {
+        Self::Syntax(e)
+    }
+}
+
 /// `ArgumentType<T>`; `Display` is Java's `toString()`.
 pub trait ArgumentType: Any + Send + Sync + fmt::Display {
     type Output: Any + Send + Sync;
 
-    fn parse(&self, reader: &mut StringReader) -> Result<Self::Output, CommandSyntaxException>;
+    fn parse(&self, reader: &mut StringReader) -> Result<Self::Output, ArgumentParseError>;
 
     fn parse_with_source<S>(
         &self,
         reader: &mut StringReader,
         _source: &S,
-    ) -> Result<Self::Output, CommandSyntaxException> {
+    ) -> Result<Self::Output, ArgumentParseError> {
         self.parse(reader)
     }
 
@@ -45,10 +62,10 @@ pub trait ErasedArgumentType<S>: Send + Sync + fmt::Display {
         &self,
         reader: &mut StringReader,
         source: &S,
-    ) -> Result<(Arc<dyn Any + Send + Sync>, &'static str), CommandSyntaxException>;
+    ) -> Result<(Arc<dyn Any + Send + Sync>, &'static str), ArgumentParseError>;
 
     /// `parse(reader)` without a source (`ArgumentCommandNode#isValidInput`).
-    fn parse_no_source(&self, reader: &mut StringReader) -> Result<(), CommandSyntaxException>;
+    fn parse_no_source(&self, reader: &mut StringReader) -> Result<(), ArgumentParseError>;
 
     fn list_suggestions(
         &self,
@@ -66,12 +83,12 @@ impl<S, T: ArgumentType> ErasedArgumentType<S> for T {
         &self,
         reader: &mut StringReader,
         source: &S,
-    ) -> Result<(Arc<dyn Any + Send + Sync>, &'static str), CommandSyntaxException> {
+    ) -> Result<(Arc<dyn Any + Send + Sync>, &'static str), ArgumentParseError> {
         let value = self.parse_with_source(reader, source)?;
         Ok((Arc::new(value), std::any::type_name::<T::Output>()))
     }
 
-    fn parse_no_source(&self, reader: &mut StringReader) -> Result<(), CommandSyntaxException> {
+    fn parse_no_source(&self, reader: &mut StringReader) -> Result<(), ArgumentParseError> {
         self.parse(reader).map(drop)
     }
 

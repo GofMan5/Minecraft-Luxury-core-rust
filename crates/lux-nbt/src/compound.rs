@@ -1,11 +1,11 @@
-use lux_jcompat::JavaHashMap;
 use lux_jcompat::java_util::Iter;
+use lux_jcompat::{JavaHashMap, JavaString};
 
 use crate::Tag;
 
 /// `CompoundTag`: a Java `HashMap<String, Tag>`, so it is written in Java iteration order.
 #[derive(Debug, Default, PartialEq)]
-pub struct CompoundTag(JavaHashMap<String, Tag>);
+pub struct CompoundTag(JavaHashMap<JavaString, Tag>);
 
 impl CompoundTag {
     pub fn new() -> Self {
@@ -33,7 +33,7 @@ impl CompoundTag {
     }
 
     /// `put`: returns the previous value.
-    pub fn insert(&mut self, key: impl Into<String>, tag: impl Into<Tag>) -> Option<Tag> {
+    pub fn insert(&mut self, key: impl Into<JavaString>, tag: impl Into<Tag>) -> Option<Tag> {
         self.0.insert(key.into(), tag.into())
     }
 
@@ -42,7 +42,7 @@ impl CompoundTag {
     }
 
     /// Entries in Java `HashMap` iteration order.
-    pub fn iter(&self) -> Iter<'_, String, Tag> {
+    pub fn iter(&self) -> Iter<'_, JavaString, Tag> {
         self.0.iter()
     }
 
@@ -62,14 +62,14 @@ impl Clone for CompoundTag {
 }
 
 impl<'a> IntoIterator for &'a CompoundTag {
-    type Item = (&'a String, &'a Tag);
-    type IntoIter = Iter<'a, String, Tag>;
+    type Item = (&'a JavaString, &'a Tag);
+    type IntoIter = Iter<'a, JavaString, Tag>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter()
     }
 }
 
-impl<K: Into<String>, V: Into<Tag>> FromIterator<(K, V)> for CompoundTag {
+impl<K: Into<JavaString>, V: Into<Tag>> FromIterator<(K, V)> for CompoundTag {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
         Self(
             iter.into_iter()
@@ -79,8 +79,8 @@ impl<K: Into<String>, V: Into<Tag>> FromIterator<(K, V)> for CompoundTag {
     }
 }
 
-impl From<JavaHashMap<String, Tag>> for CompoundTag {
-    fn from(m: JavaHashMap<String, Tag>) -> Self {
+impl From<JavaHashMap<JavaString, Tag>> for CompoundTag {
+    fn from(m: JavaHashMap<JavaString, Tag>) -> Self {
         Self(m)
     }
 }

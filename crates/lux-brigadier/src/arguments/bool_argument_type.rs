@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::StringReader;
-use crate::arguments::ArgumentType;
+use crate::arguments::{ArgumentParseError, ArgumentType};
 use crate::context::CommandContext;
 use crate::exceptions::CommandSyntaxException;
 use crate::suggestion::{Suggestions, SuggestionsBuilder};
@@ -22,8 +22,8 @@ pub fn get_bool<S>(context: &CommandContext<S>, name: &str) -> bool {
 impl ArgumentType for BoolArgumentType {
     type Output = bool;
 
-    fn parse(&self, reader: &mut StringReader) -> Result<bool, CommandSyntaxException> {
-        reader.read_boolean()
+    fn parse(&self, reader: &mut StringReader) -> Result<bool, ArgumentParseError> {
+        Ok(reader.read_boolean()?)
     }
 
     fn list_suggestions<S>(

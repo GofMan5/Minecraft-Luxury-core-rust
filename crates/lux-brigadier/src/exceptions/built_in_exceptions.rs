@@ -4,8 +4,8 @@ use crate::exceptions::{
     BuiltInExceptionProvider, Dynamic2CommandExceptionType, DynamicCommandExceptionType,
     SimpleCommandExceptionType,
 };
-use crate::java_number::{double_to_string, float_to_string};
 use crate::literal_message::LiteralMessage;
+use lux_jcompat::number::{double_to_string, float_to_string};
 
 /// Brigadier's English `LiteralMessage` provider (the default until replaced).
 pub struct BuiltInExceptions;

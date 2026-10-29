@@ -10,7 +10,7 @@ use lux_jcompat::JavaHashSet;
 use crate::ImmutableStringReader;
 use crate::StringReader;
 use crate::ambiguity_consumer::AmbiguityConsumer;
-use crate::arguments::ErasedArgumentType;
+use crate::arguments::{ArgumentParseError, ErasedArgumentType};
 use crate::builder::{LiteralArgumentBuilder, RequiredArgumentBuilder};
 use crate::command::Command;
 use crate::context::{CommandContext, CommandContextBuilder};
@@ -264,11 +264,11 @@ impl<S> CommandNode<S> {
         self: &Arc<Self>,
         reader: &mut StringReader,
         context_builder: &mut CommandContextBuilder<S>,
-    ) -> Result<(), CommandSyntaxException> {
+    ) -> Result<(), ArgumentParseError> {
         match &self.kind {
             NodeKind::Root => Ok(()),
             NodeKind::Literal { literal, .. } => {
-                self.parse_literal_node(literal, reader, context_builder)
+                Ok(self.parse_literal_node(literal, reader, context_builder)?)
             }
             NodeKind::Argument { name, type_, .. } => {
                 self.parse_argument_node(name, type_.as_ref(), reader, context_builder)

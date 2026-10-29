@@ -2,11 +2,10 @@
 
 use std::sync::Arc;
 
-use crate::arguments::ErasedArgumentType;
+use crate::arguments::{ArgumentParseError, ErasedArgumentType};
 use crate::builder::{ArgumentBuilder, RequiredArgumentBuilder};
 use crate::command::Command;
 use crate::context::{CommandContextBuilder, ParsedArgument, StringRange};
-use crate::exceptions::CommandSyntaxException;
 use crate::redirect_modifier::RedirectModifier;
 use crate::suggestion::SuggestionProvider;
 use crate::tree::command_node::{CommandNode, NodeKind, Requirement};
@@ -39,7 +38,7 @@ impl<S> CommandNode<S> {
         type_: &dyn ErasedArgumentType<S>,
         reader: &mut StringReader,
         context_builder: &mut CommandContextBuilder<S>,
-    ) -> Result<(), CommandSyntaxException> {
+    ) -> Result<(), ArgumentParseError> {
         let start = reader.get_cursor();
         let (result, type_name) = type_.parse_erased(reader, context_builder.get_source())?;
         let range = StringRange::between(start, reader.get_cursor());
@@ -53,7 +52,9 @@ impl<S> CommandNode<S> {
         let mut reader = StringReader::new(input);
         match type_.parse_no_source(&mut reader) {
             Ok(()) => !reader.can_read() || reader.peek() == ' ',
-            Err(_) => false,
+            Err(ArgumentParseError::Syntax(_)) => false,
+            // Java only catches `CommandSyntaxException` here.
+            Err(ArgumentParseError::Runtime(m)) => panic!("{m}"),
         }
     }
 

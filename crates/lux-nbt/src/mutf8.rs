@@ -1,14 +1,16 @@
 //! Java modified UTF-8 (`DataInput.readUTF` / `DataOutput.writeUTF`): U+0000 as `C0 80`,
 //! every UTF-16 unit (surrogates included) encoded on its own, 1–3 bytes each.
 
+use lux_jcompat::JavaString;
+
 use crate::NbtError;
 
 /// Max encoded byte length (the u16 length prefix).
 pub const MAX_LEN: usize = 65535;
 
 /// Encoded byte length of `s`, as `writeUTF` computes it.
-pub fn encoded_len(s: &str) -> usize {
-    s.encode_utf16()
+pub fn encoded_len(s: &JavaString) -> usize {
+    s.units()
         .map(|c| match c {
             0x0001..=0x007F => 1,
             0x0000 | 0x0080..=0x07FF => 2,
@@ -19,14 +21,14 @@ pub fn encoded_len(s: &str) -> usize {
 
 /// `writeUTF`: u16 BE length + modified UTF-8. Fails (writing nothing) above 65535 bytes.
 // port: java.io.DataOutputStream#writeUTF h=????????
-pub fn write(s: &str, out: &mut Vec<u8>) -> Result<(), NbtError> {
+pub fn write(s: &JavaString, out: &mut Vec<u8>) -> Result<(), NbtError> {
     let len = encoded_len(s);
     let Ok(len16) = u16::try_from(len) else {
-        return Err(NbtError::StringTooLong(len));
+        return Err(too_long(s, len));
     };
     out.reserve(2 + len);
     out.extend_from_slice(&len16.to_be_bytes());
-    for c in s.encode_utf16() {
+    for c in s.units() {
         match c {
             0x0001..=0x007F => out.push(c as u8),
             0x0000 | 0x0080..=0x07FF => {
@@ -42,12 +44,27 @@ pub fn write(s: &str, out: &mut Vec<u8>) -> Result<(), NbtError> {
     Ok(())
 }
 
+/// `DataOutputStream.tooLongMsg`. Java reports `slen + toUnsignedLong(utflen32 - slen)`,
+/// which is the exact length for any `String` (at most 3 bytes per unit, `slen < 2^31`).
+fn too_long(s: &JavaString, len: usize) -> NbtError {
+    let units: Vec<u16> = s.units().collect();
+    // len > 65535 implies at least 21846 units, so both substrings exist.
+    // deviation: a surrogate pair cut by the 8-unit head/tail becomes U+FFFD here; Java keeps the
+    // lone surrogate in the message. Affects only the error text, which vanilla can relay to the
+    // client in a disconnect reason ("Internal Exception: ...").
+    NbtError::StringTooLong {
+        head: String::from_utf16_lossy(&units[..8]),
+        tail: String::from_utf16_lossy(&units[units.len() - 8..]),
+        len,
+    }
+}
+
 /// Decodes the payload of `readUTF` (without the length prefix). Returns the string and its
 /// Java `String.length()` (UTF-16 units), which `NbtAccounter` charges for.
 ///
 /// Accepts what the JDK accepts: raw `00` bytes and overlong 2/3-byte forms.
 // port: java.io.DataInputStream#readUTF h=????????
-pub fn decode(bytes: &[u8]) -> Result<(String, usize), NbtError> {
+pub fn decode(bytes: &[u8]) -> Result<(JavaString, usize), NbtError> {
     let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
     let n = bytes.len();
     let mut count = 0;
@@ -84,13 +101,8 @@ pub fn decode(bytes: &[u8]) -> Result<(String, usize), NbtError> {
             _ => return Err(around(count)),
         }
     }
-    // deviation: Java keeps unpaired surrogates in the String; Rust `String` cannot, so each
-    // becomes U+FFFD (still one UTF-16 unit, so the accounted length is unchanged, but a
-    // compound key containing one hashes differently from vanilla).
-    let s = char::decode_utf16(units.iter().copied())
-        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect();
-    Ok((s, units.len()))
+    let n = units.len();
+    Ok((JavaString::from_utf16(units), n))
 }
 
 fn partial() -> NbtError {
@@ -107,7 +119,7 @@ mod tests {
 
     fn enc(s: &str) -> Vec<u8> {
         let mut v = Vec::new();
-        write(s, &mut v).unwrap();
+        write(&s.into(), &mut v).unwrap();
         v
     }
 
@@ -128,12 +140,15 @@ mod tests {
     }
 
     #[test]
-    fn lone_surrogate_is_replaced() {
-        assert_eq!(
-            decode(&[0xED, 0xA0, 0xBD, 0x41]).unwrap(),
-            ("\u{FFFD}A".into(), 2)
-        );
-        assert_eq!(decode(&[0xED, 0xB8, 0x80]).unwrap(), ("\u{FFFD}".into(), 1));
+    fn lone_surrogate_is_preserved() {
+        let bytes = [0xED, 0xA0, 0xBD, 0x41];
+        let (s, n) = decode(&bytes).unwrap();
+        assert_eq!((s.units().collect::<Vec<_>>(), n), (vec![0xD83D, 0x41], 2));
+        let mut v = Vec::new();
+        write(&s, &mut v).unwrap();
+        assert_eq!(v[2..], bytes);
+        let (s, n) = decode(&[0xED, 0xB8, 0x80]).unwrap();
+        assert_eq!((s, n), (JavaString::from_utf16(vec![0xDE00]), 1));
     }
 
     #[test]
@@ -155,13 +170,30 @@ mod tests {
         let ok = "a".repeat(MAX_LEN);
         assert_eq!(enc(&ok).len(), MAX_LEN + 2);
         let mut v = vec![1];
-        assert!(matches!(
-            write(&"a".repeat(MAX_LEN + 1), &mut v),
-            Err(NbtError::StringTooLong(65536))
-        ));
+        let err = write(&"a".repeat(MAX_LEN + 1).into(), &mut v).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "encoded string (aaaaaaaa...aaaaaaaa) too long: 65536 bytes"
+        );
         assert_eq!(v, [1], "nothing written on failure");
-        // 21846 three-byte chars = 65538 bytes.
-        assert!(write(&"€".repeat(21846), &mut Vec::new()).is_err());
-        assert_eq!(encoded_len(&"\0".repeat(10)), 20);
+        // 21846 three-byte chars = 65538 bytes (message checked against JDK 25).
+        assert_eq!(
+            write(&"€".repeat(21846).into(), &mut Vec::new())
+                .unwrap_err()
+                .to_string(),
+            "encoded string (€€€€€€€€...€€€€€€€€) too long: 65538 bytes"
+        );
+        let s = format!("0123456{}9abcdef", "€".repeat(21845));
+        assert_eq!(
+            write(&s.into(), &mut Vec::new()).unwrap_err().to_string(),
+            "encoded string (0123456€...€9abcdef) too long: 65549 bytes"
+        );
+        // Cuts through a surrogate pair like `substring` does (the half prints as U+FFFD).
+        let s = format!("1234567😀{}", "a".repeat(65535));
+        assert_eq!(
+            write(&s.into(), &mut Vec::new()).unwrap_err().to_string(),
+            "encoded string (1234567\u{FFFD}...aaaaaaaa) too long: 65548 bytes"
+        );
+        assert_eq!(encoded_len(&"\0".repeat(10).into()), 20);
     }
 }

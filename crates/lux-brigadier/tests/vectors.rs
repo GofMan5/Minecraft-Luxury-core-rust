@@ -5,8 +5,9 @@
 use std::sync::{Arc, Mutex};
 
 use lux_brigadier::arguments::{
-    bool_arg, double_arg, float_arg_range, get_bool, get_double, get_float, get_integer, get_long,
-    get_string, greedy_string, integer, integer_range, long_arg_range, string, word,
+    ArgumentParseError, ArgumentType, bool_arg, double_arg, float_arg_range, get_bool, get_double,
+    get_float, get_integer, get_long, get_string, greedy_string, integer, integer_range,
+    long_arg_range, string, word,
 };
 use lux_brigadier::context::CommandContextBuilder;
 use lux_brigadier::exceptions::SimpleCommandExceptionType;
@@ -368,4 +369,32 @@ fn redirect_with_children_panics() {
     let _ = literal("a")
         .then(literal("b"))
         .redirect(Arc::clone(d.get_root()));
+}
+
+/// Java: `parseNodes` catches any `RuntimeException` from a node's parse and reports it as
+/// `dispatcherParseException` with the exception's message, at the reader's cursor.
+#[test]
+fn runtime_error_in_parse_becomes_dispatcher_parse_exception() {
+    struct Throws;
+    impl std::fmt::Display for Throws {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("throws()")
+        }
+    }
+    impl ArgumentType for Throws {
+        type Output = ();
+        fn parse(&self, reader: &mut StringReader) -> Result<(), ArgumentParseError> {
+            reader.skip();
+            Err(ArgumentParseError::Runtime("bad state".into()))
+        }
+    }
+    let d = CommandDispatcher::<()>::new();
+    d.register(literal("foo").then(argument("x", Throws).executes(|_| Ok(1))));
+    let parse = d.parse("foo xyz", ());
+    let errors = parse.get_exceptions();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].1.to_string(),
+        "Could not parse command: bad state at position 5: foo x<--[HERE]"
+    );
 }

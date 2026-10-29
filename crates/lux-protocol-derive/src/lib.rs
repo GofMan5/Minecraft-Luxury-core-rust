@@ -24,7 +24,7 @@ pub fn derive_decode(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// `#[packet(id = EXPR, name = "...", state = Play, flow = Clientbound[, terminal])]`
+/// `#[packet(id = EXPR, name = "...", state = Play, flow = Clientbound[, terminal][, skippable])]`
 #[proc_macro_derive(Packet, attributes(packet))]
 pub fn derive_packet(input: TokenStream) -> TokenStream {
     packet(&parse_macro_input!(input as DeriveInput))
@@ -81,11 +81,11 @@ fn pattern(path: Ts, fields: &Fields) -> (Ts, Vec<Ident>) {
 fn encode_fields(fields: &Fields, binds: &[Ident]) -> Result<Ts> {
     let stmts = fields.iter().zip(binds).map(|(f, b)| {
         Ok(match kind(f)? {
-            Kind::Plain => quote!(::lux_protocol::Encode::encode(#b, w);),
+            Kind::Plain => quote!(::lux_protocol::Encode::encode(#b, w)?;),
             Kind::VarInt => quote!(::lux_protocol::codec::write_varint(w, *#b);),
             Kind::VarLong => quote!(::lux_protocol::codec::write_varlong(w, *#b);),
             Kind::Limited(n) => {
-                quote!(::lux_protocol::codec::EncodeLimited::encode_limited(#b, w, (#n) as usize);)
+                quote!(::lux_protocol::codec::EncodeLimited::encode_limited(#b, w, (#n) as usize)?;)
             }
         })
     });
@@ -161,7 +161,13 @@ fn encode(input: &DeriveInput) -> Result<Ts> {
     let (ig, tg, wc) = g.split_for_impl();
     Ok(quote! {
         impl #ig ::lux_protocol::Encode for #name #tg #wc {
-            fn encode(&self, w: &mut ::lux_protocol::bytes::BytesMut) { #body }
+            fn encode(
+                &self,
+                w: &mut ::lux_protocol::bytes::BytesMut,
+            ) -> ::core::result::Result<(), ::lux_protocol::EncodeError> {
+                #body
+                ::core::result::Result::Ok(())
+            }
         }
     })
 }
@@ -211,7 +217,8 @@ fn bounded(input: &DeriveInput, bound: Ts) -> syn::Generics {
 }
 
 fn packet(input: &DeriveInput) -> Result<Ts> {
-    let (mut id, mut name, mut state, mut flow, mut terminal) = (None, None, None, None, false);
+    let (mut id, mut name, mut state, mut flow) = (None, None, None, None);
+    let (mut terminal, mut skippable) = (false, false);
     let attr = input
         .attrs
         .iter()
@@ -233,8 +240,10 @@ fn packet(input: &DeriveInput) -> Result<Ts> {
             flow = Some(m.value()?.parse::<Ident>()?);
         } else if m.path.is_ident("terminal") {
             terminal = true;
+        } else if m.path.is_ident("skippable") {
+            skippable = true;
         } else {
-            return Err(m.error("expected id, name, state, flow or terminal"));
+            return Err(m.error("expected id, name, state, flow, terminal or skippable"));
         }
         Ok(())
     })?;
@@ -252,6 +261,13 @@ fn packet(input: &DeriveInput) -> Result<Ts> {
             }
         )
     });
+    let skippable = skippable.then(|| {
+        quote!(
+            fn is_skippable(&self) -> bool {
+                true
+            }
+        )
+    });
     let ty = &input.ident;
     let (ig, tg, wc) = input.generics.split_for_impl();
     Ok(quote! {
@@ -261,6 +277,7 @@ fn packet(input: &DeriveInput) -> Result<Ts> {
             const PROTOCOL: ::lux_protocol::ConnectionProtocol = ::lux_protocol::ConnectionProtocol::#state;
             const FLOW: ::lux_protocol::PacketFlow = ::lux_protocol::PacketFlow::#flow;
             #terminal
+            #skippable
         }
     })
 }

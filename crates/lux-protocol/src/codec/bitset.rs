@@ -1,5 +1,6 @@
 //! `java.util.BitSet` and its three wire forms (docs/protocol/00-primitives.md §8).
 
+use crate::EncodeError;
 use bytes::{BufMut, BytesMut};
 
 use super::{
@@ -71,8 +72,9 @@ impl BitSet {
 
     // port: net.minecraft.network.codec.ByteBufCodecs#BIT_SET h=c474741f
     /// `ByteBufCodecs.BIT_SET`: byte array of `toByteArray()`.
-    pub fn encode_bytes(&self, w: &mut BytesMut) {
-        write_byte_array(w, &self.to_bytes(), usize::MAX);
+    pub fn encode_bytes(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        write_byte_array(w, &self.to_bytes(), usize::MAX)?;
+        Ok(())
     }
 
     pub fn decode_bytes(r: &mut &[u8]) -> Result<Self, DecodeError> {
@@ -81,17 +83,14 @@ impl BitSet {
     }
 
     // port: net.minecraft.network.FriendlyByteBuf#writeFixedBitSet(ByteBuf,BitSet,int) h=32ee1ff2
-    /// Fixed form: exactly `ceil(size / 8)` bytes, no prefix. Panics if a bit at or above `size`
+    /// Fixed form: exactly `ceil(size / 8)` bytes, no prefix. Fails if a bit at or above `size`
     /// is set (vanilla `EncoderException`).
-    pub fn encode_fixed(&self, w: &mut BytesMut, size: usize) {
-        let len = self.len();
-        assert!(
-            len <= size,
-            "BitSet is larger than expected size ({len}>{size})"
-        );
+    pub fn encode_fixed(&self, w: &mut BytesMut, size: usize) -> Result<(), EncodeError> {
+        super::check_len("BitSet", self.len(), size)?;
         let mut b = self.to_bytes();
         b.resize(size.div_ceil(8), 0);
         w.put_slice(&b);
+        Ok(())
     }
 
     // port: net.minecraft.network.FriendlyByteBuf#readFixedBitSet(ByteBuf,int) h=776a7778
@@ -105,9 +104,10 @@ impl BitSet {
 /// Default `Encode`/`Decode` is the `long[]` form (`FriendlyByteBuf.writeBitSet`): VarInt word
 /// count + big-endian words.
 impl Encode for BitSet {
-    fn encode(&self, w: &mut BytesMut) {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
         write_varint(w, self.0.len() as i32);
         self.0.iter().for_each(|x| w.put_u64(*x));
+        Ok(())
     }
 }
 

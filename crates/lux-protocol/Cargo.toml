@@ -8,6 +8,10 @@ publish.workspace = true
 
 [dependencies]
 lux-protocol-derive.workspace = true
+lux-nbt.workspace = true
+lux-data.workspace = true
+lux-core.workspace = true
+lux-jcompat.workspace = true
 bytes.workspace = true
 aes.workspace = true
 cfb8.workspace = true
@@ -16,6 +20,10 @@ sha1.workspace = true
 flate2.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
+serde = { workspace = true }
+# unbounded_depth: Gson nests to 255, serde_json stops at 128 by default
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+stacker.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

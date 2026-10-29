@@ -3,7 +3,7 @@
 //
 // Run (Git Bash, from repo root):
 //   R=/d/Projects/mc-reference/vanilla
-//   CP="$R/server-inner-26.3.jar;$(find $R/libraries -name '*.jar' | tr '\n' ';')"
+//   CP="$(find $R/server-inner-26.3.jar $R/libraries -name '*.jar' | xargs -n1 cygpath -w | tr '\n' ';')"
 //   /d/Projects/mc-reference/jdk25/bin/java --add-opens java.base/java.util=ALL-UNNAMED \
 //       -cp "$CP" tools/vectors/jcompat/Vectors.java crates/lux-jcompat/tests/fixtures
 //
@@ -14,6 +14,7 @@
 //                    ret: previous value or '-' (maps), true/false (sets)
 //   random.txt       src <legacy|xoroshiro> <seed>  /  <op> [args] = <result>
 //   mth.txt          <fn> <args...> = <result>   (float/double as raw bits in hex)
+//   numbers.txt      d <bits> <Double.toString>  /  f <bits> <Float.toString>
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -46,6 +47,7 @@ public class Vectors {
         try (PrintWriter w = out(dir, "maps.txt")) { maps(w); }
         try (PrintWriter w = out(dir, "random.txt")) { random(w); }
         try (PrintWriter w = out(dir, "mth.txt")) { mth(w); }
+        try (PrintWriter w = out(dir, "numbers.txt")) { numbers(w); }
     }
 
     // ---------------------------------------------------------------- String.hashCode
@@ -388,6 +390,55 @@ public class Vectors {
             long h = 0;
             for (int i = blk * 4096; i < (blk + 1) * 4096; i++) h = h * 31 + Float.floatToRawIntBits(Mth.sin(i * (Math.PI * 2 / 65536.0)));
             w.println("sin_table_block " + blk + " = " + h);
+        }
+    }
+
+    // ---------------------------------------------------------------- Double/Float.toString
+    static void numbers(PrintWriter w) {
+        List<Double> ds = new ArrayList<>(List.of(
+            0.0, -0.0, 1.0, -1.0, 0.1, 0.5, 1e-3, 9.999e-4, 1e7, 9999999.999, 1e-5, 123456789.0, 1e21, 1e22,
+            1e23, 2e-323, Double.MIN_VALUE, Double.MIN_NORMAL, Double.MAX_VALUE, 1.0 / 3, 2.0 / 3, 100.0,
+            Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NaN, 4.35, 0.3, 5e-324, 1.7976931348623157e308));
+        Random rnd = new Random(42);
+        for (int i = 0; i < 300; i++) {
+            ds.add(Double.longBitsToDouble(rnd.nextLong()));
+            ds.add((rnd.nextDouble() - 0.5) * Math.pow(10, rnd.nextInt(30) - 10));
+        }
+        // Every power of two and its neighbours: the lopsided rounding interval there is where
+        // "shortest" and "closest" disagree. Then the ends of the plain-notation range.
+        for (int i = 0; i < 2098; i++) {
+            long bits = i < 52 ? 1L << i : (long) (i - 51) << 52;
+            for (long b : new long[] {bits - 1, bits, bits + 1}) {
+                ds.add(Double.longBitsToDouble(b));
+            }
+        }
+        for (double d : new double[] {1e-3, 1e7}) {
+            ds.add(Math.nextDown(d));
+            ds.add(Math.nextUp(d));
+        }
+        for (double d : ds) {
+            w.println(String.format("d %016x %s", Double.doubleToRawLongBits(d), Double.toString(d)));
+        }
+        List<Float> fs = new ArrayList<>(List.of(
+            0.0f, -0.0f, 1.0f, 0.1f, 1e-3f, 9.999e-4f, 1e7f, 9999999f, 1e10f, Float.MIN_VALUE,
+            Float.MIN_NORMAL, Float.MAX_VALUE, 1.0f / 3, 16777216f, 16777217f, 2.5f, -1.5f, 1.4e-45f,
+            Float.POSITIVE_INFINITY, Float.NaN));
+        for (int i = 0; i < 300; i++) {
+            fs.add(Float.intBitsToFloat(rnd.nextInt()));
+            fs.add((float) ((rnd.nextDouble() - 0.5) * Math.pow(10, rnd.nextInt(20) - 6)));
+        }
+        for (int i = 0; i < 277; i++) {
+            int bits = i < 23 ? 1 << i : (i - 22) << 23;
+            for (int b : new int[] {bits - 1, bits, bits + 1}) {
+                fs.add(Float.intBitsToFloat(b));
+            }
+        }
+        for (float f : new float[] {1e-3f, 1e7f}) {
+            fs.add(Math.nextDown(f));
+            fs.add(Math.nextUp(f));
+        }
+        for (float f : fs) {
+            w.println(String.format("f %08x %s", Float.floatToRawIntBits(f), Float.toString(f)));
         }
     }
 }

@@ -2,6 +2,7 @@
 //! Format reference: docs/protocol/00-primitives.md.
 
 pub mod bitset;
+pub mod nbt;
 pub mod primitives;
 
 use bytes::{BufMut, BytesMut};
@@ -9,8 +10,11 @@ use bytes::{BufMut, BytesMut};
 pub use bitset::BitSet;
 pub use primitives::{Angle, LpVec3, OptionalVarInt, VarInt, VarLong};
 
+/// A failed encode means vanilla's `EncoderException`: the packet is dropped and the connection
+/// it was sent to is closed, unless the packet is [`crate::Packet::is_skippable`], in which case
+/// it is only dropped and logged at debug. `w` may hold a partial write afterwards.
 pub trait Encode {
-    fn encode(&self, w: &mut BytesMut);
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError>;
 }
 
 pub trait Decode: Sized {
@@ -20,8 +24,8 @@ pub trait Decode: Sized {
 /// Length-limited form (`#[max_len = N]` in the derive). For strings `max` counts UTF-16 units,
 /// for collections elements, for byte arrays bytes — exactly like the vanilla codec arguments.
 pub trait EncodeLimited {
-    /// Panics when `self` exceeds `max` (vanilla throws `EncoderException`; see crate docs).
-    fn encode_limited(&self, w: &mut BytesMut, max: usize);
+    /// Fails with [`EncodeError::TooLarge`] when `self` exceeds `max`.
+    fn encode_limited(&self, w: &mut BytesMut, max: usize) -> Result<(), EncodeError>;
 }
 
 pub trait DecodeLimited: Sized {
@@ -42,8 +46,35 @@ pub enum DecodeError {
     BadEnum(i32),
     #[error("{0} trailing bytes after packet")]
     Trailing(usize),
+    #[error(transparent)]
+    Nbt(#[from] lux_nbt::NbtError),
     #[error("{0}")]
     Invalid(&'static str),
+}
+
+/// The causes of a vanilla `EncoderException`.
+#[derive(Debug, thiserror::Error)]
+pub enum EncodeError {
+    #[error("{what}: length {len} exceeds the allowed maximum {max}")]
+    TooLarge {
+        what: &'static str,
+        len: usize,
+        max: usize,
+    },
+    #[error(transparent)]
+    Nbt(#[from] lux_nbt::NbtError),
+    #[error("Failed to encode component: {0}")]
+    Component(String),
+    #[error("{0}")]
+    Invalid(&'static str),
+}
+
+/// `Err(TooLarge)` when `len > max`.
+pub(crate) fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), EncodeError> {
+    if len > max {
+        return Err(EncodeError::TooLarge { what, len, max });
+    }
+    Ok(())
 }
 
 /// Decodes `T` and requires the whole buffer to be consumed (vanilla: "Packet ... was larger
@@ -210,18 +241,19 @@ fn java_utf8_lossy(b: &[u8]) -> String {
 }
 
 // port: net.minecraft.network.Utf8String#write h=92bb74eb
-pub fn write_string(w: &mut BytesMut, s: &str, max: usize) {
-    let units = s.encode_utf16().count();
-    assert!(
-        units <= max,
-        "String too big (was {units} characters, max {max})"
-    );
+pub fn write_string(w: &mut BytesMut, s: &str, max: usize) -> Result<(), EncodeError> {
+    check_len("string", s.encode_utf16().count(), max)?;
     // UTF-8 is at most 3 bytes per UTF-16 unit, so the vanilla byte check cannot fire here.
-    write_varint(
-        w,
-        i32::try_from(s.len()).expect("string longer than i32::MAX bytes"),
-    );
+    write_len(w, "string", s.len())?;
     w.put_slice(s.as_bytes());
+    Ok(())
+}
+
+/// A length prefix; Java lengths are `int`.
+fn write_len(w: &mut BytesMut, what: &'static str, n: usize) -> Result<(), EncodeError> {
+    check_len(what, n, i32::MAX as usize)?;
+    write_varint(w, n as i32);
+    Ok(())
 }
 
 // port: net.minecraft.network.codec.ByteBufCodecs#readCount h=4c95de58
@@ -240,12 +272,9 @@ pub fn read_count(r: &mut &[u8], max: usize) -> Result<usize, DecodeError> {
 }
 
 // port: net.minecraft.network.codec.ByteBufCodecs#writeCount h=d2e5e62e
-pub fn write_count(w: &mut BytesMut, n: usize, max: usize) {
-    assert!(n <= max, "{n} elements exceeded max size of: {max}");
-    write_varint(
-        w,
-        i32::try_from(n).expect("collection longer than i32::MAX"),
-    );
+pub fn write_count(w: &mut BytesMut, n: usize, max: usize) -> Result<(), EncodeError> {
+    check_len("collection", n, max)?;
+    write_len(w, "collection", n)
 }
 
 /// Cap on speculative pre-allocation for attacker-controlled counts.
@@ -267,15 +296,9 @@ pub fn read_byte_array<'a>(r: &mut &'a [u8], max: usize) -> Result<&'a [u8], Dec
 }
 
 // port: net.minecraft.network.FriendlyByteBuf#writeByteArray(ByteBuf,byte[]) h=61ee2091
-pub fn write_byte_array(w: &mut BytesMut, b: &[u8], max: usize) {
-    assert!(
-        b.len() <= max,
-        "ByteArray with size {} is bigger than allowed {max}",
-        b.len()
-    );
-    write_varint(
-        w,
-        i32::try_from(b.len()).expect("byte array longer than i32::MAX"),
-    );
+pub fn write_byte_array(w: &mut BytesMut, b: &[u8], max: usize) -> Result<(), EncodeError> {
+    check_len("byte array", b.len(), max)?;
+    write_len(w, "byte array", b.len())?;
     w.put_slice(b);
+    Ok(())
 }

@@ -36,7 +36,7 @@ pub mod hash_common {
 
     // port: it.unimi.dsi.fastutil.HashCommon#maxFill(int,float)
     pub fn max_fill(n: i32, f: f32) -> i32 {
-        ((f64::from(n) * f64::from(f)).ceil() as i32).min(n - 1)
+        ((f64::from(n) * f64::from(f)).ceil() as i32).min(n.wrapping_sub(1))
     }
 
     // port: it.unimi.dsi.fastutil.HashCommon#arraySize(int,float)

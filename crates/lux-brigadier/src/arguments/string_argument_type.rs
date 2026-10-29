@@ -2,9 +2,8 @@
 
 use std::fmt;
 
-use crate::arguments::ArgumentType;
+use crate::arguments::{ArgumentParseError, ArgumentType};
 use crate::context::CommandContext;
-use crate::exceptions::CommandSyntaxException;
 use crate::{ImmutableStringReader, StringReader};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,7 +60,7 @@ pub fn get_string<S>(context: &CommandContext<S>, name: &str) -> String {
 impl ArgumentType for StringArgumentType {
     type Output = String;
 
-    fn parse(&self, reader: &mut StringReader) -> Result<String, CommandSyntaxException> {
+    fn parse(&self, reader: &mut StringReader) -> Result<String, ArgumentParseError> {
         match self.type_ {
             StringType::GreedyPhrase => {
                 let text = reader.get_remaining();
@@ -69,7 +68,7 @@ impl ArgumentType for StringArgumentType {
                 Ok(text)
             }
             StringType::SingleWord => Ok(reader.read_unquoted_string()),
-            StringType::QuotablePhrase => reader.read_string(),
+            StringType::QuotablePhrase => Ok(reader.read_string()?),
         }
     }
 

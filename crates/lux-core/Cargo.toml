@@ -1,0 +1,25 @@
+[package]
+name = "lux-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Core value types: Identifier, positions, Vec3/AABB, GameProfile, chat model, ItemStack data, paletted containers."
+
+[dependencies]
+lux-jcompat.workspace = true
+lux-nbt.workspace = true
+lux-data.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+stacker.workspace = true
+uuid.workspace = true
+md-5.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

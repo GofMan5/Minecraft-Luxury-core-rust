@@ -3,7 +3,7 @@
 
 use bytes::{Bytes, BytesMut};
 use lux_protocol::codec::*;
-use lux_protocol::{Decode, DecodeError, Encode};
+use lux_protocol::{Decode, DecodeError, Encode, EncodeError};
 use proptest::prelude::*;
 use uuid::Uuid;
 
@@ -20,13 +20,13 @@ fn unhex(s: &str) -> Vec<u8> {
 
 fn enc<T: Encode>(v: &T) -> String {
     let mut w = BytesMut::new();
-    v.encode(&mut w);
+    v.encode(&mut w).unwrap();
     hex(&w)
 }
 
 fn roundtrip<T: Encode + Decode + PartialEq + std::fmt::Debug>(v: T) {
     let mut w = BytesMut::new();
-    v.encode(&mut w);
+    v.encode(&mut w).unwrap();
     assert_eq!(decode_exact::<T>(&w).unwrap(), v);
 }
 
@@ -139,7 +139,7 @@ fn string_limits_in_utf16_units() {
     // 3 supplementary chars = 6 UTF-16 units, 12 bytes
     let s = "😀😀😀".to_owned();
     let mut w = BytesMut::new();
-    s.encode_limited(&mut w, 6);
+    s.encode_limited(&mut w, 6).unwrap();
     assert_eq!(String::decode_limited(&mut &w[..], 6).unwrap(), s);
     assert!(matches!(
         String::decode_limited(&mut &w[..], 5),
@@ -171,16 +171,22 @@ fn string_limits_in_utf16_units() {
 }
 
 #[test]
-#[should_panic(expected = "String too big (was 6 characters, max 5)")]
-fn string_encode_over_limit_panics() {
-    "😀😀😀".to_owned().encode_limited(&mut BytesMut::new(), 5);
+fn string_encode_over_limit_fails() {
+    assert!(matches!(
+        "😀😀😀".to_owned().encode_limited(&mut BytesMut::new(), 5),
+        Err(EncodeError::TooLarge {
+            what: "string",
+            len: 6,
+            max: 5
+        })
+    ));
 }
 
 #[test]
 fn collection_and_byte_array_limits() {
     let v = vec![1i32, 2, 3];
     let mut w = BytesMut::new();
-    v.encode_limited(&mut w, 3);
+    v.encode_limited(&mut w, 3).unwrap();
     assert_eq!(hex(&w), "03000000010000000200000003");
     assert_eq!(Vec::<i32>::decode_limited(&mut &w[..], 3).unwrap(), v);
     assert!(matches!(
@@ -200,7 +206,7 @@ fn collection_and_byte_array_limits() {
 
     let b = Bytes::from_static(b"abcd");
     let mut w = BytesMut::new();
-    b.encode_limited(&mut w, 4);
+    b.encode_limited(&mut w, 4).unwrap();
     assert_eq!(hex(&w), "0461626364");
     assert!(matches!(
         Bytes::decode_limited(&mut &w[..], 3),
@@ -219,9 +225,23 @@ fn collection_and_byte_array_limits() {
 }
 
 #[test]
-#[should_panic(expected = "4 elements exceeded max size of: 3")]
-fn collection_encode_over_limit_panics() {
-    vec![0u8; 4].encode_limited(&mut BytesMut::new(), 3);
+fn collection_and_byte_array_encode_over_limit_fail() {
+    assert!(matches!(
+        vec![0u32; 4].encode_limited(&mut BytesMut::new(), 3),
+        Err(EncodeError::TooLarge {
+            what: "collection",
+            len: 4,
+            max: 3
+        })
+    ));
+    assert!(matches!(
+        Bytes::from_static(b"abcd").encode_limited(&mut BytesMut::new(), 3),
+        Err(EncodeError::TooLarge {
+            what: "byte array",
+            len: 4,
+            max: 3
+        })
+    ));
 }
 
 #[test]
@@ -375,7 +395,7 @@ fn bitset_forms() {
         bits.iter().for_each(|&i| s.set(i, true));
         assert_eq!(hex(&s.to_bytes()), bytes);
         let mut w = BytesMut::new();
-        s.encode_bytes(&mut w);
+        s.encode_bytes(&mut w).unwrap();
         assert_eq!(BitSet::decode_bytes(&mut &w[..]).unwrap(), s);
         let words = longs.len() / 16;
         assert_eq!(enc(&s), format!("{words:02x}{longs}"));
@@ -385,7 +405,7 @@ fn bitset_forms() {
     let mut s = BitSet::default();
     s.set(9, true);
     let mut w = BytesMut::new();
-    s.encode_fixed(&mut w, 20);
+    s.encode_fixed(&mut w, 20).unwrap();
     assert_eq!(hex(&w), "000200");
     assert_eq!(BitSet::decode_fixed(&mut &w[..], 20).unwrap(), s);
     s.set(9, false);
@@ -400,11 +420,17 @@ fn bitset_forms() {
 }
 
 #[test]
-#[should_panic(expected = "BitSet is larger than expected size (21>20)")]
-fn bitset_fixed_overflow_panics() {
+fn bitset_fixed_overflow_fails() {
     let mut s = BitSet::default();
     s.set(20, true);
-    s.encode_fixed(&mut BytesMut::new(), 20);
+    assert!(matches!(
+        s.encode_fixed(&mut BytesMut::new(), 20),
+        Err(EncodeError::TooLarge {
+            what: "BitSet",
+            len: 21,
+            max: 20
+        })
+    ));
 }
 
 proptest! {
@@ -439,7 +465,7 @@ proptest! {
         bits.iter().for_each(|&i| s.set(i, true));
         roundtrip(s.clone());
         let mut w = BytesMut::new();
-        s.encode_fixed(&mut w, 300);
+        s.encode_fixed(&mut w, 300).unwrap();
         prop_assert_eq!(w.len(), 38);
         prop_assert_eq!(BitSet::decode_fixed(&mut &w[..], 300).unwrap(), s);
     }
@@ -449,7 +475,7 @@ proptest! {
         // each component is within half a quantisation step (scale / 32766) of the input
         let m = x.abs().max(y.abs()).max(z.abs());
         let mut w = BytesMut::new();
-        LpVec3([x, y, z]).encode(&mut w);
+        LpVec3([x, y, z]).encode(&mut w).unwrap();
         let back = decode_exact::<LpVec3>(&w).unwrap().0;
         let step = m.ceil() * 2.0 / 32766.0;
         for (a, b) in [x, y, z].iter().zip(back) {

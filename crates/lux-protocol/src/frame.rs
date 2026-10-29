@@ -5,10 +5,10 @@ use std::sync::OnceLock;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::Packet;
 use crate::codec::{DecodeError, read_varint, write_varint};
 use crate::compression::{compress_into, decompress, deflate};
 use crate::crypto::{Cfb8Dec, Cfb8Enc, cipher_pair};
+use crate::{EncodeError, Packet};
 
 /// Largest frame body a 3-byte VarInt header can describe.
 pub const MAX_FRAME_BODY: usize = (1 << 21) - 1;
@@ -28,12 +28,12 @@ pub enum FrameError {
         "Badly compressed packet - actual length of uncompressed payload {actual} is does not match declared size {declared}"
     )]
     SizeMismatch { actual: usize, declared: usize },
-    #[error("Badly compressed packet - payload inflates past declared size {declared}")]
-    OverlongInflate { declared: usize },
     #[error("corrupt zlib stream: {0}")]
     Inflate(std::io::Error),
     #[error(transparent)]
     Decode(#[from] DecodeError),
+    #[error(transparent)]
+    Encode(#[from] EncodeError),
     #[error("Packet too big (is {0}, should be less than 8388608)")]
     PacketTooBig(usize),
     #[error("Packet too large: size {0} is over 8")]
@@ -121,14 +121,14 @@ pub struct PreparedFrame {
 }
 
 impl PreparedFrame {
-    pub fn new<P: Packet>(p: &P) -> Self {
+    pub fn new<P: Packet>(p: &P) -> Result<Self, EncodeError> {
         let mut w = BytesMut::new();
         write_varint(&mut w, P::ID);
-        p.encode(&mut w);
-        PreparedFrame {
+        p.encode(&mut w)?;
+        Ok(PreparedFrame {
             body: w.freeze(),
             compressed: OnceLock::new(),
-        }
+        })
     }
 
     /// `VarInt id + fields`.
@@ -179,7 +179,7 @@ impl FrameWriter {
     }
 
     pub fn write<P: Packet>(&mut self, p: &P, out: &mut BytesMut) -> Result<(), FrameError> {
-        self.write_prepared(&PreparedFrame::new(p), out)
+        self.write_prepared(&PreparedFrame::new(p)?, out)
     }
 
     // port: net.minecraft.network.CipherEncoder#encode h=554b04ec

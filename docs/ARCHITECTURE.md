@@ -104,7 +104,8 @@ All pins are exact (`=x.y.z`) in `[workspace.dependencies]`, and `Cargo.lock` is
 | sha1 | 0.11.0 | Server hash, jar verification | RustCrypto |
 | flate2 | 1.1.10 (`zlib-rs`) | Packet compression, Anvil zlib | Pure-Rust zlib-rs backend, no C toolchain |
 | reqwest | 0.13.5 (`default-features = false`, `rustls`, `json`) | Session server (`hasJoined`), later skins | Configurable base URL, which doubles as the test mock |
-| serde / serde_json | 1.0.229 / 1.0.154 (`preserve_order`) | Reports, extractor output, status JSON, auth replies | `preserve_order` keeps JSON object order, which parity needs |
+| serde / serde_json | 1.0.229 / 1.0.154 (`preserve_order`, `arbitrary_precision`) | Reports, extractor output, status JSON, auth replies, component JSON | `preserve_order` keeps JSON object order, which parity needs; `arbitrary_precision` keeps a number's decimal text, which `JsonOps` narrows via `BigDecimal` and Gson prints verbatim |
+| stacker | 0.1.25 | Recursive component codec (`lux-core` `chat::serial`) | Grows the stack on demand, so nesting is bounded only by the input limits (NBT depth 512), as in vanilla; a fixed depth cap would reject legal input |
 | uuid | 1.29.0 (`v4`) | UUID type, session ids | Standard |
 | md-5 | 0.11.0 | Offline UUID: `Builder::from_md5_bytes(md5("OfflinePlayer:"+name))` | Java `nameUUIDFromBytes` is namespace-less MD5; `uuid`'s v3 prepends a namespace, so it cannot produce vanilla ids |
 | indexmap | 2.14.2 | `LinkedHashMap`/`LinkedHashSet` ports (`shift_remove`) | Insertion order |
@@ -152,7 +153,7 @@ All pins are exact (`=x.y.z`) in `[workspace.dependencies]`, and `Cargo.lock` is
 
 | Thread | Vanilla equivalent | Owns / runs |
 |---|---|---|
-| **Main server thread** (one per `MinecraftServer`) | `Server thread` | `MinecraftServer`, all levels, all entities, `PlayerList`. Runs `processPacketsAndTick` and the task queue. |
+| **Main server thread** (one per `MinecraftServer`) | `Server thread` | `MinecraftServer`, all levels, all entities, `PlayerList`. Runs `processPacketsAndTick` and the task queue. Spawned by `lux-server` with an explicit stack size of at least 8 MiB: derived `Clone`/`Debug`/`Drop` of deep decoded trees (components, NBT) recurse natively. |
 | Tokio IO pool | Netty event loops | One task per `Connection`: framing, compression, encryption, and the handshake/status/login listeners. It also runs the **netty-thread handlers** that vanilla runs off-main: chat, chat command (validation only), chat ack, command suggestions, edit book, sign update, ping, custom payload, cookie response, configuration ack, keepalive/pong. These touch only connection-shared state, and forward work with `server.execute(..)`. |
 | Auth pool (std threads) | `User Authenticator #n` | `hasJoined` HTTP. Its result is posted back to the main thread. |
 | Worldgen / IO / light workers (std threads) | `Worker-Main-n`, `IOWorker`, `ThreadedLevelLightEngine` | M3 and later. Completions return through main-thread mailboxes. The ordering point is always the main thread, as in vanilla. |
@@ -242,7 +243,7 @@ pub trait NetworkTick {
 
 - The IO task decodes a frame into a typed packet for the current inbound protocol.
 - The packet's thread affinity is a generated table taken from which handlers call `PacketUtils.ensureRunningOnSameThread`. Main-thread packets go to the `PacketProcessor` FIFO; netty-thread packets are handled on the IO task.
-- After a **terminal packet**, the IO task stops decoding until the listener calls `setup_inbound_protocol`. Terminal packets: `intention`, `login_finished`, `login_acknowledged`, `finish_configuration` (both directions), `start_configuration`, `configuration_acknowledged`, and `resource_pack` (serverbound, except the `ACCEPTED`/`DOWNLOADED` actions). This is exactly vanilla.
+- After a **terminal packet**, the IO task stops decoding until the listener calls `setup_inbound_protocol`. Terminal packets: `intention`, `login_finished`, `login_acknowledged`, `finish_configuration` (both directions), `start_configuration`, `configuration_acknowledged`. This is exactly vanilla. `resource_pack` is not terminal; only its action is (`ResourcePackAction::is_terminal`, everything but `ACCEPTED`/`DOWNLOADED`), and that just finishes the configuration task.
 - Unknown play packets decode to `Unhandled { id, body }` until their milestone, and are logged once per id.
 
 ---
@@ -325,7 +326,7 @@ pub fn tick(&mut self, /* … */) { … }
 
 `clippy.toml` `disallowed-methods` forbids, in `lux-game`/`lux-worldgen`: iterating std `HashMap`/`HashSet`, `f32::mul_add`/`f64::mul_add`, and std `sin`/`cos`/`atan2`/`exp`/`ln`/`pow` (use `mth`).
 
-Modified UTF-8 with an unpaired surrogate decodes to U+FFFD. This is a recorded `// deviation:`, since Rust `String` cannot hold it.
+NBT strings are `jcompat::JavaString`, so Modified UTF-8 with an unpaired surrogate round-trips exactly, as in Java.
 
 ### 7.4 What is never committed
 
@@ -428,12 +429,14 @@ The headless `lux-client` does all of the above (behaviour list in §10.4), and 
 | Area | Deviation | Removed in |
 |---|---|---|
 | Light | Flat skylight 15, block light 0, computed per section and sent as full arrays. Not the light engine. | M3 |
-| Chat | `enforces_secure_chat = false`; `chat_session_update` is accepted and ignored; `player_chat` is sent unsigned. **Offline this is vanilla behaviour.** Online, vanilla validates the session and relays signed chat, so online is a deviation; online difftests do not send a chat session. Vanilla's validation is kept from M1: illegal characters kick, the 200-tick spam counter, `chat_ack`/last-seen checks (05 §3.4). | M13 |
+| Chat | `enforces_secure_chat = false`; `chat_session_update` is accepted and ignored (the public key stays raw DER, so a malformed key does not kick at decode); `player_chat` is sent unsigned. **Offline this is vanilla behaviour.** Online, vanilla validates the session and relays signed chat, so online is a deviation; online difftests do not send a chat session. Vanilla's validation is kept from M1: illegal characters kick, the 200-tick spam counter, `chat_ack`/last-seen checks (05 §3.4). | M13 |
 | Component serial | Hand-written `Component` JSON/NBT serial in `lux-core::chat::serial`, pinned by goldens | M2 (`lux-codec`) |
 | Movement | No "moved wrongly" re-simulation (03 §17.2); NaN/range, "moved too quickly", teleport-pending and flying kick are kept | M5 |
 | Worlds | Not saved (flat, in memory) | M3 |
 | Recipes / recipe book | Empty `update_recipes`, empty book | M8 |
 | Unhandled play packets | Decoded as `Unhandled { id, body }` and ignored | Their milestone |
+| Item data components on the wire | `lux-protocol` decodes only the simple component values (numbers, flags, unit markers, names/lore, identifiers, rarity and dye colors); any other component type fails with `DecodeError::Invalid`. Stacks are not sanitized against item prototypes | Items/inventory milestone |
+| Decode error text | `DecodeError`/`EncodeError` carry fixed messages, not Java exception texts, so an `Internal Exception: …` kick reason differs in the detail text. The kick itself and its timing match | Not planned (diagnostic text only) |
 
 ### 10.3 M1 file tree
 
@@ -454,7 +457,7 @@ crates/
   lux-core/src/
     lib.rs  identifier.rs  pos.rs  phys.rs  game_profile.rs  game_type.rs  uuid_util.rs
     chat/ component.rs  style.rs  serial.rs
-    item/ item_stack.rs
+    item/ item_stack.rs  data_component_patch.rs
     chunk/ paletted_container.rs  palette.rs  bit_storage.rs
   lux-protocol-derive/src/
     lib.rs
@@ -543,7 +546,7 @@ pub fn read_network(r: &mut &[u8], acc: &mut NbtAccounter) -> Result<Tag, NbtErr
 
 **lux-protocol**
 ```rust
-pub trait Encode { fn encode(&self, w: &mut BytesMut); }
+pub trait Encode { fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError>; }   // EncodeError = vanilla EncoderException
 pub trait Decode: Sized { fn decode(r: &mut &[u8]) -> Result<Self, DecodeError>; }
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError { Eof, VarIntTooLong, TooLarge { what: &'static str, len: usize }, BadUtf8,
@@ -552,6 +555,7 @@ pub trait Packet: Encode + Decode {
     const ID: i32; const NAME: &'static str;
     const PROTOCOL: ConnectionProtocol; const FLOW: PacketFlow;
     fn is_terminal(&self) -> bool { false }
+    fn is_skippable(&self) -> bool { false }   // encode error drops the packet instead of disconnecting
 }
 pub enum ConnectionProtocol { Handshaking, Status, Login, Configuration, Play }
 pub enum PacketFlow { Serverbound, Clientbound }
@@ -609,7 +613,7 @@ pub enum OutMsg { Frame(PreparedFrame), Flush, SetOutbound(ConnectionProtocol), 
 // `EnableCompression` switches both directions (vanilla's send-completion `setupCompression`), so `login_finished`
 // is the first compressed frame. Encryption is enabled in the key handler, before the `hasJoined` call.
 // `Close` flushes queued frames first (vanilla's disconnect packet + close-on-complete).
-pub enum Inbound { Status(StatusPacket), Login(LoginPacket), Configuration(ConfigPacket), Play(PlayPacket), Disconnected(Component) }
+pub enum Inbound { Status(status::Serverbound), Login(login::Serverbound), Configuration(configuration::Serverbound), Play(play::Serverbound), Disconnected(Component) }
 pub struct IoConnection { tx: mpsc::UnboundedSender<OutMsg>, state: Arc<ConnShared> }   // impl lux_game::Connection
 pub struct PacketProcessor { queue: Mutex<VecDeque<(ConnId, Inbound)>> }
 impl PacketProcessor { pub fn process_queued_packets(&self, server: &mut MinecraftServer); }
@@ -627,8 +631,8 @@ impl Bot {
     pub async fn status(addr: SocketAddr) -> anyhow::Result<StatusResponse>;
     pub async fn join(cfg: BotConfig) -> anyhow::Result<Bot>;     // through configuration into play
     pub async fn send<P: Packet>(&mut self, p: P) -> anyhow::Result<()>;
-    pub async fn next(&mut self) -> anyhow::Result<PlayPacket>;
-    pub async fn wait_for<T>(&mut self, timeout: Duration, f: impl FnMut(&PlayPacket) -> Option<T>) -> anyhow::Result<T>;
+    pub async fn next(&mut self) -> anyhow::Result<play::Clientbound>;
+    pub async fn wait_for<T>(&mut self, timeout: Duration, f: impl FnMut(&play::Clientbound) -> Option<T>) -> anyhow::Result<T>;
     pub fn world(&self) -> &ClientWorld;
     pub async fn chat(&mut self, msg: &str) -> anyhow::Result<()>;
     pub async fn command(&mut self, cmd: &str) -> anyhow::Result<()>;
@@ -718,7 +722,7 @@ One line each. "Judges" = the earlier verdict picking the minigame-first "produc
 | D22 | Exact dependency pins + committed lock | Reproducible difftests |
 | D23 | Plugins: Rust first, wasm later; no Bukkit API | Keeps the hooks API small until it is proven |
 | D24 | Transfer via vanilla `transfer` + HMAC cookies, no proxy | Vanilla clients, one fewer moving part |
-| D25 | Modified UTF-8 unpaired surrogate → U+FFFD | Recorded deviation; Rust strings cannot represent it |
+| D25 | NBT strings are `JavaString` (UTF-16 when a surrogate is unpaired) | Vanilla-exact keys, hashes and bytes |
 | D26 | 64 MiB outbound cap per connection | Recorded deviation; vanilla would OOM instead |
 
 ---

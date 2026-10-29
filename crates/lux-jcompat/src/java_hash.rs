@@ -78,7 +78,7 @@ impl JavaHash for bool {
 }
 
 /// Java `floatToIntBits`: every NaN collapses to the canonical `0x7fc00000`.
-fn float_to_int_bits(f: f32) -> i32 {
+pub fn float_to_int_bits(f: f32) -> i32 {
     if f.is_nan() {
         0x7fc0_0000
     } else {
@@ -86,7 +86,8 @@ fn float_to_int_bits(f: f32) -> i32 {
     }
 }
 
-fn double_to_long_bits(d: f64) -> i64 {
+/// Java `doubleToLongBits`: every NaN collapses to the canonical `0x7ff8000000000000`.
+pub fn double_to_long_bits(d: f64) -> i64 {
     if d.is_nan() {
         0x7ff8_0000_0000_0000
     } else {

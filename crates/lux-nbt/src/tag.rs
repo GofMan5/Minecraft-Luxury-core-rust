@@ -1,3 +1,5 @@
+use lux_jcompat::JavaString;
+
 use crate::{CompoundTag, ListTag};
 
 /// One NBT value. Ids follow `TagTypes` (0 = End … 12 = LongArray).
@@ -11,7 +13,7 @@ pub enum Tag {
     Float(f32),
     Double(f64),
     ByteArray(Vec<i8>),
-    String(String),
+    String(JavaString),
     List(ListTag),
     Compound(CompoundTag),
     IntArray(Vec<i32>),
@@ -35,6 +37,17 @@ impl Tag {
             Tag::IntArray(_) => 11,
             Tag::LongArray(_) => 12,
         }
+    }
+
+    /// Both zeros share the cached `ZERO` (+0.0), so -0.0 never survives a read.
+    // port: net.minecraft.nbt.FloatTag#valueOf h=32be71a8
+    pub fn float(v: f32) -> Tag {
+        Tag::Float(if v == 0.0 { 0.0 } else { v })
+    }
+
+    // port: net.minecraft.nbt.DoubleTag#valueOf h=6a5ba95c
+    pub fn double(v: f64) -> Tag {
+        Tag::Double(if v == 0.0 { 0.0 } else { v })
     }
 }
 

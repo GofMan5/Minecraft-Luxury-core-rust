@@ -1,7 +1,7 @@
 //! port: com.mojang.brigadier.arguments.FloatArgumentType @1.3.11
 
 use crate::context::CommandContext;
-use crate::java_number::float_to_string;
+use lux_jcompat::number::float_to_string;
 
 numeric_argument_type!(
     FloatArgumentType,

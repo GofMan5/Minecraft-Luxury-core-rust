@@ -59,17 +59,14 @@ pub fn decompress(body: Bytes, threshold: u32) -> Result<Bytes, FrameError> {
         return Err(FrameError::TooLarge(declared));
     }
     let mut out = Vec::with_capacity(declared);
-    // read one byte past `declared` to detect an over-long stream
+    // Like vanilla's fixed-size output buffer: inflate at most `declared` bytes and silently drop
+    // the rest of an over-long stream.
     // ponytail: fresh inflate state per frame (vanilla reuses one Inflater); keep a
     // `flate2::Decompress` per connection if allocation churn shows up in profiles
     flate2::bufread::ZlibDecoder::new(&payload[..])
-        .take(declared as u64 + 1)
+        .take(declared as u64)
         .read_to_end(&mut out)
         .map_err(FrameError::Inflate)?;
-    if out.len() > declared {
-        // ponytail: vanilla silently truncates here; we reject (stricter, harmless to vanilla clients)
-        return Err(FrameError::OverlongInflate { declared });
-    }
     if out.len() != declared {
         return Err(FrameError::SizeMismatch {
             actual: out.len(),

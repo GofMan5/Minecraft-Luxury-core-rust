@@ -3,7 +3,7 @@
 use lux_jcompat::random::{LegacyRandomSource, RandomSource, XoroshiroRandomSource, support};
 use lux_jcompat::{
     IntOpenHashMap, IntOpenHashSet, JavaHash, JavaHashMap, JavaHashSet, LongOpenHashMap,
-    LongOpenHashSet, ObjOpenHashMap, ObjOpenHashSet, mth,
+    LongOpenHashSet, ObjOpenHashMap, ObjOpenHashSet, mth, number,
 };
 
 fn fixture(name: &str) -> String {
@@ -344,4 +344,60 @@ fn mth_edges() {
         };
         assert!(same(&got, want), "mth.txt:{} {line}: got {got}", n + 1);
     }
+}
+
+/// Java int arithmetic wraps; expected values from the JDK (int overflow in vanilla's bodies).
+#[test]
+fn mth_int_overflow() {
+    let (min, max) = (i32::MIN, i32::MAX);
+    assert_eq!(mth::lerp_int(0.5, min, max), max);
+    assert_eq!(mth::lerp_int(1.0, max, min), min);
+    assert_eq!(mth::lerp_discrete(0.5, min, max), min);
+    assert_eq!(mth::lerp_discrete(0.25, max, min), min);
+    assert_eq!(mth::binary_search(min, max, |i| i >= 5), min);
+    assert_eq!(mth::binary_search(-10, max - 5, |i| i >= 5), -10);
+    assert_eq!(mth::floor_div(min, 3), -715_827_883);
+    assert_eq!(mth::log2(min), 31);
+}
+
+#[test]
+#[should_panic(expected = "Bound must be positive")]
+fn mth_next_int_full_range() {
+    mth::next_int(&mut LegacyRandomSource::new(1), i32::MIN, i32::MAX);
+}
+
+#[test]
+#[should_panic(expected = "Bound must be positive")]
+fn random_between_inclusive_full_range() {
+    mth::random_between_inclusive(&mut XoroshiroRandomSource::new(1), i32::MIN, i32::MAX);
+}
+
+#[test]
+#[should_panic(expected = "Bound must be positive")]
+fn next_int_between_inclusive_full_range() {
+    LegacyRandomSource::new(1).next_int_between_inclusive(i32::MIN, i32::MAX);
+}
+
+#[test]
+#[should_panic(expected = "Bound must be positive")]
+fn next_int_range_overflowing_span() {
+    LegacyRandomSource::new(1).next_int_range(-10, i32::MAX);
+}
+
+/// `numbers.txt`: JDK 25 `Double/Float.toString` keyed by raw bits.
+#[test]
+fn number_to_string() {
+    let mut n = 0;
+    for line in fixture("numbers.txt").lines() {
+        let mut it = line.split(' ');
+        let (kind, bits, want) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+        let got = if kind == "d" {
+            number::double_to_string(f64::from_bits(u64::from_str_radix(bits, 16).unwrap()))
+        } else {
+            number::float_to_string(f32::from_bits(u32::from_str_radix(bits, 16).unwrap()))
+        };
+        assert_eq!(got, want, "{kind} {bits}");
+        n += 1;
+    }
+    assert!(n > 8000);
 }
