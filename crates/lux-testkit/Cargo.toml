@@ -1,0 +1,21 @@
+[package]
+name = "lux-testkit"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "In-process server + bot harness, golden transcripts, vanilla difftests."
+
+[dependencies]
+lux-core.workspace = true
+lux-protocol.workspace = true
+lux-game.workspace = true
+lux-server.workspace = true
+lux-client.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

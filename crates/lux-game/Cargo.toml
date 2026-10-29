@@ -1,0 +1,25 @@
+[package]
+name = "lux-game"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Game thread: MinecraftServer, levels, players, packet listeners, commands. No IO."
+
+[dependencies]
+lux-jcompat.workspace = true
+lux-nbt.workspace = true
+lux-core.workspace = true
+lux-data.workspace = true
+lux-protocol.workspace = true
+lux-brigadier.workspace = true
+bytes.workspace = true
+indexmap.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
