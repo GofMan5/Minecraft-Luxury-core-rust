@@ -3,6 +3,8 @@
 //!
 //! Contract: docs/ARCHITECTURE.md §3, §10.3, §10.4.
 
+pub use lux_codec;
+
 pub mod chat;
 pub mod chunk;
 pub mod game_profile;

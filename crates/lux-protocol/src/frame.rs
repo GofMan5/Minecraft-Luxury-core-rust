@@ -1,7 +1,7 @@
 //! Length-prefixed framing + optional compression envelope + optional AES/CFB8 (§10.4).
 //! Sans-IO: callers feed raw socket bytes into `FrameReader` and send what `FrameWriter` appends.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -113,9 +113,12 @@ impl FrameReader {
     }
 }
 
-/// A packet encoded once, framable for many connections (broadcast). The deflated stream does
-/// not depend on the threshold, so it is computed at most once and shared.
+#[derive(Clone)]
 pub struct PreparedFrame {
+    inner: Arc<PreparedFrameInner>,
+}
+
+struct PreparedFrameInner {
     body: Bytes,
     compressed: OnceLock<Bytes>,
 }
@@ -126,14 +129,24 @@ impl PreparedFrame {
         write_varint(&mut w, P::ID);
         p.encode(&mut w)?;
         Ok(PreparedFrame {
-            body: w.freeze(),
-            compressed: OnceLock::new(),
+            inner: Arc::new(PreparedFrameInner {
+                body: w.freeze(),
+                compressed: OnceLock::new(),
+            }),
         })
     }
 
     /// `VarInt id + fields`.
     pub fn body(&self) -> &Bytes {
-        &self.body
+        &self.inner.body
+    }
+
+    /// Forces pre-compression on a worker thread so writer tasks only encrypt.
+    pub fn precompress(&self) {
+        let _ = self
+            .inner
+            .compressed
+            .get_or_init(|| deflate(&self.inner.body));
     }
 
     /// The full unencrypted frame for a connection with this compression threshold.
@@ -146,13 +159,18 @@ impl PreparedFrame {
     // port: net.minecraft.network.Varint21LengthFieldPrepender#encode h=0ae54f1b
     fn write_into(&self, threshold: Option<u32>, out: &mut BytesMut) -> Result<(), FrameError> {
         let inner = match threshold {
-            None => self.body.clone(),
+            None => self.inner.body.clone(),
             Some(t) => {
                 let mut env = BytesMut::new();
                 compress_into(
-                    &self.body,
+                    &self.inner.body,
                     t,
-                    || self.compressed.get_or_init(|| deflate(&self.body)).clone(),
+                    || {
+                        self.inner
+                            .compressed
+                            .get_or_init(|| deflate(&self.inner.body))
+                            .clone()
+                    },
                     &mut env,
                 )?;
                 env.freeze()

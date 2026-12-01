@@ -5,6 +5,17 @@
 use crate::chat::Component;
 use crate::identifier::Identifier;
 
+/// Wire payload for a custom `MobEffectInstance` inside `potion_contents`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct CustomEffectWire {
+    pub effect_id: i32,
+    pub amplifier: i32,
+    pub duration: i32,
+    pub ambient: bool,
+    pub show_particles: bool,
+    pub show_icon: bool,
+}
+
 /// A data component value. Only the shapes whose network codec is ported exist here.
 #[derive(Clone, PartialEq, Debug)]
 pub enum ComponentValue {
@@ -22,6 +33,20 @@ pub enum ComponentValue {
     Identifier(Identifier),
     /// Enum ordinal (`rarity`, dye colours).
     Ordinal(i32),
+    /// `enchantments` / `stored_enchantments` (`(enchantment_registry_id, level)`).
+    Enchantments(Vec<(i32, i32)>),
+    /// `potion_contents`.
+    PotionContents {
+        potion: Option<i32>,
+        custom_color: Option<i32>,
+        custom_effects: Vec<CustomEffectWire>,
+        custom_name: Option<String>,
+    },
+    /// `trim` (`(trim_material_id, trim_pattern_id)`).
+    Trim {
+        material: i32,
+        pattern: i32,
+    },
 }
 
 /// Changes against an item's prototype, keyed by data component type network id, in insertion

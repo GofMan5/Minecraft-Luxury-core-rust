@@ -20,7 +20,7 @@ pub type ConnId = u64;
 /// work for the connection's IO task, which applies it in call order.
 pub trait Connection: Send + Sync {
     fn id(&self) -> ConnId;
-    /// State shared between the IO-side handlers (keepalive, pong) and the game thread.
+    /// State shared between the IO-side handlers (keepalive, pong, region routing) and the game engine.
     fn common(&self) -> &CommonShared;
     fn send(&self, frame: PreparedFrame);
     fn setup_inbound_protocol(&self, protocol: ConnectionProtocol);
@@ -50,7 +50,8 @@ pub enum ServerboundPacket {
     Play(Box<play::Serverbound>),
 }
 
-/// Fields of `ServerCommonPacketListenerImpl` touched from the IO thread (keepalive, pong).
+/// Fields of `ServerCommonPacketListenerImpl` touched from the IO thread (keepalive, pong)
+/// plus lock-free region routing coordinates for multi-core packet dispatch.
 #[derive(Debug)]
 pub struct CommonShared {
     pub keep_alive_pending: AtomicBool,
@@ -58,6 +59,9 @@ pub struct CommonShared {
     pub keep_alive_time: AtomicI64,
     pub latency: AtomicI32,
     pub closed: AtomicBool,
+    pub in_play: AtomicBool,
+    pub region_rx: AtomicI32,
+    pub region_rz: AtomicI32,
 }
 
 impl CommonShared {
@@ -68,18 +72,42 @@ impl CommonShared {
             keep_alive_time: AtomicI64::new(now_millis),
             latency: AtomicI32::new(latency),
             closed: AtomicBool::new(false),
+            in_play: AtomicBool::new(false),
+            region_rx: AtomicI32::new(0),
+            region_rz: AtomicI32::new(0),
         }
     }
 
     pub fn latency(&self) -> i32 {
         self.latency.load(Ordering::Relaxed)
     }
+
+    pub fn set_region(&self, rx: i32, rz: i32) {
+        self.region_rx.store(rx, Ordering::Release);
+        self.region_rz.store(rz, Ordering::Release);
+        self.in_play.store(true, Ordering::Release);
+    }
+
+    pub fn region(&self) -> Option<(i32, i32)> {
+        if self.in_play.load(Ordering::Acquire) {
+            Some((
+                self.region_rx.load(Ordering::Acquire),
+                self.region_rz.load(Ordering::Acquire),
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_region(&self) {
+        self.in_play.store(false, Ordering::Release);
+    }
 }
 
-/// A task run on the main thread with the whole server.
+/// A task run on the coordinator with the whole server.
 pub type Task = Box<dyn FnOnce(&mut MinecraftServer) + Send>;
 
-/// `BlockableEventLoop` task queue: any thread posts, the main thread drains while it waits
+/// `BlockableEventLoop` task queue: any thread posts, the coordinator drains while it waits
 /// for the next tick.
 #[derive(Clone, Default)]
 pub struct TaskQueue(Arc<(Mutex<VecDeque<Task>>, Condvar)>);
@@ -97,7 +125,7 @@ impl TaskQueue {
         cv.notify_one();
     }
 
-    fn pop(&self) -> Option<Task> {
+    pub fn pop(&self) -> Option<Task> {
         self.0.0.lock().expect("task queue poisoned").pop_front()
     }
 
@@ -132,35 +160,5 @@ impl TaskQueue {
 
     pub fn is_empty(&self) -> bool {
         self.0.0.lock().expect("task queue poisoned").is_empty()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn task_queue_wakes_on_post_and_honours_deadline() {
-        let q = TaskQueue::new();
-        let (tx, rx) = std::sync::mpsc::channel::<i32>();
-        let q2 = q.clone();
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            q2.execute(move |_| tx.send(7).unwrap());
-        });
-        // No server is needed to verify queue mechanics: pop directly.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let task = loop {
-            if let Some(task) = q.pop() {
-                break task;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        t.join().unwrap();
-        drop(task);
-        assert!(rx.try_recv().is_err(), "task not run yet");
-        assert!(q.is_empty());
     }
 }

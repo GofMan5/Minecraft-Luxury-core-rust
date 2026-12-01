@@ -6,13 +6,15 @@
 
 use bytes::BytesMut;
 use lux_core::chat::{self, Component};
+use lux_core::item::data_component_patch::CustomEffectWire;
 use lux_core::item::{ComponentValue, DataComponentPatch};
 use lux_core::{Identifier, ItemStack};
 use lux_data::builtin_registries::{DATA_COMPONENT_TYPE, ITEM};
 use lux_nbt::Tag;
 
 use crate::codec::{
-    Decode, DecodeError, Encode, EncodeError, read_count, read_varint, write_count, write_varint,
+    Decode, DecodeError, Encode, EncodeError, read_count, read_string, read_varint, write_count,
+    write_string, write_varint,
 };
 
 /// `ItemLore.MAX_LINES`.
@@ -34,6 +36,9 @@ enum Shape {
     Identifier,
     /// `ByteBufCodecs.idMapper` over an enum with `OutOfBoundsStrategy.ZERO`.
     Ordinal(i32),
+    Enchantments,
+    PotionContents,
+    Trim,
 }
 
 fn shape(type_id: i32) -> Result<Shape, DecodeError> {
@@ -64,7 +69,10 @@ fn shape(type_id: i32) -> Result<Shape, DecodeError> {
         | "tropical_fish/base_color"
         | "tropical_fish/pattern_color"
         | "cushion/color" => Shape::Ordinal(DYE_COLORS),
-        // deviation: the remaining component value codecs (holders, composite records, the NBT
+        "enchantments" | "stored_enchantments" => Shape::Enchantments,
+        "potion_contents" => Shape::PotionContents,
+        "trim" => Shape::Trim,
+        // deviation: the remaining component value codecs (composite records, the NBT
         // `fromCodecWithRegistries` fallback) are not ported, so such a stack fails to decode.
         // Removed with the items/inventory milestone (ARCHITECTURE §10.2).
         _ => return Err(DecodeError::Invalid("Unsupported data component")),
@@ -98,6 +106,71 @@ fn read_value(r: &mut &[u8], shape: Shape) -> Result<ComponentValue, DecodeError
             let id = read_varint(r)?;
             ComponentValue::Ordinal(if (0..len).contains(&id) { id } else { 0 })
         }
+        Shape::Enchantments => {
+            let n = read_count(r, 256)?;
+            let mut out = Vec::with_capacity(n.min(r.len()));
+            for _ in 0..n {
+                let ench_id = read_varint(r)?;
+                let level = read_varint(r)?;
+                out.push((ench_id, level));
+            }
+            ComponentValue::Enchantments(out)
+        }
+        Shape::PotionContents => {
+            let potion = if bool::decode(r)? {
+                Some(read_varint(r)?)
+            } else {
+                None
+            };
+            let custom_color = Option::<i32>::decode(r)?;
+            let n_eff = read_count(r, 64)?;
+            let mut custom_effects = Vec::with_capacity(n_eff.min(r.len()));
+            for _ in 0..n_eff {
+                let effect_id = read_varint(r)?;
+                let amplifier = read_varint(r)?;
+                let duration = read_varint(r)?;
+                let ambient = bool::decode(r)?;
+                let show_particles = bool::decode(r)?;
+                let show_icon = bool::decode(r)?;
+                // Skip optional hidden_effect chain if present
+                let mut has_hidden = bool::decode(r)?;
+                while has_hidden {
+                    let _ = read_varint(r)?;
+                    let _ = read_varint(r)?;
+                    let _ = bool::decode(r)?;
+                    let _ = bool::decode(r)?;
+                    let _ = bool::decode(r)?;
+                    has_hidden = bool::decode(r)?;
+                }
+                custom_effects.push(CustomEffectWire {
+                    effect_id,
+                    amplifier,
+                    duration,
+                    ambient,
+                    show_particles,
+                    show_icon,
+                });
+            }
+            let custom_name = if bool::decode(r)? {
+                Some(read_string(r, 256)?)
+            } else {
+                None
+            };
+            ComponentValue::PotionContents {
+                potion,
+                custom_color,
+                custom_effects,
+                custom_name,
+            }
+        }
+        Shape::Trim => {
+            let mat = read_varint(r)?.saturating_sub(1);
+            let pat = read_varint(r)?.saturating_sub(1);
+            ComponentValue::Trim {
+                material: mat,
+                pattern: pat,
+            }
+        }
     })
 }
 
@@ -112,7 +185,10 @@ fn write_value(w: &mut BytesMut, shape: Shape, value: &ComponentValue) -> Result
         | (Shape::Unit, ComponentValue::Unit)
         | (Shape::Component, ComponentValue::Component(_))
         | (Shape::Lore, ComponentValue::Lines(_))
-        | (Shape::Identifier, ComponentValue::Identifier(_)) => true,
+        | (Shape::Identifier, ComponentValue::Identifier(_))
+        | (Shape::Enchantments, ComponentValue::Enchantments(_))
+        | (Shape::PotionContents, ComponentValue::PotionContents { .. })
+        | (Shape::Trim, ComponentValue::Trim { .. }) => true,
         _ => false,
     };
     if !fits {
@@ -132,6 +208,47 @@ fn write_value(w: &mut BytesMut, shape: Shape, value: &ComponentValue) -> Result
             lines.iter().try_for_each(|c| c.encode(w))?;
         }
         ComponentValue::Identifier(id) => id.encode(w)?,
+        ComponentValue::Enchantments(entries) => {
+            write_count(w, entries.len(), 256)?;
+            for &(id, level) in entries {
+                write_varint(w, id);
+                write_varint(w, level);
+            }
+        }
+        ComponentValue::PotionContents {
+            potion,
+            custom_color,
+            custom_effects,
+            custom_name,
+        } => {
+            if let Some(pid) = potion {
+                true.encode(w)?;
+                write_varint(w, *pid);
+            } else {
+                false.encode(w)?;
+            }
+            custom_color.encode(w)?;
+            write_count(w, custom_effects.len(), 64)?;
+            for eff in custom_effects {
+                write_varint(w, eff.effect_id);
+                write_varint(w, eff.amplifier);
+                write_varint(w, eff.duration);
+                eff.ambient.encode(w)?;
+                eff.show_particles.encode(w)?;
+                eff.show_icon.encode(w)?;
+                false.encode(w)?;
+            }
+            if let Some(name) = custom_name {
+                true.encode(w)?;
+                write_string(w, name, 256)?;
+            } else {
+                false.encode(w)?;
+            }
+        }
+        ComponentValue::Trim { material, pattern } => {
+            write_varint(w, material.wrapping_add(1));
+            write_varint(w, pattern.wrapping_add(1));
+        }
     }
     Ok(())
 }

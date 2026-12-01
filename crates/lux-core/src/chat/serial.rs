@@ -78,6 +78,26 @@ pub fn to_nbt(c: &Component) -> R<Tag> {
     dyn_to_tag(&encode(c)?)
 }
 
+/// Style -> NBT (`Style.Serializer.MAP_CODEC` over `NbtOps`).
+pub fn style_to_nbt(s: &Style) -> R<Tag> {
+    let mut o = Obj::default();
+    encode_style(&mut o, s)?;
+    dyn_to_tag(&o.done())
+}
+
+/// Style <- NBT (`Style.Serializer.MAP_CODEC` over `NbtOps`).
+pub fn style_from_nbt(t: &Tag) -> R<Style> {
+    let mut nodes = 0;
+    let d = tag_to_dyn(t, &mut nodes);
+    let m = map_of(&d)?;
+    let dec = Dec {
+        nbt: true,
+        work: Cell::new(WORK_PER_NODE.saturating_mul(nodes as isize) + WORK_FLOOR),
+        bytes: Cell::new(BYTES_PER_NODE.saturating_mul(nodes as isize) + BYTES_FLOOR),
+    };
+    dec.style(m)
+}
+
 pub fn from_json(v: &Value) -> R<Component> {
     let mut nodes = 0;
     let d = json_to_dyn(v, &mut nodes)?;

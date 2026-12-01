@@ -86,15 +86,23 @@ super::dispatch!(Serverbound, lux_data::packets::configuration::serverbound::COU
 });
 
 super::dispatch!(Clientbound, lux_data::packets::configuration::clientbound::COUNT {
+    ClearDialog(ClearDialog),
     CookieRequest(CookieRequest),
     CustomPayload(ClientboundCustomPayload),
+    CustomReportDetails(CustomReportDetails),
     Disconnect(Disconnect),
     FinishConfiguration(ClientboundFinishConfiguration),
     KeepAlive(ClientboundKeepAlive),
     Ping(Ping),
     ResetChat(ResetChat),
     RegistryData(RegistryData),
+    ResourcePackPop(ResourcePackPop),
+    ResourcePackPush(ResourcePackPush),
     PostEffects(PostEffects),
+    ServerLinks(ServerLinks),
+    ShowDialog(ShowDialog),
+    StoreCookie(StoreCookie),
+    Transfer(Transfer),
     UpdateEnabledFeatures(UpdateEnabledFeatures),
     UpdateTags(UpdateTags),
     SelectKnownPacks(ClientboundSelectKnownPacks),

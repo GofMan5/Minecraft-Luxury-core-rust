@@ -10,6 +10,7 @@ description = "Core value types: Identifier, positions, Vec3/AABB, GameProfile, 
 [dependencies]
 lux-jcompat.workspace = true
 lux-nbt.workspace = true
+lux-codec.workspace = true
 lux-data.workspace = true
 bytes.workspace = true
 serde_json.workspace = true

@@ -48,7 +48,7 @@ Crate chain: `lux-jcompat ◄ lux-nbt ◄ lux-core ◄ lux-protocol ◄ lux-game
 The final crate table is in ARCHITECTURE §3. A crate is created only at the milestone that needs it, so there are no empty crates.
 
 Key decisions:
-- **Threading.** One main game thread mirrors `MinecraftServer#runServer`; tokio is used for IO only.
+- **Threading (Multi-Core).** `ThreadingMode::Regional` (default) partitions each level into owned spatial regions ticked concurrently across a dedicated `RegionScheduler` worker pool (`>= 8 MiB` stack per worker), paired with a `ComputePool` for parallel chunk generation & frame compression and a multi-worker Tokio IO runtime. `ThreadingMode::Sequential` provides a single-loop deterministic mode for vanilla differential tests.
 - **IO/game seam.** The seam is a pair of traits in `lux-game` (`Connection`, `NetworkTick`). `lux-protocol` is sans-IO.
 - **Object model.** Vanilla-like objects, no ECS. `BlockState` is a `u16` id.
 - **Java semantics live in `lux-jcompat`:**

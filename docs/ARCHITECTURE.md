@@ -1,6 +1,6 @@
 # Luxury Core: architecture
 
-Status: **final.** The crate boundaries are fixed from M1 on; later milestones add crates and modules but never move one. This replaces the earlier "product-first" document. The owner rejected minigame-first as the spine: **behavioural parity with vanilla is the spine**. Product layering and throughput ideas are grafted on only where they cannot cost parity. §14 records every decision, including each one that differs from the judges.
+Status: **final (rev 2 — Multi-Core Engine).** The crate boundaries are fixed from M1 on; later milestones add crates and modules but never move one. Vanilla 26.3 behavioural parity remains the gameplay specification, while the runtime execution model is reworked into a **full multi-core engine**: multi-worker Tokio IO, spatial regionized parallel ticking (Folia-style owned regions across CPU cores), and a parallel off-tick compute pool for chunk generation and frame compression, with an optional sequential mode for strict differential testing. §14 records every decision.
 
 | Target | Value |
 |---|---|
@@ -147,64 +147,44 @@ All pins are exact (`=x.y.z`) in `[workspace.dependencies]`, and `Cargo.lock` is
 
 ---
 
-## 5. Threading and tick model
+## 5. Threading and multi-core tick model
 
-### 5.1 Threads
+### 5.1 Four-layer multi-core architecture
 
-| Thread | Vanilla equivalent | Owns / runs |
+Instead of bottlenecking an entire server on one CPU core, Luxury Core distributes work across all available cores with **ownership-based isolation** (zero `unsafe`, zero global `Mutex<World>` during ticks):
+
+| Pool / Component | Implementation | Owns / runs |
 |---|---|---|
-| **Main server thread** (one per `MinecraftServer`) | `Server thread` | `MinecraftServer`, all levels, all entities, `PlayerList`. Runs `processPacketsAndTick` and the task queue. Spawned by `lux-server` with an explicit stack size of at least 8 MiB: derived `Clone`/`Debug`/`Drop` of deep decoded trees (components, NBT) recurse natively. |
-| Tokio IO pool | Netty event loops | One task per `Connection`: framing, compression, encryption, and the handshake/status/login listeners. It also runs the **netty-thread handlers** that vanilla runs off-main: chat, chat command (validation only), chat ack, command suggestions, edit book, sign update, ping, custom payload, cookie response, configuration ack, keepalive/pong. These touch only connection-shared state, and forward work with `server.execute(..)`. |
-| Auth pool (std threads) | `User Authenticator #n` | `hasJoined` HTTP. Its result is posted back to the main thread. |
-| Worldgen / IO / light workers (std threads) | `Worker-Main-n`, `IOWorker`, `ThreadedLevelLightEngine` | M3 and later. Completions return through main-thread mailboxes. The ordering point is always the main thread, as in vanilla. |
+| **Tokio multi-thread IO pool** | `tokio` runtime (`max(2, cpus/4)` workers) | TCP accept, per-connection reader & writer tasks, framing, AES-128/CFB8, legacy `0xFE` ping, handshake, status (`RwLock<Arc<StatusSnapshot>>`), login + RSA-1024 + async `hasJoined`, configuration (using startup pre-encoded shared `Arc<PreparedFrame>` registry/tag caches), and off-tick play packets (`keep_alive`, `ping_request`, `client_information`, `chat_ack`, `custom_payload`, `cookie_response`). |
+| **Multi-core region tick pool (`RegionScheduler`)** | Dedicated `std::thread` workers (`lux-tick-n`, `max(2, cpus - io_workers)`, stack ≥ 8 MiB) | Spatial **Regions** (`RegionGrid`, default `region_shift = 4` ⇒ 16×16 chunks per region) and world/minigame instances. Workers pop due `Box<RegionWorld>` instances, tick with exclusive `&mut` ownership (no locks held during tick!), and exchange cross-region player handoffs and broadcasts via per-region lock-free/fine-grained mailboxes and sharded spatial indices. |
+| **Parallel compute pool (`ComputePool`)** | Dedicated `std::thread` CPU worker pool (`lux-compute-n`) | Parallel chunk generation (`FlatLevelSource`, later noise/worldgen), off-tick `LevelChunkWithLight` wire serialization + zlib-rs pre-compression (`PreparedFrame::frame_for`), parallel startup pack loading, and (M3+) `ThreadedLevelLightEngine` + Anvil region compression/IO. |
+| **Global coordinator (`ServerState` / `GlobalCoordinator`)** | Sharded & atomic shared state | Global `AtomicI32` entity IDs, `PlayerList` metadata & tab list (`ADD_PLAYER`, latency updates), `WorldClock` sync, Brigadier command dispatch, cross-region `RegionRouter` with connection epoch tokens, and lock-free `StatusSnapshot` rebuilds. |
 
-Within a level there is **no parallelism**, because vanilla has none and any would change order. Throughput comes from **many `MinecraftServer` instances per process** (minigame shards) and from per-connection IO parallelism. Both are invisible to parity.
+**Dual scheduler mode (`ThreadingMode`):**
+- `ThreadingMode::Regional` (**default**): Regions within each `ServerLevel` and independent instances tick concurrently across all worker cores at 20 TPS.
+- `ThreadingMode::Sequential`: Single deterministic tick loop for strict vanilla global-order `golden_vs_vanilla` differential tests.
 
-### 5.2 Main loop (`lux-server::main_loop`, anchored to `MinecraftServer#runServer`)
+### 5.2 Region tick lifecycle & main loop (`lux-server::main_loop`)
 
 ```
-loop {
-    // port: MinecraftServer#runServer / #waitUntilNextTick
-    wait_until_next_tick(&mut task_queue);         // drains server.execute() tasks while waiting
-    // port: MinecraftServer#processPacketsAndTick
-    packet_processor.process_queued_packets(&mut server);   // global FIFO of ensureRunningOnSameThread packets
-    server.tick_server(&mut net, &have_time);
-}
+Coordinator (20 TPS cadence):
+    drain global server.execute() tasks
+    tick global clocks & PlayerList latency/status rebuild (every 20 / 100 / 600 ticks)
+    dispatch due Regions to RegionScheduler worker pool (or tick sequentially in Sequential mode)
+    tick network connections (`net.tick_connections`)
+
+RegionWorker (on each core in parallel):
+    pop due Box<RegionWorld> (exclusive ownership, no world locks)
+    1. drain RegionInbox (routed player packets + incoming cross-region player handoffs)
+    2. tick entities in RegionWorld (preserving EntityTickList order locally)
+    3. update ChunkTrackingView & submit missing chunks to ComputePool (parallel chunk gen + deflate)
+    4. drain ready pre-compressed chunks into PlayerChunkSender batches (suspend/resume flush per conn)
+    5. update sharded EntityDirectory & broadcast movement/swings/bundles to nearby viewers
+    6. migrate any player whose chunk crossed region borders to target RegionInbox + rebind ConnRoute
+    return RegionWorld with next_tick += 50 ms
 ```
 
-`tick_server`, the order pinned by the anchor and a transcript test:
-
-- pause when empty;
-- `tickCount++`;
-- tick rate manager;
-- `tick_children`;
-- status refresh every 5 s;
-- autosave;
-- tick-time ring.
-
-`tick_children`:
-
-1. `suspendFlushing` for every player connection
-2. functions
-3. clocks (only while `tickRateManager.runsNormally()`)
-4. time sync every 20 ticks
-5. respawn data
-6. **levels tick**, in `getAllLevels` order (`ServerLevel::tick`):
-   1. border, weather, sleep, sky, time
-   2. block ticks, fluid ticks, raids
-   3. `chunkSource.tick` → `ChunkMap::tick`
-   4. block events
-   5. entities, while `emptyTime < 300`
-   6. block entities
-   7. entity manager
-7. **`net.tick_connections(server)`**, in accept-list order. `Connection.tick` is: flush queue → `listener.tick` (for play: `BlockChangedAck`, `tickPlayer` → `player.doTick`, keepalive, spam throttlers, suggestions, idle kick) → disconnect handling → flush → `tickSecond` every 20 ticks.
-8. `playerList.tick`
-9. `debugSubscribers.tick` (no-op: debug subscriptions are not implemented) and the GameTest ticker (no-op, `runsNormally`-gated)
-10. tickables
-11. for each player in `PlayerList` order: `chunkSender.sendNextChunks`, then `resumeFlushing`
-12. activity monitor
-
-**Double-tick trap.** `ServerPlayer::tick` runs in the entity loop (6.v) and `ServerPlayer::do_tick` runs from the connection (7). Both are real, and a test pins it.
+`tick_server` in `Sequential` mode preserves vanilla's exact tick ordering (pause when empty, `tickCount++`, tick rate manager, `tick_children`, status refresh every 5 s, autosave, tick-time ring) and preserves the **Double-tick trap** (`ServerPlayer::tick` in entity loop + `ServerPlayer::do_tick` in connection tick).
 
 ### 5.3 The IO/game seam (inversion traits in `lux-game`)
 
@@ -701,9 +681,9 @@ One line each. "Judges" = the earlier verdict picking the minigame-first "produc
 | D1 | **Parity is the spine** (differs from judges) | The owner requires a full faithful port. Product-first would bake non-vanilla structure into the core and pay for it forever. |
 | D2 | Product's **policy layering** kept, but only as hook points over vanilla code (from judges) | Minigames and 1.8 PvP stay possible without forking subsystems |
 | D3 | Throughput's **encode-once frames, flush batching and many-instances-per-process** kept (from judges) | Invisible to parity and cheap |
-| D4 | Throughput's **parallel level ticking rejected** (differs from judges) | It changes iteration and RNG order, which is the definition of a parity bug |
-| D5 | **No ECS**: trait objects + embedded structs + free-function "super" | Vanilla order and re-entrancy map 1:1, and 727 entity classes port mechanically |
-| D6 | One main thread per server; workers mirror vanilla executors | Same ordering points as vanilla |
+| D4 | **Multi-core regionized ticking (`ThreadingMode::Regional`) + parallel `ComputePool`** (replaces earlier single-core lock-step) | Owner prioritizes full multi-core Rust server scalability across CPU cores; `ThreadingMode::Sequential` remains available for strict byte-for-byte `vanilla-diff` tests |
+| D5 | **No ECS**: trait objects + embedded structs + free-function "super" inside owned `RegionWorld`s | Vanilla order and re-entrancy map 1:1 per region without `Arc<Mutex>` soup |
+| D6 | Multi-core `RegionScheduler` + `ComputePool` + multi-thread Tokio IO; `AtomicI32` global entity IDs | Zero lock contention inside region ticks, off-tick parallel chunk generation & deflate, seamless cross-region player handoffs |
 | D7 | Netty-thread handlers run on the IO task; the rest go through the `PacketProcessor` FIFO | Exactly vanilla's affinity, generated from `ensureRunningOnSameThread` |
 | D8 | `lux-game` defines `Connection`/`NetworkTick`; `lux-server` implements them | The game stays tokio-free and reusable by the client and by tests |
 | D9 | `ServerState` split from `levels` in `MinecraftServer` | Disjoint borrows replace Java's `getServer()` back-pointer (50 call-site files) |

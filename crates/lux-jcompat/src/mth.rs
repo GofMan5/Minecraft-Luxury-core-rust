@@ -7,6 +7,7 @@
 use std::sync::LazyLock;
 
 use crate::random::RandomSource;
+pub use crate::strict_math as strict;
 
 pub const PI: f32 = std::f32::consts::PI;
 pub const HALF_PI: f32 = std::f32::consts::FRAC_PI_2;

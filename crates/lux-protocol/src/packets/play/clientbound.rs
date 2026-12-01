@@ -3,16 +3,18 @@
 use crate::EncodeError;
 use bytes::{BufMut, Bytes, BytesMut};
 use lux_core::chat::Component;
-use lux_core::{BlockPos, ChunkPos, GameProfile, GameType, Identifier, ItemStack, PropertyMap};
+use lux_core::{
+    BlockPos, ChunkPos, GameProfile, GameType, Identifier, ItemStack, PropertyMap, SectionPos,
+};
 use lux_data::entity_data::serializers as ser;
-use lux_nbt::Tag;
+use lux_nbt::{CompoundTag, Tag};
 use uuid::Uuid;
 
 use super::{Difficulty, GlobalPos, Holder, InteractionHand};
 use crate::codec::nbt::Trusted;
 use crate::codec::{
     Angle, BitSet, Decode, DecodeError, DecodeLimited, Encode, EncodeLimited, LpVec3,
-    OptionalVarInt, VarInt, read_varint, write_varint,
+    OptionalVarInt, VarInt, VarLong, read_varint, write_varint,
 };
 use crate::packets::id_enum;
 use crate::types::{ChunkData, CommandNode, LightData, Particle, PlayerInfoUpdate};
@@ -380,6 +382,31 @@ pub struct InitializeBorder {
     pub warning_blocks: i32,
     #[varint]
     pub warning_time: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetBorderCenterPacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_BORDER_CENTER, name = "minecraft:set_border_center", state = Play, flow = Clientbound)]
+pub struct SetBorderCenter {
+    pub new_center_x: f64,
+    pub new_center_z: f64,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetBorderLerpSizePacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_BORDER_LERP_SIZE, name = "minecraft:set_border_lerp_size", state = Play, flow = Clientbound)]
+pub struct SetBorderLerpSize {
+    pub old_size: f64,
+    pub new_size: f64,
+    #[varlong]
+    pub lerp_time: i64,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetBorderSizePacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_BORDER_SIZE, name = "minecraft:set_border_size", state = Play, flow = Clientbound)]
+pub struct SetBorderSize {
+    pub size: f64,
 }
 
 // port: net.minecraft.world.item.SwingAnimationType h=2166b007
@@ -1206,4 +1233,1367 @@ impl crate::Packet for PlayerInfoUpdate {
 #[packet(id = lux_data::packets::play::clientbound::PLAYER_INFO_REMOVE, name = "minecraft:player_info_remove", state = Play, flow = Clientbound)]
 pub struct PlayerInfoRemove {
     pub profile_ids: Vec<Uuid>,
+}
+
+// ================================= M4 BLOCK & CONTAINER PACKETS =================================
+
+// port: net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket h=f6f35a62
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::BLOCK_UPDATE, name = "minecraft:block_update", state = Play, flow = Clientbound)]
+pub struct BlockUpdate {
+    pub pos: BlockPos,
+    #[varint]
+    pub block_state: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket h=c937c386
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SECTION_BLOCKS_UPDATE, name = "minecraft:section_blocks_update", state = Play, flow = Clientbound)]
+pub struct SectionBlocksUpdate {
+    pub section_pos: SectionPos,
+    /// `(block_state_id << 12) | section_relative_pos`.
+    pub states: Vec<VarLong>,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundBlockChangedAckPacket h=4a50af1e
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::BLOCK_CHANGED_ACK, name = "minecraft:block_changed_ack", state = Play, flow = Clientbound)]
+pub struct BlockChangedAck {
+    #[varint]
+    pub sequence: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket h=e865d09a
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::BLOCK_DESTRUCTION, name = "minecraft:block_destruction", state = Play, flow = Clientbound)]
+pub struct BlockDestruction {
+    #[varint]
+    pub id: i32,
+    pub pos: BlockPos,
+    pub progress: u8,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket h=bf7afbe2
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::BLOCK_ENTITY_DATA, name = "minecraft:block_entity_data", state = Play, flow = Clientbound)]
+pub struct BlockEntityData {
+    pub pos: BlockPos,
+    /// `minecraft:block_entity_type` registry id.
+    #[varint]
+    pub block_entity_type: i32,
+    pub tag: Trusted<CompoundTag>,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundOpenScreenPacket h=65eb4e6c
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::OPEN_SCREEN, name = "minecraft:open_screen", state = Play, flow = Clientbound)]
+pub struct OpenScreen {
+    #[varint]
+    pub container_id: i32,
+    /// `minecraft:menu` registry id.
+    #[varint]
+    pub menu_type: i32,
+    pub title: Component,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundContainerSetDataPacket h=135be37e
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::CONTAINER_SET_DATA, name = "minecraft:container_set_data", state = Play, flow = Clientbound)]
+pub struct ContainerSetData {
+    #[varint]
+    pub container_id: i32,
+    pub id: i16,
+    pub value: i16,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundContainerClosePacket h=b79f9f93
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::CONTAINER_CLOSE, name = "minecraft:container_close", state = Play, flow = Clientbound)]
+pub struct ContainerClose {
+    #[varint]
+    pub container_id: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetCursorItemPacket h=1d7c4b4e
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_CURSOR_ITEM, name = "minecraft:set_cursor_item", state = Play, flow = Clientbound)]
+pub struct SetCursorItem {
+    pub contents: ItemStack,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetPlayerInventoryPacket h=f0bde7c7
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_PLAYER_INVENTORY, name = "minecraft:set_player_inventory", state = Play, flow = Clientbound)]
+pub struct SetPlayerInventory {
+    #[varint]
+    pub slot: i32,
+    pub contents: ItemStack,
+}
+
+// port: net.minecraft.world.level.block.entity.SignTextSlot h=8dad4aba
+id_enum! { pub enum SignTextSlot(zero) { Back, Front } }
+
+// port: net.minecraft.network.protocol.game.ClientboundOpenSignEditorPacket h=15200986
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::OPEN_SIGN_EDITOR, name = "minecraft:open_sign_editor", state = Play, flow = Clientbound)]
+pub struct OpenSignEditor {
+    pub pos: BlockPos,
+    pub slot: SignTextSlot,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundLevelEventPacket h=f8200737
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::LEVEL_EVENT, name = "minecraft:level_event", state = Play, flow = Clientbound)]
+pub struct LevelEvent {
+    pub event_type: i32,
+    pub pos: BlockPos,
+    pub data: i32,
+    pub global_event: bool,
+}
+
+// port: net.minecraft.sounds.SoundEvent h=51c8a3d6
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct SoundEventData {
+    pub location: Identifier,
+    pub fixed_range: Option<f32>,
+}
+
+// port: net.minecraft.sounds.SoundSource h=087b74e3
+id_enum! {
+    pub enum SoundSource(zero) {
+        Master, Music, Records, Weather, Blocks, Hostile, Neutral, Players, Ambient, Voice, Ui,
+    }
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSoundPacket h=5adc84de
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SOUND, name = "minecraft:sound", state = Play, flow = Clientbound)]
+pub struct Sound {
+    pub sound: Holder<SoundEventData>,
+    pub source: SoundSource,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub volume: f32,
+    pub pitch: f32,
+    pub seed: i64,
+}
+
+// ================================= M5 ENTITY, COMBAT, EFFECTS, EXPLOSION PACKETS =================================
+
+// port: net.minecraft.network.protocol.game.ClientboundHurtAnimationPacket h=1dc0e43b
+#[derive(Debug, Clone, Copy, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::HURT_ANIMATION, name = "minecraft:hurt_animation", state = Play, flow = Clientbound)]
+pub struct HurtAnimation {
+    #[varint]
+    pub id: i32,
+    pub yaw: f32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundDamageEventPacket h=56abafcc
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::DAMAGE_EVENT, name = "minecraft:damage_event", state = Play, flow = Clientbound)]
+pub struct DamageEvent {
+    #[varint]
+    pub entity_id: i32,
+    /// `minecraft:damage_type` registry id.
+    #[varint]
+    pub source_type: i32,
+    pub source_cause_id: OptionalVarInt,
+    pub source_direct_id: OptionalVarInt,
+    pub source_position: Option<[f64; 3]>,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetHealthPacket h=75dd590e
+#[derive(Debug, Clone, Copy, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_HEALTH, name = "minecraft:set_health", state = Play, flow = Clientbound)]
+pub struct SetHealth {
+    pub health: f32,
+    #[varint]
+    pub food: i32,
+    pub saturation: f32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundPlayerCombatKillPacket h=6aab663c
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::PLAYER_COMBAT_KILL, name = "minecraft:player_combat_kill", state = Play, flow = Clientbound, skippable)]
+pub struct PlayerCombatKill {
+    #[varint]
+    pub player_id: i32,
+    pub message: Component,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetExperiencePacket h=fd003312
+#[derive(Debug, Clone, Copy, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_EXPERIENCE, name = "minecraft:set_experience", state = Play, flow = Clientbound)]
+pub struct SetExperience {
+    pub experience_progress: f32,
+    #[varint]
+    pub experience_level: i32,
+    #[varint]
+    pub total_experience: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket h=011ea65d
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::UPDATE_MOB_EFFECT, name = "minecraft:update_mob_effect", state = Play, flow = Clientbound)]
+pub struct UpdateMobEffect {
+    #[varint]
+    pub entity_id: i32,
+    /// `minecraft:mob_effect` registry id.
+    #[varint]
+    pub effect: i32,
+    #[varint]
+    pub amplifier: i32,
+    #[varint]
+    pub duration_ticks: i32,
+    pub flags: i8,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundRemoveMobEffectPacket h=cbc70d16
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::REMOVE_MOB_EFFECT, name = "minecraft:remove_mob_effect", state = Play, flow = Clientbound)]
+pub struct RemoveMobEffect {
+    #[varint]
+    pub entity_id: i32,
+    /// `minecraft:mob_effect` registry id.
+    #[varint]
+    pub effect: i32,
+}
+
+// port: net.minecraft.core.particles.ExplosionParticleInfo h=cf09289b
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct ExplosionParticleInfo {
+    pub particle: Particle,
+    pub scaling: f32,
+    pub speed: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct WeightedExplosionParticle {
+    pub value: ExplosionParticleInfo,
+    #[varint]
+    pub weight: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundExplodePacket h=f6d5e423
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::EXPLODE, name = "minecraft:explode", state = Play, flow = Clientbound)]
+pub struct Explode {
+    pub center: [f64; 3],
+    pub radius: f32,
+    pub block_count: i32,
+    pub player_knockback: Option<[f64; 3]>,
+    pub explosion_particle: Particle,
+    pub explosion_sound: Holder<SoundEventData>,
+    pub block_particles: Vec<WeightedExplosionParticle>,
+    pub play_sound: bool,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket h=5349180f
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::TAKE_ITEM_ENTITY, name = "minecraft:take_item_entity", state = Play, flow = Clientbound)]
+pub struct TakeItemEntity {
+    #[varint]
+    pub item_id: i32,
+    #[varint]
+    pub player_id: i32,
+    #[varint]
+    pub amount: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundBlockEventPacket
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::BLOCK_EVENT, name = "minecraft:block_event", state = Play, flow = Clientbound)]
+pub struct BlockEvent {
+    pub pos: BlockPos,
+    pub b0: u8,
+    pub b1: u8,
+    #[varint]
+    pub block: i32,
+}
+
+// ================================= M7 COMMANDS, SCOREBOARD, BOSSBAR, TITLES, GAMERULES =================================
+
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct SuggestionEntry {
+    pub text: String,
+    pub tooltip: Option<Component>,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::COMMAND_SUGGESTIONS, name = "minecraft:command_suggestions", state = Play, flow = Clientbound)]
+pub struct CommandSuggestions {
+    #[varint]
+    pub id: i32,
+    #[varint]
+    pub start: i32,
+    #[varint]
+    pub length: i32,
+    pub suggestions: Vec<SuggestionEntry>,
+}
+
+// port: net.minecraft.network.chat.numbers.NumberFormatTypes
+#[derive(Debug, Clone, PartialEq)]
+pub enum NumberFormat {
+    Blank,
+    Styled(lux_core::chat::Style),
+    Fixed(Component),
+}
+
+impl Encode for NumberFormat {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        match self {
+            Self::Blank => write_varint(w, 0),
+            Self::Styled(style) => {
+                write_varint(w, 1);
+                let tag = lux_core::chat::style_to_nbt(style)
+                    .map_err(|_| EncodeError::Invalid("failed to encode style nbt"))?;
+                Trusted(tag).encode(w)?;
+            }
+            Self::Fixed(comp) => {
+                write_varint(w, 2);
+                comp.encode(w)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decode for NumberFormat {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        match read_varint(r)? {
+            0 => Ok(Self::Blank),
+            1 => {
+                let tag = Trusted::<lux_nbt::Tag>::decode(r)?.0;
+                let style = lux_core::chat::style_from_nbt(&tag)
+                    .map_err(|_| DecodeError::Invalid("failed to decode style nbt"))?;
+                Ok(Self::Styled(style))
+            }
+            2 => Ok(Self::Fixed(Component::decode(r)?)),
+            _ => Err(DecodeError::Invalid("unknown number format id")),
+        }
+    }
+}
+
+id_enum! { pub enum ObjectiveRenderType(zero) { Integer, Hearts } }
+
+// port: net.minecraft.network.protocol.game.ClientboundSetObjectivePacket
+#[derive(Debug, Clone, PartialEq, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_OBJECTIVE, name = "minecraft:set_objective", state = Play, flow = Clientbound)]
+pub struct SetObjective {
+    pub objective_name: String,
+    pub method: i8,
+    pub display_name: Component,
+    pub render_type: ObjectiveRenderType,
+    pub number_format: Option<NumberFormat>,
+}
+
+impl Encode for SetObjective {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.objective_name.encode(w)?;
+        self.method.encode(w)?;
+        if self.method == 0 || self.method == 2 {
+            self.display_name.encode(w)?;
+            self.render_type.encode(w)?;
+            self.number_format.encode(w)?;
+        }
+        Ok(())
+    }
+}
+
+impl Decode for SetObjective {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let objective_name = String::decode(r)?;
+        let method = i8::decode(r)?;
+        if method == 0 || method == 2 {
+            let display_name = Component::decode(r)?;
+            let render_type = ObjectiveRenderType::decode(r)?;
+            let number_format = Option::<NumberFormat>::decode(r)?;
+            Ok(Self {
+                objective_name,
+                method,
+                display_name,
+                render_type,
+                number_format,
+            })
+        } else {
+            Ok(Self {
+                objective_name,
+                method,
+                display_name: Component::empty(),
+                render_type: ObjectiveRenderType::Integer,
+                number_format: None,
+            })
+        }
+    }
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetScorePacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_SCORE, name = "minecraft:set_score", state = Play, flow = Clientbound)]
+pub struct SetScore {
+    pub owner: String,
+    pub objective_name: String,
+    #[varint]
+    pub score: i32,
+    pub display: Option<Component>,
+    pub number_format: Option<NumberFormat>,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundResetScorePacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::RESET_SCORE, name = "minecraft:reset_score", state = Play, flow = Clientbound)]
+pub struct ResetScore {
+    pub owner: String,
+    pub objective_name: Option<String>,
+}
+
+// port: net.minecraft.world.scores.DisplaySlot
+id_enum! {
+    pub enum DisplaySlot(zero) {
+        List,
+        Sidebar,
+        BelowName,
+        TeamBlack,
+        TeamDarkBlue,
+        TeamDarkGreen,
+        TeamDarkAqua,
+        TeamDarkRed,
+        TeamDarkPurple,
+        TeamGold,
+        TeamGray,
+        TeamDarkGray,
+        TeamBlue,
+        TeamGreen,
+        TeamAqua,
+        TeamRed,
+        TeamLightPurple,
+        TeamYellow,
+        TeamWhite
+    }
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetDisplayObjectivePacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_DISPLAY_OBJECTIVE, name = "minecraft:set_display_objective", state = Play, flow = Clientbound)]
+pub struct SetDisplayObjective {
+    pub slot: DisplaySlot,
+    pub objective_name: String,
+}
+
+id_enum! { pub enum TeamVisibility(zero) { Always, Never, HideForOtherTeams, HideForOwnTeam } }
+id_enum! { pub enum TeamCollisionRule(zero) { Always, Never, PushOtherTeams, PushOwnTeam } }
+id_enum! {
+    pub enum TeamColor(zero) {
+        Black, DarkBlue, DarkGreen, DarkAqua, DarkRed, DarkPurple, Gold, Gray,
+        DarkGray, Blue, Green, Aqua, Red, LightPurple, Yellow, White
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct TeamParameters {
+    pub display_name: Component,
+    pub player_prefix: Component,
+    pub player_suffix: Component,
+    pub nametag_visibility: TeamVisibility,
+    pub collision_rule: TeamCollisionRule,
+    pub color: Option<TeamColor>,
+    pub options: i8,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetPlayerTeamPacket
+#[derive(Debug, Clone, PartialEq, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_PLAYER_TEAM, name = "minecraft:set_player_team", state = Play, flow = Clientbound)]
+pub struct SetPlayerTeam {
+    pub name: String,
+    pub method: i8,
+    pub parameters: Option<TeamParameters>,
+    pub players: Vec<String>,
+}
+
+impl Encode for SetPlayerTeam {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.name.encode(w)?;
+        self.method.encode(w)?;
+        if self.method == 0 || self.method == 2 {
+            let p = self
+                .parameters
+                .as_ref()
+                .ok_or(EncodeError::Invalid("team method requires parameters"))?;
+            p.encode(w)?;
+        }
+        if self.method == 0 || self.method == 3 || self.method == 4 {
+            self.players.encode(w)?;
+        }
+        Ok(())
+    }
+}
+
+impl Decode for SetPlayerTeam {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let name = String::decode(r)?;
+        let method = i8::decode(r)?;
+        let parameters = if method == 0 || method == 2 {
+            Some(TeamParameters::decode(r)?)
+        } else {
+            None
+        };
+        let players = if method == 0 || method == 3 || method == 4 {
+            Vec::<String>::decode(r)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            name,
+            method,
+            parameters,
+            players,
+        })
+    }
+}
+
+id_enum! { pub enum BossBarColor(wrap) { Pink, Blue, Red, Green, Yellow, Purple, White } }
+id_enum! { pub enum BossBarOverlay(wrap) { Progress, Notched6, Notched10, Notched12, Notched20 } }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BossBarOperation {
+    Add {
+        name: Component,
+        progress: f32,
+        color: BossBarColor,
+        overlay: BossBarOverlay,
+        flags: u8,
+    },
+    Remove,
+    UpdateProgress(f32),
+    UpdateName(Component),
+    UpdateStyle {
+        color: BossBarColor,
+        overlay: BossBarOverlay,
+    },
+    UpdateProperties(u8),
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundBossEventPacket
+#[derive(Debug, Clone, PartialEq, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::BOSS_EVENT, name = "minecraft:boss_event", state = Play, flow = Clientbound)]
+pub struct BossEvent {
+    pub id: Uuid,
+    pub operation: BossBarOperation,
+}
+
+impl Encode for BossEvent {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.id.encode(w)?;
+        match &self.operation {
+            BossBarOperation::Add {
+                name,
+                progress,
+                color,
+                overlay,
+                flags,
+            } => {
+                write_varint(w, 0);
+                name.encode(w)?;
+                progress.encode(w)?;
+                color.encode(w)?;
+                overlay.encode(w)?;
+                flags.encode(w)?;
+            }
+            BossBarOperation::Remove => write_varint(w, 1),
+            BossBarOperation::UpdateProgress(p) => {
+                write_varint(w, 2);
+                p.encode(w)?;
+            }
+            BossBarOperation::UpdateName(n) => {
+                write_varint(w, 3);
+                n.encode(w)?;
+            }
+            BossBarOperation::UpdateStyle { color, overlay } => {
+                write_varint(w, 4);
+                color.encode(w)?;
+                overlay.encode(w)?;
+            }
+            BossBarOperation::UpdateProperties(f) => {
+                write_varint(w, 5);
+                f.encode(w)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decode for BossEvent {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let id = Uuid::decode(r)?;
+        let operation = match read_varint(r)? {
+            0 => BossBarOperation::Add {
+                name: Component::decode(r)?,
+                progress: f32::decode(r)?,
+                color: BossBarColor::decode(r)?,
+                overlay: BossBarOverlay::decode(r)?,
+                flags: u8::decode(r)?,
+            },
+            1 => BossBarOperation::Remove,
+            2 => BossBarOperation::UpdateProgress(f32::decode(r)?),
+            3 => BossBarOperation::UpdateName(Component::decode(r)?),
+            4 => BossBarOperation::UpdateStyle {
+                color: BossBarColor::decode(r)?,
+                overlay: BossBarOverlay::decode(r)?,
+            },
+            5 => BossBarOperation::UpdateProperties(u8::decode(r)?),
+            _ => return Err(DecodeError::Invalid("unknown boss event operation")),
+        };
+        Ok(Self { id, operation })
+    }
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_TITLE_TEXT, name = "minecraft:set_title_text", state = Play, flow = Clientbound)]
+pub struct SetTitleText {
+    pub text: Component,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_SUBTITLE_TEXT, name = "minecraft:set_subtitle_text", state = Play, flow = Clientbound)]
+pub struct SetSubtitleText {
+    pub text: Component,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_ACTION_BAR_TEXT, name = "minecraft:set_action_bar_text", state = Play, flow = Clientbound)]
+pub struct SetActionBarText {
+    pub text: Component,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SET_TITLES_ANIMATION, name = "minecraft:set_titles_animation", state = Play, flow = Clientbound)]
+pub struct SetTitlesAnimation {
+    pub fade_in: i32,
+    pub stay: i32,
+    pub fade_out: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundClearTitlesPacket
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::CLEAR_TITLES, name = "minecraft:clear_titles", state = Play, flow = Clientbound)]
+pub struct ClearTitles {
+    pub reset_times: bool,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundGameRuleValuesPacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::GAME_RULE_VALUES, name = "minecraft:game_rule_values", state = Play, flow = Clientbound)]
+pub struct GameRuleValues {
+    pub values: Vec<(lux_core::Identifier, String)>,
+}
+
+// ================================= M8 SURVIVAL CLIENTBOUND =================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode)]
+pub struct StatValue {
+    #[varint]
+    pub stat_type: i32,
+    #[varint]
+    pub value_id: i32,
+    #[varint]
+    pub count: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundAwardStatsPacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::AWARD_STATS, name = "minecraft:award_stats", state = Play, flow = Clientbound)]
+pub struct AwardStats {
+    pub stats: Vec<StatValue>,
+}
+
+// port: net.minecraft.advancements.AdvancementType
+id_enum! { pub enum AdvancementFrame(zero) { Task, Challenge, Goal } }
+
+// port: net.minecraft.advancements.DisplayInfo
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdvancementDisplayWire {
+    pub title: Component,
+    pub description: Component,
+    pub icon: crate::types::item_stack::ItemStackTemplate,
+    pub frame: AdvancementFrame,
+    pub background: Option<Identifier>,
+    pub show_toast: bool,
+    pub hidden: bool,
+}
+
+impl Encode for AdvancementDisplayWire {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.title.encode(w)?;
+        self.description.encode(w)?;
+        self.icon.encode(w)?;
+        self.frame.encode(w)?;
+        let mut mask = 0i32;
+        if self.background.is_some() {
+            mask |= 1;
+        }
+        if self.show_toast {
+            mask |= 2;
+        }
+        if self.hidden {
+            mask |= 4;
+        }
+        mask.encode(w)?;
+        if let Some(bg) = &self.background {
+            bg.encode(w)?;
+        }
+        Ok(())
+    }
+}
+
+impl Decode for AdvancementDisplayWire {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let title = Component::decode(r)?;
+        let description = Component::decode(r)?;
+        let icon = crate::types::item_stack::ItemStackTemplate::decode(r)?;
+        let frame = AdvancementFrame::decode(r)?;
+        let mask = i32::decode(r)?;
+        let background = if (mask & 1) != 0 {
+            Some(Identifier::decode(r)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            title,
+            description,
+            icon,
+            frame,
+            background,
+            show_toast: (mask & 2) != 0,
+            hidden: (mask & 4) != 0,
+        })
+    }
+}
+
+// port: net.minecraft.advancements.Advancement
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct AdvancementWire {
+    pub parent: Option<Identifier>,
+    pub display: Option<AdvancementDisplayWire>,
+    pub requirements: Vec<Vec<String>>,
+    pub sends_telemetry_event: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct PositionedAdvancement {
+    pub id: Identifier,
+    pub value: AdvancementWire,
+    pub x: f32,
+    pub y: f32,
+}
+
+pub type CriterionProgressEntry = (String, Option<i64>);
+pub type AdvancementProgressEntry = (Identifier, Vec<CriterionProgressEntry>);
+
+// port: net.minecraft.network.protocol.game.ClientboundUpdateAdvancementsPacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::UPDATE_ADVANCEMENTS, name = "minecraft:update_advancements", state = Play, flow = Clientbound)]
+pub struct UpdateAdvancements {
+    pub should_reset: bool,
+    pub added: Vec<PositionedAdvancement>,
+    pub removed: Vec<Identifier>,
+    pub progress: Vec<AdvancementProgressEntry>,
+    pub show_advancements: bool,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundSelectAdvancementsTabPacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::SELECT_ADVANCEMENTS_TAB, name = "minecraft:select_advancements_tab", state = Play, flow = Clientbound)]
+pub struct SelectAdvancementsTab {
+    pub tab: Option<Identifier>,
+}
+
+// port: net.minecraft.world.item.trading.ItemCost
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemCostWire {
+    pub item_id: i32,
+    pub count: i32,
+    pub components: Vec<(i32, lux_core::item::ComponentValue)>,
+}
+
+impl Encode for ItemCostWire {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        write_varint(w, self.item_id);
+        write_varint(w, self.count);
+        // `DataComponentExactPredicate.STREAM_CODEC` is a list of `TypedDataComponent`
+        let mut patch = lux_core::item::DataComponentPatch::default();
+        for (k, v) in &self.components {
+            patch.put(*k, Some(v.clone()));
+        }
+        // When empty, encode VarInt 0 directly (standard empty predicate list).
+        if self.components.is_empty() {
+            write_varint(w, 0);
+            return Ok(());
+        }
+        // Encode list count then each positive entry using `DataComponentPatch` helper via dummy ItemStack
+        let name = lux_data::builtin_registries::ITEM
+            .name(self.item_id)
+            .ok_or(EncodeError::Invalid("unknown item id"))?;
+        let mut st = ItemStack::new(
+            Identifier::parse(name).map_err(|_| EncodeError::Invalid("id"))?,
+            1,
+        );
+        st.components = patch;
+        // Write length prefix, then steal encoded components after positive+negative headers
+        let mut tmp = BytesMut::new();
+        st.components.encode(&mut tmp)?;
+        let mut slice = &tmp[..];
+        let pos = read_varint(&mut slice).map_err(|_| EncodeError::Invalid("patch"))?;
+        let _neg = read_varint(&mut slice).map_err(|_| EncodeError::Invalid("patch"))?;
+        write_varint(w, pos);
+        w.extend_from_slice(slice);
+        Ok(())
+    }
+}
+
+impl Decode for ItemCostWire {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let item_id = read_varint(r)?;
+        let count = read_varint(r)?;
+        let n = read_varint(r)?;
+        let mut components = Vec::with_capacity(n.max(0) as usize);
+        if n > 0 {
+            // Re-frame as DataComponentPatch with `n` positive and `0` negative
+            let mut framed = BytesMut::with_capacity(r.len() + 8);
+            write_varint(&mut framed, n);
+            write_varint(&mut framed, 0);
+            framed.extend_from_slice(r);
+            let mut slice = &framed[..];
+            let patch = lux_core::item::DataComponentPatch::decode(&mut slice)?;
+            let consumed = framed.len() - slice.len() - (framed.len() - r.len());
+            *r = &r[consumed..];
+            for (k, v_opt) in patch.entries() {
+                if let Some(v) = v_opt {
+                    components.push((*k, v.clone()));
+                }
+            }
+        }
+        Ok(Self {
+            item_id,
+            count,
+            components,
+        })
+    }
+}
+
+// port: net.minecraft.world.item.trading.MerchantOffer
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct MerchantOfferWire {
+    pub buy_a: ItemCostWire,
+    pub sell: ItemStack,
+    pub buy_b: Option<ItemCostWire>,
+    pub out_of_stock: bool,
+    pub uses: i32,
+    pub max_uses: i32,
+    pub xp: i32,
+    pub special_price_diff: i32,
+    pub price_multiplier: f32,
+    pub demand: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundMerchantOffersPacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::MERCHANT_OFFERS, name = "minecraft:merchant_offers", state = Play, flow = Clientbound)]
+pub struct MerchantOffers {
+    #[varint]
+    pub container_id: i32,
+    pub offers: Vec<MerchantOfferWire>,
+    #[varint]
+    pub villager_level: i32,
+    #[varint]
+    pub villager_xp: i32,
+    pub show_progress: bool,
+    pub can_restock: bool,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundRecipeBookSettingsPacket
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::RECIPE_BOOK_SETTINGS, name = "minecraft:recipe_book_settings", state = Play, flow = Clientbound)]
+pub struct RecipeBookSettings {
+    pub crafting_open: bool,
+    pub crafting_filtering: bool,
+    pub furnace_open: bool,
+    pub furnace_filtering: bool,
+    pub blast_open: bool,
+    pub blast_filtering: bool,
+    pub smoker_open: bool,
+    pub smoker_filtering: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HolderSetWire {
+    Tag(Identifier),
+    Ids(Vec<i32>),
+}
+
+impl Encode for HolderSetWire {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        match self {
+            Self::Tag(id) => {
+                write_varint(w, 0);
+                id.encode(w)?;
+            }
+            Self::Ids(ids) => {
+                write_varint(w, (ids.len() as i32).saturating_add(1));
+                for &id in ids {
+                    write_varint(w, id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decode for HolderSetWire {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let raw = read_varint(r)?;
+        if raw == 0 {
+            Ok(Self::Tag(Identifier::decode(r)?))
+        } else {
+            let count = (raw - 1).max(0) as usize;
+            let mut ids = Vec::with_capacity(count.min(r.len()));
+            for _ in 0..count {
+                ids.push(read_varint(r)?);
+            }
+            Ok(Self::Ids(ids))
+        }
+    }
+}
+
+// port: net.minecraft.world.item.crafting.display.SlotDisplay
+#[derive(Debug, Clone, PartialEq)]
+pub enum SlotDisplayWire {
+    Empty,
+    AnyFuel,
+    WithAnyPotion(Box<SlotDisplayWire>),
+    OnlyWithComponent {
+        contents: Box<SlotDisplayWire>,
+        component_type: i32,
+    },
+    Item(i32),
+    ItemStack(crate::types::item_stack::ItemStackTemplate),
+    Tag(HolderSetWire),
+    Dyed {
+        dye: Box<SlotDisplayWire>,
+        target: Box<SlotDisplayWire>,
+    },
+    SmithingTrim {
+        base: Box<SlotDisplayWire>,
+        material: Box<SlotDisplayWire>,
+        pattern_id: i32,
+    },
+    WithRemainder {
+        input: Box<SlotDisplayWire>,
+        remainder: Box<SlotDisplayWire>,
+    },
+    Composite(Vec<SlotDisplayWire>),
+}
+
+impl Encode for SlotDisplayWire {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        let key = match self {
+            Self::Empty => "minecraft:empty",
+            Self::AnyFuel => "minecraft:any_fuel",
+            Self::WithAnyPotion(_) => "minecraft:with_any_potion",
+            Self::OnlyWithComponent { .. } => "minecraft:only_with_component",
+            Self::Item(_) => "minecraft:item",
+            Self::ItemStack(_) => "minecraft:item_stack",
+            Self::Tag(_) => "minecraft:tag",
+            Self::Dyed { .. } => "minecraft:dyed",
+            Self::SmithingTrim { .. } => "minecraft:smithing_trim",
+            Self::WithRemainder { .. } => "minecraft:with_remainder",
+            Self::Composite(_) => "minecraft:composite",
+        };
+        let type_id = lux_data::builtin_registries::SLOT_DISPLAY
+            .id(key)
+            .ok_or(EncodeError::Invalid("unknown slot_display"))?;
+        write_varint(w, type_id);
+        match self {
+            Self::Empty | Self::AnyFuel => {}
+            Self::WithAnyPotion(inner) => inner.encode(w)?,
+            Self::OnlyWithComponent {
+                contents,
+                component_type,
+            } => {
+                contents.encode(w)?;
+                write_varint(w, *component_type);
+            }
+            Self::Item(item_id) => write_varint(w, *item_id),
+            Self::ItemStack(st) => st.encode(w)?,
+            Self::Tag(hs) => hs.encode(w)?,
+            Self::Dyed { dye, target } => {
+                dye.encode(w)?;
+                target.encode(w)?;
+            }
+            Self::SmithingTrim {
+                base,
+                material,
+                pattern_id,
+            } => {
+                base.encode(w)?;
+                material.encode(w)?;
+                write_varint(w, pattern_id.wrapping_add(1));
+            }
+            Self::WithRemainder { input, remainder } => {
+                input.encode(w)?;
+                remainder.encode(w)?;
+            }
+            Self::Composite(list) => list.encode(w)?,
+        }
+        Ok(())
+    }
+}
+
+impl Decode for SlotDisplayWire {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let type_id = read_varint(r)?;
+        let name = lux_data::builtin_registries::SLOT_DISPLAY
+            .name(type_id)
+            .ok_or(DecodeError::Invalid("unknown slot_display"))?;
+        Ok(match name {
+            "minecraft:empty" => Self::Empty,
+            "minecraft:any_fuel" => Self::AnyFuel,
+            "minecraft:with_any_potion" => Self::WithAnyPotion(Box::new(Self::decode(r)?)),
+            "minecraft:only_with_component" => Self::OnlyWithComponent {
+                contents: Box::new(Self::decode(r)?),
+                component_type: read_varint(r)?,
+            },
+            "minecraft:item" => Self::Item(read_varint(r)?),
+            "minecraft:item_stack" => {
+                Self::ItemStack(crate::types::item_stack::ItemStackTemplate::decode(r)?)
+            }
+            "minecraft:tag" => Self::Tag(HolderSetWire::decode(r)?),
+            "minecraft:dyed" => Self::Dyed {
+                dye: Box::new(Self::decode(r)?),
+                target: Box::new(Self::decode(r)?),
+            },
+            "minecraft:smithing_trim" => Self::SmithingTrim {
+                base: Box::new(Self::decode(r)?),
+                material: Box::new(Self::decode(r)?),
+                pattern_id: read_varint(r)?.saturating_sub(1),
+            },
+            "minecraft:with_remainder" => Self::WithRemainder {
+                input: Box::new(Self::decode(r)?),
+                remainder: Box::new(Self::decode(r)?),
+            },
+            "minecraft:composite" => Self::Composite(Vec::<Self>::decode(r)?),
+            _ => return Err(DecodeError::Invalid("unsupported slot_display")),
+        })
+    }
+}
+
+// port: net.minecraft.world.item.crafting.display.RecipeDisplay
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecipeDisplayWire {
+    Shapeless {
+        ingredients: Vec<SlotDisplayWire>,
+        result: SlotDisplayWire,
+        crafting_station: SlotDisplayWire,
+    },
+    Shaped {
+        width: i32,
+        height: i32,
+        ingredients: Vec<SlotDisplayWire>,
+        result: SlotDisplayWire,
+        crafting_station: SlotDisplayWire,
+    },
+    Furnace {
+        ingredient: SlotDisplayWire,
+        fuel: SlotDisplayWire,
+        result: SlotDisplayWire,
+        crafting_station: SlotDisplayWire,
+        duration: i32,
+        experience: f32,
+    },
+    Stonecutter {
+        input: SlotDisplayWire,
+        result: SlotDisplayWire,
+        crafting_station: SlotDisplayWire,
+    },
+    Smithing {
+        template: SlotDisplayWire,
+        base: SlotDisplayWire,
+        addition: SlotDisplayWire,
+        result: SlotDisplayWire,
+        crafting_station: SlotDisplayWire,
+    },
+}
+
+impl Encode for RecipeDisplayWire {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        let key = match self {
+            Self::Shapeless { .. } => "minecraft:crafting_shapeless",
+            Self::Shaped { .. } => "minecraft:crafting_shaped",
+            Self::Furnace { .. } => "minecraft:furnace",
+            Self::Stonecutter { .. } => "minecraft:stonecutter",
+            Self::Smithing { .. } => "minecraft:smithing",
+        };
+        let type_id = lux_data::builtin_registries::RECIPE_DISPLAY
+            .id(key)
+            .ok_or(EncodeError::Invalid("unknown recipe_display"))?;
+        write_varint(w, type_id);
+        match self {
+            Self::Shapeless {
+                ingredients,
+                result,
+                crafting_station,
+            } => {
+                ingredients.encode(w)?;
+                result.encode(w)?;
+                crafting_station.encode(w)?;
+            }
+            Self::Shaped {
+                width,
+                height,
+                ingredients,
+                result,
+                crafting_station,
+            } => {
+                write_varint(w, *width);
+                write_varint(w, *height);
+                ingredients.encode(w)?;
+                result.encode(w)?;
+                crafting_station.encode(w)?;
+            }
+            Self::Furnace {
+                ingredient,
+                fuel,
+                result,
+                crafting_station,
+                duration,
+                experience,
+            } => {
+                ingredient.encode(w)?;
+                fuel.encode(w)?;
+                result.encode(w)?;
+                crafting_station.encode(w)?;
+                write_varint(w, *duration);
+                experience.encode(w)?;
+            }
+            Self::Stonecutter {
+                input,
+                result,
+                crafting_station,
+            } => {
+                input.encode(w)?;
+                result.encode(w)?;
+                crafting_station.encode(w)?;
+            }
+            Self::Smithing {
+                template,
+                base,
+                addition,
+                result,
+                crafting_station,
+            } => {
+                template.encode(w)?;
+                base.encode(w)?;
+                addition.encode(w)?;
+                result.encode(w)?;
+                crafting_station.encode(w)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decode for RecipeDisplayWire {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let type_id = read_varint(r)?;
+        let name = lux_data::builtin_registries::RECIPE_DISPLAY
+            .name(type_id)
+            .ok_or(DecodeError::Invalid("unknown recipe_display"))?;
+        Ok(match name {
+            "minecraft:crafting_shapeless" => Self::Shapeless {
+                ingredients: Vec::<SlotDisplayWire>::decode(r)?,
+                result: SlotDisplayWire::decode(r)?,
+                crafting_station: SlotDisplayWire::decode(r)?,
+            },
+            "minecraft:crafting_shaped" => Self::Shaped {
+                width: read_varint(r)?,
+                height: read_varint(r)?,
+                ingredients: Vec::<SlotDisplayWire>::decode(r)?,
+                result: SlotDisplayWire::decode(r)?,
+                crafting_station: SlotDisplayWire::decode(r)?,
+            },
+            "minecraft:furnace" => Self::Furnace {
+                ingredient: SlotDisplayWire::decode(r)?,
+                fuel: SlotDisplayWire::decode(r)?,
+                result: SlotDisplayWire::decode(r)?,
+                crafting_station: SlotDisplayWire::decode(r)?,
+                duration: read_varint(r)?,
+                experience: f32::decode(r)?,
+            },
+            "minecraft:stonecutter" => Self::Stonecutter {
+                input: SlotDisplayWire::decode(r)?,
+                result: SlotDisplayWire::decode(r)?,
+                crafting_station: SlotDisplayWire::decode(r)?,
+            },
+            "minecraft:smithing" => Self::Smithing {
+                template: SlotDisplayWire::decode(r)?,
+                base: SlotDisplayWire::decode(r)?,
+                addition: SlotDisplayWire::decode(r)?,
+                result: SlotDisplayWire::decode(r)?,
+                crafting_station: SlotDisplayWire::decode(r)?,
+            },
+            _ => return Err(DecodeError::Invalid("unsupported recipe_display")),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct RecipeBookEntryWire {
+    #[varint]
+    pub id: i32,
+    pub display: RecipeDisplayWire,
+    pub group: OptionalVarInt,
+    #[varint]
+    pub category: i32,
+    pub crafting_requirements: Option<Vec<HolderSetWire>>,
+    pub flags: u8,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundRecipeBookAddPacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::RECIPE_BOOK_ADD, name = "minecraft:recipe_book_add", state = Play, flow = Clientbound)]
+pub struct RecipeBookAdd {
+    pub entries: Vec<RecipeBookEntryWire>,
+    pub replace: bool,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundRecipeBookRemovePacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::RECIPE_BOOK_REMOVE, name = "minecraft:recipe_book_remove", state = Play, flow = Clientbound)]
+pub struct RecipeBookRemove {
+    pub recipes: Vec<i32>,
+}
+
+impl Encode for RecipeBookRemove {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        write_varint(w, self.recipes.len() as i32);
+        for &id in &self.recipes {
+            write_varint(w, id);
+        }
+        Ok(())
+    }
+}
+
+impl Decode for RecipeBookRemove {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let n = read_varint(r)?.max(0) as usize;
+        let mut recipes = Vec::with_capacity(n.min(r.len()));
+        for _ in 0..n {
+            recipes.push(read_varint(r)?);
+        }
+        Ok(Self { recipes })
+    }
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundPlaceGhostRecipePacket
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::PLACE_GHOST_RECIPE, name = "minecraft:place_ghost_recipe", state = Play, flow = Clientbound)]
+pub struct PlaceGhostRecipe {
+    #[varint]
+    pub container_id: i32,
+    pub recipe_display: RecipeDisplayWire,
+}
+
+// port: net.minecraft.world.level.saveddata.maps.MapDecoration
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode)]
+pub struct MapDecorationWire {
+    #[varint]
+    pub decoration_type: i32,
+    pub x: i8,
+    pub y: i8,
+    pub rot: i8,
+    pub name: Option<Component>,
+}
+
+// port: net.minecraft.world.level.saveddata.maps.MapItemSavedData$MapPatch
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapPatch {
+    pub width: u8,
+    pub height: u8,
+    pub start_x: u8,
+    pub start_y: u8,
+    pub map_colors: Vec<u8>,
+}
+
+// port: net.minecraft.network.protocol.game.ClientboundMapItemDataPacket
+#[derive(Debug, Clone, PartialEq, crate::Packet)]
+#[packet(id = lux_data::packets::play::clientbound::MAP_ITEM_DATA, name = "minecraft:map_item_data", state = Play, flow = Clientbound)]
+pub struct MapItemData {
+    pub map_id: i32,
+    pub scale: i8,
+    pub locked: bool,
+    pub decorations: Option<Vec<MapDecorationWire>>,
+    pub color_patch: Option<MapPatch>,
+}
+
+impl Encode for MapItemData {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        write_varint(w, self.map_id);
+        self.scale.encode(w)?;
+        self.locked.encode(w)?;
+        self.decorations.encode(w)?;
+        if let Some(p) = &self.color_patch {
+            p.width.encode(w)?;
+            p.height.encode(w)?;
+            p.start_x.encode(w)?;
+            p.start_y.encode(w)?;
+            write_varint(w, p.map_colors.len() as i32);
+            w.extend_from_slice(&p.map_colors);
+        } else {
+            0u8.encode(w)?;
+        }
+        Ok(())
+    }
+}
+
+impl Decode for MapItemData {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let map_id = read_varint(r)?;
+        let scale = i8::decode(r)?;
+        let locked = bool::decode(r)?;
+        let decorations = Option::<Vec<MapDecorationWire>>::decode(r)?;
+        let width = u8::decode(r)?;
+        let color_patch = if width > 0 {
+            let height = u8::decode(r)?;
+            let start_x = u8::decode(r)?;
+            let start_y = u8::decode(r)?;
+            let len = read_varint(r)?.max(0) as usize;
+            if r.len() < len {
+                return Err(DecodeError::Eof);
+            }
+            let (bytes, rest) = r.split_at(len);
+            *r = rest;
+            Some(MapPatch {
+                width,
+                height,
+                start_x,
+                start_y,
+                map_colors: bytes.to_vec(),
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            map_id,
+            scale,
+            locked,
+            decorations,
+            color_patch,
+        })
+    }
 }

@@ -6,13 +6,14 @@ use bytes::{Bytes, BytesMut};
 use lux_core::chat::Component;
 use lux_core::item::{ComponentValue, DataComponentPatch};
 use lux_core::{
-    BlockPos, ChunkPos, GameProfile, GameType, Identifier, ItemStack, Property, PropertyMap,
+    BlockPos, ChunkPos, Direction, GameProfile, GameType, Identifier, ItemStack, Property,
+    PropertyMap, SectionPos,
 };
 use lux_data::entity_data::serializers as ser;
 use lux_nbt::{CompoundTag, Tag};
 use lux_protocol::codec::nbt::{OptionalCompound, Trusted};
 use lux_protocol::codec::{
-    Angle, BitSet, LpVec3, OptionalVarInt, VarInt, decode_exact, read_varint, write_varint,
+    Angle, BitSet, LpVec3, OptionalVarInt, VarInt, VarLong, decode_exact, read_varint, write_varint,
 };
 use lux_protocol::packets::common::{
     ChatVisibility, ClickPayload, ClientInformation as Info, HumanoidArm, ParticleStatus,
@@ -22,9 +23,10 @@ use lux_protocol::packets::play::*;
 use lux_protocol::packets::{Rest, configuration as cfg, handshake, login, status};
 use lux_protocol::types::item_stack::{ItemStackTemplate, read_non_empty, write_non_empty};
 use lux_protocol::types::{
-    ArgumentProps, BlockEntityInfo, Bounds, ChatSessionData, ChunkData, CommandNode, HeightmapType,
-    LightData, LongArray, NodeStub, Particle, ParticleOptions, PlayerInfoEntry, PlayerInfoUpdate,
-    PositionSource, StringType,
+    ArgumentProps, BlockEntityInfo, BlockHitResult, Bounds, ChatSessionData, ChunkData,
+    CommandNode, ContainerInput, HashedPatchMap, HashedStack, HeightmapType, LightData, LongArray,
+    NodeStub, Particle, ParticleOptions, PlayerInfoEntry, PlayerInfoUpdate, PositionSource,
+    StringType,
 };
 use lux_protocol::{Decode, DecodeError, Encode, EncodeError};
 use uuid::Uuid;
@@ -502,22 +504,26 @@ fn client_information_enums_wrap_or_zero() {
 
 #[test]
 fn dispatch_unhandled_and_bad_ids() {
-    let health = lux_data::packets::play::clientbound::SET_HEALTH;
-    let d = Clientbound::decode(health, &[1, 2, 3]).unwrap();
-    assert_eq!(
-        d,
-        Clientbound::Unhandled {
-            id: health,
-            body: Bytes::from_static(&[1, 2, 3])
-        }
-    );
-    let mut w = BytesMut::new();
-    d.encode_with_id(&mut w).unwrap();
-    assert_eq!(&w[1..], [1, 2, 3]);
-    assert_eq!(w[0] as i32, health);
-    assert!(!d.is_terminal());
-    let count = lux_data::packets::play::clientbound::COUNT as i32;
-    for bad in [count, -1] {
+    // M13: Every single one of the 144 Clientbound & 69 Serverbound Play packets is modeled (zero Unhandled!)
+    let cb_count = lux_data::packets::play::clientbound::COUNT as i32;
+    for id in 0..cb_count {
+        let res = Clientbound::decode(id, &[]);
+        assert!(
+            !matches!(res, Ok(Clientbound::Unhandled { .. })),
+            "clientbound play id {id} ({}) decoded as Unhandled!",
+            lux_data::packets::play::clientbound::NAMES[id as usize]
+        );
+    }
+    let sb_count = lux_data::packets::play::serverbound::COUNT as i32;
+    for id in 0..sb_count {
+        let res = Serverbound::decode(id, &[]);
+        assert!(
+            !matches!(res, Ok(Serverbound::Unhandled { .. })),
+            "serverbound play id {id} ({}) decoded as Unhandled!",
+            lux_data::packets::play::serverbound::NAMES[id as usize]
+        );
+    }
+    for bad in [cb_count, -1] {
         assert!(matches!(Clientbound::decode(bad, &[]), Err(DecodeError::BadEnum(x)) if x == bad));
     }
     assert!(matches!(
@@ -2044,7 +2050,7 @@ fn item_stack_codec() {
     assert!(decode_exact::<ItemStack>(&[1, 0xff, 0x7f, 0, 0]).is_err());
     assert!(decode_exact::<ItemStack>(&[1, stone, 1, 0, 0xff, 0x7f]).is_err());
     let mut b = vec![1, stone, 1, 0];
-    b.extend(enc(&VarInt(component_id("minecraft:enchantments"))));
+    b.extend(enc(&VarInt(component_id("minecraft:attribute_modifiers"))));
     b.push(0);
     assert!(matches!(
         decode_exact::<ItemStack>(&b),
@@ -2124,4 +2130,549 @@ fn container_and_equipment_packets() {
     };
     assert_eq!(enc(&empty), [9]);
     assert!(decode_exact::<SetEquipment>(&[9]).is_err());
+}
+
+#[test]
+fn m4_and_m5_play_packets_roundtrip() {
+    via!(
+        Clientbound,
+        BlockUpdate {
+            pos: BlockPos::new(10, -60, -5),
+            block_state: 42,
+        }
+    );
+    via!(
+        Clientbound,
+        SectionBlocksUpdate {
+            section_pos: SectionPos::of(1, -4, -1),
+            states: vec![VarLong((42i64 << 12) | 0x123)],
+        }
+    );
+    via!(Clientbound, BlockChangedAck { sequence: 19 });
+    via!(
+        Clientbound,
+        BlockDestruction {
+            id: 7,
+            pos: BlockPos::new(1, -60, 1),
+            progress: 5,
+        }
+    );
+    via!(
+        Clientbound,
+        OpenScreen {
+            container_id: 2,
+            menu_type: 2,
+            title: text("Chest"),
+        }
+    );
+    via!(
+        Clientbound,
+        ContainerSetData {
+            container_id: 2,
+            id: 0,
+            value: 150,
+        }
+    );
+    via!(Clientbound, ContainerClose { container_id: 2 });
+    via!(
+        Clientbound,
+        SetCursorItem {
+            contents: stack("minecraft:stone", 3),
+        }
+    );
+    via!(
+        Clientbound,
+        SetPlayerInventory {
+            slot: 0,
+            contents: stack("minecraft:dirt", 5),
+        }
+    );
+    via!(
+        Clientbound,
+        OpenSignEditor {
+            pos: BlockPos::new(0, -60, 0),
+            slot: SignTextSlot::Front,
+        }
+    );
+    via!(
+        Clientbound,
+        LevelEvent {
+            event_type: 2001,
+            pos: BlockPos::new(0, -60, 0),
+            data: 1,
+            global_event: false,
+        }
+    );
+    via!(
+        Clientbound,
+        Sound {
+            sound: Holder::Reference(0),
+            source: SoundSource::Blocks,
+            x: 8,
+            y: -480,
+            z: 8,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 42,
+        }
+    );
+    via!(Clientbound, HurtAnimation { id: 3, yaw: 90.0 });
+    via!(
+        Clientbound,
+        DamageEvent {
+            entity_id: 3,
+            source_type: 1,
+            source_cause_id: OptionalVarInt(Some(2)),
+            source_direct_id: OptionalVarInt(None),
+            source_position: Some([1.0, 2.0, 3.0]),
+        }
+    );
+    via!(
+        Clientbound,
+        SetHealth {
+            health: 18.0,
+            food: 20,
+            saturation: 5.0,
+        }
+    );
+    via!(
+        Clientbound,
+        PlayerCombatKill {
+            player_id: 3,
+            message: text("fell"),
+        }
+    );
+    via!(
+        Clientbound,
+        SetExperience {
+            experience_progress: 0.5,
+            experience_level: 3,
+            total_experience: 25,
+        }
+    );
+    via!(
+        Clientbound,
+        UpdateMobEffect {
+            entity_id: 3,
+            effect: 0,
+            amplifier: 1,
+            duration_ticks: 200,
+            flags: 2,
+        }
+    );
+    via!(
+        Clientbound,
+        RemoveMobEffect {
+            entity_id: 3,
+            effect: 0,
+        }
+    );
+    via!(
+        Clientbound,
+        TakeItemEntity {
+            item_id: 10,
+            player_id: 3,
+            amount: 4,
+        }
+    );
+    via!(
+        Clientbound,
+        Explode {
+            center: [0.5, -59.5, 0.5],
+            radius: 4.0,
+            block_count: 12,
+            player_knockback: Some([0.1, 0.5, 0.0]),
+            explosion_particle: Particle {
+                type_id: 0,
+                options: ParticleOptions::Simple,
+            },
+            explosion_sound: Holder::Reference(0),
+            block_particles: vec![WeightedExplosionParticle {
+                value: ExplosionParticleInfo {
+                    particle: Particle {
+                        type_id: 0,
+                        options: ParticleOptions::Simple,
+                    },
+                    scaling: 1.0,
+                    speed: 1.0,
+                },
+                weight: 1,
+            }],
+            play_sound: true,
+        }
+    );
+
+    via!(
+        Serverbound,
+        UseItemOn {
+            hand: InteractionHand::MainHand,
+            hit_result: BlockHitResult::on_face(BlockPos::new(1, -61, 1), Direction::Up),
+            sequence: 1,
+        }
+    );
+    via!(
+        Serverbound,
+        UseItem {
+            hand: InteractionHand::MainHand,
+            sequence: 2,
+            y_rot: 45.0,
+            x_rot: 0.0,
+        }
+    );
+    let stone_stack = stack("minecraft:stone", 2);
+    via!(
+        Serverbound,
+        ContainerClick {
+            container_id: 0,
+            state_id: 1,
+            slot_num: 9,
+            button_num: 0,
+            container_input: ContainerInput::Pickup,
+            changed_slots: vec![(9, HashedStack::empty())],
+            carried_item: HashedStack::from_stack(&stone_stack),
+        }
+    );
+    via!(Serverbound, ServerboundContainerClose { container_id: 1 });
+    via!(
+        Serverbound,
+        SetCreativeModeSlot {
+            slot_num: 36,
+            item_stack: stone_stack.clone(),
+        }
+    );
+    via!(
+        Serverbound,
+        PickItemFromBlock {
+            pos: BlockPos::new(0, -61, 0),
+            include_data: false,
+        }
+    );
+    via!(
+        Serverbound,
+        SignUpdate {
+            pos: BlockPos::new(0, -60, 0),
+            lines: ["a".into(), "b".into(), "".into(), "d".into()],
+            slot: SignTextSlot::Front,
+        }
+    );
+    via!(Serverbound, Attack { entity_id: 5 });
+    via!(
+        Serverbound,
+        Interact {
+            entity_id: 5,
+            hand: InteractionHand::MainHand,
+            location: LpVec3([0.0, 1.0, 0.0]),
+            using_secondary_action: false,
+        }
+    );
+    via!(
+        Serverbound,
+        ClientCommand {
+            action: ClientCommandAction::PerformRespawn,
+        }
+    );
+    via!(
+        Clientbound,
+        BlockEvent {
+            pos: BlockPos::new(1, 64, 2),
+            b0: 0,
+            b1: 4,
+            block: 99,
+        }
+    );
+    via!(
+        Serverbound,
+        CommandSuggestion {
+            id: 7,
+            command: "/tp @".into(),
+        }
+    );
+    via!(
+        Clientbound,
+        CommandSuggestions {
+            id: 7,
+            start: 4,
+            length: 1,
+            suggestions: vec![SuggestionEntry {
+                text: "@p".into(),
+                tooltip: Some(Component::literal("Nearest player")),
+            }],
+        }
+    );
+    via!(
+        Clientbound,
+        SetObjective {
+            objective_name: "kills".into(),
+            method: 0,
+            display_name: Component::literal("Kills"),
+            render_type: ObjectiveRenderType::Integer,
+            number_format: Some(NumberFormat::Blank),
+        }
+    );
+    via!(
+        Clientbound,
+        SetScore {
+            owner: "Steve".into(),
+            objective_name: "kills".into(),
+            score: 42,
+            display: None,
+            number_format: Some(NumberFormat::Fixed(Component::literal("42"))),
+        }
+    );
+    via!(
+        Clientbound,
+        ResetScore {
+            owner: "Steve".into(),
+            objective_name: Some("kills".into()),
+        }
+    );
+    via!(
+        Clientbound,
+        SetDisplayObjective {
+            slot: DisplaySlot::Sidebar,
+            objective_name: "kills".into(),
+        }
+    );
+    via!(
+        Clientbound,
+        SetPlayerTeam {
+            name: "red".into(),
+            method: 0,
+            parameters: Some(TeamParameters {
+                display_name: Component::literal("Red"),
+                player_prefix: Component::literal("[R] "),
+                player_suffix: Component::empty(),
+                nametag_visibility: TeamVisibility::Always,
+                collision_rule: TeamCollisionRule::Always,
+                color: Some(TeamColor::Red),
+                options: 1,
+            }),
+            players: vec!["Steve".into()],
+        }
+    );
+    via!(
+        Clientbound,
+        BossEvent {
+            id: NOTCH,
+            operation: BossBarOperation::Add {
+                name: Component::literal("Boss"),
+                progress: 0.75,
+                color: BossBarColor::Purple,
+                overlay: BossBarOverlay::Notched10,
+                flags: 3,
+            },
+        }
+    );
+    via!(
+        Clientbound,
+        SetTitleText {
+            text: Component::literal("Hello"),
+        }
+    );
+    via!(
+        Clientbound,
+        SetTitlesAnimation {
+            fade_in: 10,
+            stay: 70,
+            fade_out: 20,
+        }
+    );
+    via!(Clientbound, ClearTitles { reset_times: true });
+    via!(
+        Clientbound,
+        GameRuleValues {
+            values: vec![(id("minecraft:keep_inventory"), "true".into())],
+        }
+    );
+    via!(
+        Clientbound,
+        AwardStats {
+            stats: vec![StatValue {
+                stat_type: 8,
+                value_id: 3,
+                count: 42,
+            }],
+        }
+    );
+    via!(
+        Clientbound,
+        SelectAdvancementsTab {
+            tab: Some(id("minecraft:story/root")),
+        }
+    );
+    via!(
+        Clientbound,
+        UpdateAdvancements {
+            should_reset: true,
+            added: vec![PositionedAdvancement {
+                id: id("minecraft:story/root"),
+                value: AdvancementWire {
+                    parent: None,
+                    display: Some(AdvancementDisplayWire {
+                        title: Component::literal("Minecraft"),
+                        description: Component::literal("Story"),
+                        icon: lux_protocol::types::item_stack::ItemStackTemplate {
+                            item: id("minecraft:grass_block"),
+                            count: 1,
+                            components: DataComponentPatch::default(),
+                        },
+                        frame: AdvancementFrame::Task,
+                        background: Some(id("minecraft:block/stone")),
+                        show_toast: true,
+                        hidden: false,
+                    }),
+                    requirements: vec![vec!["crafting_table".into()]],
+                    sends_telemetry_event: false,
+                },
+                x: 0.0,
+                y: 0.0,
+            }],
+            removed: vec![id("minecraft:old/root")],
+            progress: vec![(
+                id("minecraft:story/root"),
+                vec![("crafting_table".into(), Some(1_700_000_000_000))],
+            )],
+            show_advancements: true,
+        }
+    );
+    via!(
+        Clientbound,
+        MerchantOffers {
+            container_id: 2,
+            offers: vec![MerchantOfferWire {
+                buy_a: ItemCostWire {
+                    item_id: 1,
+                    count: 3,
+                    components: vec![],
+                },
+                sell: ItemStack::new(id("minecraft:bread"), 6),
+                buy_b: None,
+                out_of_stock: false,
+                uses: 1,
+                max_uses: 16,
+                xp: 2,
+                special_price_diff: -1,
+                price_multiplier: 0.05,
+                demand: 0,
+            }],
+            villager_level: 2,
+            villager_xp: 12,
+            show_progress: true,
+            can_restock: true,
+        }
+    );
+    via!(
+        Clientbound,
+        RecipeBookSettings {
+            crafting_open: true,
+            crafting_filtering: false,
+            furnace_open: false,
+            furnace_filtering: true,
+            blast_open: false,
+            blast_filtering: false,
+            smoker_open: false,
+            smoker_filtering: false,
+        }
+    );
+    via!(
+        Clientbound,
+        RecipeBookAdd {
+            entries: vec![RecipeBookEntryWire {
+                id: 7,
+                display: RecipeDisplayWire::Shapeless {
+                    ingredients: vec![SlotDisplayWire::Item(1)],
+                    result: SlotDisplayWire::ItemStack(
+                        lux_protocol::types::item_stack::ItemStackTemplate {
+                            item: id("minecraft:oak_planks"),
+                            count: 4,
+                            components: DataComponentPatch::default(),
+                        },
+                    ),
+                    crafting_station: SlotDisplayWire::Item(1),
+                },
+                group: OptionalVarInt(Some(1)),
+                category: 0,
+                crafting_requirements: Some(vec![HolderSetWire::Ids(vec![1])]),
+                flags: 3,
+            }],
+            replace: true,
+        }
+    );
+    via!(
+        Clientbound,
+        RecipeBookRemove {
+            recipes: vec![7, 9],
+        }
+    );
+    via!(
+        Clientbound,
+        PlaceGhostRecipe {
+            container_id: 1,
+            recipe_display: RecipeDisplayWire::Stonecutter {
+                input: SlotDisplayWire::Empty,
+                result: SlotDisplayWire::AnyFuel,
+                crafting_station: SlotDisplayWire::Empty,
+            },
+        }
+    );
+    via!(
+        Clientbound,
+        MapItemData {
+            map_id: 5,
+            scale: 1,
+            locked: false,
+            decorations: Some(vec![MapDecorationWire {
+                decoration_type: 0,
+                x: -10,
+                y: 20,
+                rot: 4,
+                name: Some(Component::literal("Home")),
+            }]),
+            color_patch: Some(MapPatch {
+                width: 2,
+                height: 2,
+                start_x: 10,
+                start_y: 12,
+                map_colors: vec![4, 5, 6, 7],
+            }),
+        }
+    );
+    via!(Serverbound, SelectTrade { item: 3 });
+    via!(
+        Serverbound,
+        PlaceRecipe {
+            container_id: 1,
+            recipe: 42,
+            use_max_items: true,
+        }
+    );
+    via!(
+        Serverbound,
+        RecipeBookChangeSettings {
+            book_type: 0,
+            is_open: true,
+            is_filtering: false,
+        }
+    );
+    via!(Serverbound, RecipeBookSeenRecipe { recipe: 42 });
+    via!(
+        Serverbound,
+        RenameItem {
+            name: "Excalibur".into(),
+        }
+    );
+    via!(
+        Serverbound,
+        SeenAdvancements {
+            action: 0,
+            tab: Some(id("minecraft:adventure/root")),
+        }
+    );
+    assert_ne!(
+        HashedPatchMap::from_patch(&DataComponentPatch::default()),
+        HashedPatchMap {
+            added: vec![(0, 1)],
+            removed: vec![],
+        }
+    );
 }

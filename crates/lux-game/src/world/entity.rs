@@ -1,3 +1,10 @@
+pub mod ai;
+pub mod attribute;
+pub mod damage_source;
 pub mod entity;
 pub mod living_entity;
+pub mod mob;
+pub mod mob_effect;
 pub mod player;
+pub mod raid;
+pub mod sim_entity;

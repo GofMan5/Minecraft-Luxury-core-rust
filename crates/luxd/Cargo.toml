@@ -9,8 +9,11 @@ description = "Luxury Core server binary."
 
 [dependencies]
 lux-server.workspace = true
+lux-datafix.workspace = true
+lux-data.workspace = true
 clap.workspace = true
 mimalloc.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
 

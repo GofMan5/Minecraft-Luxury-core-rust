@@ -962,10 +962,14 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "indexmap",
  "lux-core",
  "lux-data",
  "lux-jcompat",
+ "lux-nbt",
  "lux-protocol",
+ "reqwest",
+ "rsa",
  "serde_json",
  "tokio",
  "tracing",
@@ -973,10 +977,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lux-codec"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "indexmap",
+ "lux-jcompat",
+ "lux-nbt",
+ "proptest",
+ "serde_json",
+ "stacker",
+ "thiserror",
+]
+
+[[package]]
 name = "lux-core"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "lux-codec",
  "lux-data",
  "lux-jcompat",
  "lux-nbt",
@@ -996,18 +1015,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "lux-datafix"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "indexmap",
+ "lux-data",
+ "lux-jcompat",
+ "lux-nbt",
+]
+
+[[package]]
 name = "lux-game"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "flate2",
  "indexmap",
  "lux-brigadier",
+ "lux-codec",
  "lux-core",
  "lux-data",
+ "lux-datafix",
  "lux-jcompat",
  "lux-nbt",
  "lux-protocol",
+ "lux-worldgen",
+ "lz4_flex",
  "serde_json",
+ "sha2",
  "thiserror",
  "tracing",
  "uuid",
@@ -1069,7 +1105,10 @@ name = "lux-server"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "bytes",
+ "flate2",
+ "indexmap",
  "lux-core",
  "lux-data",
  "lux-game",
@@ -1090,13 +1129,32 @@ name = "lux-testkit"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bytes",
+ "indexmap",
  "lux-client",
  "lux-core",
+ "lux-data",
+ "lux-datafix",
  "lux-game",
+ "lux-nbt",
  "lux-protocol",
  "lux-server",
  "serde_json",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "lux-worldgen"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "lux-codec",
+ "lux-core",
+ "lux-jcompat",
+ "lux-nbt",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1105,9 +1163,21 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "lux-data",
+ "lux-datafix",
  "lux-server",
  "mimalloc",
+ "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecbdfe44b1bd960b68170b417450a628c43f7cf56bb3c5317e61cb230ee7f226"
+dependencies = [
+ "twox-hash",
 ]
 
 [[package]]
@@ -2178,6 +2248,12 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

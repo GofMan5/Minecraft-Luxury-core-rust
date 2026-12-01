@@ -12,11 +12,14 @@ publish = false
 # internal
 lux-jcompat = { path = "crates/lux-jcompat" }
 lux-nbt = { path = "crates/lux-nbt" }
+lux-codec = { path = "crates/lux-codec" }
 lux-data = { path = "crates/lux-data" }
 lux-core = { path = "crates/lux-core" }
 lux-protocol-derive = { path = "crates/lux-protocol-derive" }
 lux-protocol = { path = "crates/lux-protocol" }
 lux-brigadier = { path = "crates/lux-brigadier" }
+lux-worldgen = { path = "crates/lux-worldgen" }
+lux-datafix = { path = "crates/lux-datafix" }
 lux-game = { path = "crates/lux-game" }
 lux-server = { path = "crates/lux-server" }
 lux-client = { path = "crates/lux-client" }
@@ -38,6 +41,7 @@ serde_json = { version = "=1.0.154", features = ["preserve_order", "arbitrary_pr
 stacker = "=0.1.25"
 uuid = { version = "=1.29.0", features = ["v4"] }
 indexmap = "=2.14.2"
+lz4_flex = "=0.14.0"
 tracing = "=0.1.44"
 tracing-subscriber = "=0.3.23"
 thiserror = "=2.0.21"

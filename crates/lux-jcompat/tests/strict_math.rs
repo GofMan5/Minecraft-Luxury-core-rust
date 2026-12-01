@@ -1,0 +1,526 @@
+//! Bit-exact differential vectors verified against OpenJDK 25 `java.lang.StrictMath`.
+
+use lux_jcompat::strict_math;
+
+type UniRow = (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
+type BinRow = (u64, u64, u64, u64, u64);
+
+const UNI_VECTORS: &[UniRow] = &[
+    (
+        0x0000000000000000,
+        0x0000000000000000,
+        0x3ff0000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x3ff921fb54442d18,
+        0x0000000000000000,
+        0x3ff0000000000000,
+        0xfff0000000000000,
+        0x0000000000000000,
+    ),
+    (
+        0x8000000000000000,
+        0x8000000000000000,
+        0x3ff0000000000000,
+        0x8000000000000000,
+        0x8000000000000000,
+        0x3ff921fb54442d18,
+        0x8000000000000000,
+        0x3ff0000000000000,
+        0xfff0000000000000,
+        0x8000000000000000,
+    ),
+    (
+        0x3ff0000000000000,
+        0x3feaed548f090cee,
+        0x3fe14a280fb5068c,
+        0x3ff8eb245cbee3a6,
+        0x3ff921fb54442d18,
+        0x0000000000000000,
+        0x3fe921fb54442d18,
+        0x4005bf0a8b14576a,
+        0x0000000000000000,
+        0x3ff0000000000000,
+    ),
+    (
+        0xbff0000000000000,
+        0xbfeaed548f090cee,
+        0x3fe14a280fb5068c,
+        0xbff8eb245cbee3a6,
+        0xbff921fb54442d18,
+        0x400921fb54442d18,
+        0xbfe921fb54442d18,
+        0x3fd78b56362cef38,
+        0xfff8000000000000,
+        0xbff0000000000000,
+    ),
+    (
+        0x3fe0000000000000,
+        0x3fdeaee8744b05f0,
+        0x3fec1528065b7d50,
+        0x3fe17b4f5bf3474a,
+        0x3fe0c152382d7366,
+        0x3ff0c152382d7366,
+        0x3fddac670561bb4f,
+        0x3ffa61298e1e069c,
+        0xbfe62e42fefa39ef,
+        0x3fe965fea53d6e3d,
+    ),
+    (
+        0xbfe0000000000000,
+        0xbfdeaee8744b05f0,
+        0x3fec1528065b7d50,
+        0xbfe17b4f5bf3474a,
+        0xbfe0c152382d7366,
+        0x4000c152382d7366,
+        0xbfddac670561bb4f,
+        0x3fe368b2fc6f960a,
+        0xfff8000000000000,
+        0xbfe965fea53d6e3d,
+    ),
+    (
+        0x3fd0000000000000,
+        0x3fcfaaeed4f31577,
+        0x3fef01549f7deea1,
+        0x3fd05785a43c4c56,
+        0x3fd02be9ce0b87cd,
+        0x3ff51700e0c14b25,
+        0x3fcf5b75f92c80dd,
+        0x3ff48b5e3c3e8186,
+        0xbff62e42fefa39ef,
+        0x3fe428a2f98d728b,
+    ),
+    (
+        0xbfe8000000000000,
+        0xbfe5cffc16bf8f0d,
+        0x3fe769fec655211f,
+        0xbfedcfa36110eeec,
+        0xbfeb235315c680dc,
+        0x400359d26f93b6c3,
+        0xbfe4978fa3269ee1,
+        0x3fde3b40ebefcd7e,
+        0xfff8000000000000,
+        0xbfed12ed0af1a27f,
+    ),
+    (
+        0x3fbf9add3746f659,
+        0x3fbf8653acfa781f,
+        0x3fefc1a655cf1085,
+        0x3fbfc438ddd978aa,
+        0x3fbfaf8f2ec499f0,
+        0x3ff727026157e379,
+        0x3fbf722151138c9a,
+        0x3ff21a380e18c48d,
+        0xc000bc233ad9edd8,
+        0x3fdfde25fa3f00a4,
+    ),
+    (
+        0x3fe921fb54442d18,
+        0x3fe6a09e667f3bcc,
+        0x3fe6a09e667f3bcd,
+        0x3fefffffffffffff,
+        0x3fece8276c3e139c,
+        0x3fe55bcf3c4a4694,
+        0x3fe54e04c05d06a0,
+        0x40018bd669471caa,
+        0xbfceeb95b094c193,
+        0x3fed8639fdcb60ea,
+    ),
+    (
+        0x3ff921fb54442d18,
+        0x3ff0000000000000,
+        0x3c91a62633145c07,
+        0x434d02967c31cdb5,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff00fe987ed02ff,
+        0x40133dedc855935f,
+        0x3fdce6bb25aa1315,
+        0x3ff2996264e0e3fe,
+    ),
+    (
+        0x400921fb54442d18,
+        0x3ca1a62633145c07,
+        0xbff0000000000000,
+        0xbca1a62633145c07,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff433b8a322ddd2,
+        0x403724046eb09339,
+        0x3ff250d048e7a1bd,
+        0x3ff76ef7e73104b7,
+    ),
+    (
+        0x4012d97c7f3321d2,
+        0xbff0000000000000,
+        0xbcaa79394c9e8a0a,
+        0x4333570efd768923,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff5c97d37d98aa4,
+        0x405bd4567b975380,
+        0x3ff8cd99441787d0,
+        0x3ffad31ac2d574d6,
+    ),
+    (
+        0x3c9cd2b297d889bc,
+        0x3c9cd2b297d889bc,
+        0x3ff0000000000000,
+        0x3c9cd2b297d889bc,
+        0x3c9cd2b297d889bc,
+        0x3ff921fb54442d18,
+        0x3c9cd2b297d889bc,
+        0x3ff0000000000000,
+        0xc0426bb1bbb55516,
+        0x3ed377de3935dcbe,
+    ),
+    (
+        0xbc9cd2b297d889bc,
+        0xbc9cd2b297d889bc,
+        0x3ff0000000000000,
+        0xbc9cd2b297d889bc,
+        0xbc9cd2b297d889bc,
+        0x3ff921fb54442d19,
+        0xbc9cd2b297d889bc,
+        0x3fefffffffffffff,
+        0xfff8000000000000,
+        0xbed377de3935dcbe,
+    ),
+    (
+        0x3e45798ee2308c3a,
+        0x3e45798ee2308c3a,
+        0x3ff0000000000000,
+        0x3e45798ee2308c3a,
+        0x3e45798ee2308c3a,
+        0x3ff921fb5194fb3c,
+        0x3e45798ee2308c3a,
+        0x3ff0000002af31dc,
+        0xc0326bb1bbb55516,
+        0x3f61a62d511f2b53,
+    ),
+    (
+        0x4059000000000000,
+        0xbfe03425b78c4db8,
+        0x3feb981dbf665fdf,
+        0xbfe2ca74d62b5d38,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff8f905eb2def22,
+        0x48f3494a9b171bf5,
+        0x40126bb1bbb55516,
+        0x401290fca9c761f8,
+    ),
+    (
+        0xc059000000000000,
+        0x3fe03425b78c4db8,
+        0x3feb981dbf665fdf,
+        0x3fe2ca74d62b5d38,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0xbff8f905eb2def22,
+        0x36ea8c1f14e2af5d,
+        0xfff8000000000000,
+        0xc01290fca9c761f8,
+    ),
+    (
+        0x4202a05f20000000,
+        0xbfdf334c7896a4e3,
+        0x3febf098901c931a,
+        0xbfe1de000f443f50,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff921fb543d4de0,
+        0x7ff0000000000000,
+        0x4037069e2aa2aa5b,
+        0x40a0d4de8fb11dad,
+    ),
+    (
+        0x4415af1d78b58c40,
+        0xbfe4a5e605fd6450,
+        0x3fe872720fc60d3d,
+        0xbfeb06fbbe995394,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff921fb54442d18,
+        0x7ff0000000000000,
+        0x4047069e2aa2aa5b,
+        0x4151b4cd3559e96a,
+    ),
+    (
+        0x0000000000000001,
+        0x0000000000000001,
+        0x3ff0000000000000,
+        0x0000000000000001,
+        0x0000000000000001,
+        0x3ff921fb54442d18,
+        0x0000000000000001,
+        0x3ff0000000000000,
+        0xc0874385446d71c3,
+        0x2990000000000000,
+    ),
+    (
+        0x0010000000000000,
+        0x0010000000000000,
+        0x3ff0000000000000,
+        0x0010000000000000,
+        0x0010000000000000,
+        0x3ff921fb54442d18,
+        0x0010000000000000,
+        0x3ff0000000000000,
+        0xc086232bdd7abcd2,
+        0x2aa428a2f98d728b,
+    ),
+    (
+        0x4000000000000000,
+        0x3fed18f6ead1b446,
+        0xbfdaa22657537205,
+        0xc0017af62e0950f8,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff1b6e192ebbe44,
+        0x401d8e64b8d4ddae,
+        0x3fe62e42fefa39ef,
+        0x3ff428a2f98d728b,
+    ),
+    (
+        0x4024000000000000,
+        0xbfe1689ef5f34f52,
+        0xbfead9ac890c6b1f,
+        0x3fe4bf5f34be3782,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff789bd2c160054,
+        0x40d5829dcf950560,
+        0x40026bb1bbb55516,
+        0x40013c484138704f,
+    ),
+    (
+        0x40862e3d70a3d70a,
+        0xbfcbed0535bed05e,
+        0x3fef3aa8e02e8c65,
+        0xbfcc9d7ca5b9cf8c,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff91c360138e41f,
+        0x7fefe9ce5c4c52b4,
+        0x401a4283947ad848,
+        0x4021d724704338ec,
+    ),
+    (
+        0xc087490a3d70a3d7,
+        0x3fe1562d526ee737,
+        0xbfeae598e100200d,
+        0xbfe4a03b3b99099e,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0xbff91c7c174c184b,
+        0x0000000000000001,
+        0xfff8000000000000,
+        0xc02221bcfc0b4e1f,
+    ),
+    (
+        0x7ff0000000000000,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0x3ff921fb54442d18,
+        0x7ff0000000000000,
+        0x7ff0000000000000,
+        0x7ff0000000000000,
+    ),
+    (
+        0xfff0000000000000,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0xfff8000000000000,
+        0xbff921fb54442d18,
+        0x0000000000000000,
+        0xfff8000000000000,
+        0xfff0000000000000,
+    ),
+    (
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+    ),
+];
+
+const BIN_VECTORS: &[BinRow] = &[
+    (
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x3ff0000000000000,
+        0x0000000000000000,
+    ),
+    (
+        0x8000000000000000,
+        0x0000000000000000,
+        0x8000000000000000,
+        0x3ff0000000000000,
+        0x0000000000000000,
+    ),
+    (
+        0x3ff0000000000000,
+        0x3ff0000000000000,
+        0x3fe921fb54442d18,
+        0x3ff0000000000000,
+        0x3ff6a09e667f3bcd,
+    ),
+    (
+        0x3ff0000000000000,
+        0xbff0000000000000,
+        0x4002d97c7f3321d2,
+        0x3ff0000000000000,
+        0x3ff6a09e667f3bcd,
+    ),
+    (
+        0xbff0000000000000,
+        0x3ff0000000000000,
+        0xbfe921fb54442d18,
+        0xbff0000000000000,
+        0x3ff6a09e667f3bcd,
+    ),
+    (
+        0xbff0000000000000,
+        0xbff0000000000000,
+        0xc002d97c7f3321d2,
+        0xbff0000000000000,
+        0x3ff6a09e667f3bcd,
+    ),
+    (
+        0x4000000000000000,
+        0x4008000000000000,
+        0x3fe2d0ead6066395,
+        0x4020000000000000,
+        0x400cd82b446159f3,
+    ),
+    (
+        0x4008000000000000,
+        0x4010000000000000,
+        0x3fe4978fa3269ee1,
+        0x4054400000000000,
+        0x4014000000000000,
+    ),
+    (
+        0x3fe0000000000000,
+        0xc004000000000000,
+        0x40078db734b4bab8,
+        0x4016a09e667f3bcc,
+        0x400465655f122ff6,
+    ),
+    (
+        0x01a56e1fc2f8f359,
+        0x01a56e1fc2f8f359,
+        0x3fe921fb54442d18,
+        0x3ff0000000000000,
+        0x01ae4e8d12762225,
+    ),
+    (
+        0x7e37e43c8800759c,
+        0x7e37e43c8800759c,
+        0x3fe921fb54442d18,
+        0x7ff0000000000000,
+        0x7e40e4d50f99b211,
+    ),
+    (
+        0x7ff0000000000000,
+        0x4000000000000000,
+        0x3ff921fb54442d18,
+        0x7ff0000000000000,
+        0x7ff0000000000000,
+    ),
+    (
+        0xc000000000000000,
+        0x4008000000000000,
+        0xbfe2d0ead6066395,
+        0xc020000000000000,
+        0x400cd82b446159f3,
+    ),
+    (
+        0xc000000000000000,
+        0x3fe0000000000000,
+        0xbff5368c951e9cfd,
+        0xfff8000000000000,
+        0x40007e0f66afed07,
+    ),
+    (
+        0x3ff0000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+        0x7ff8000000000000,
+    ),
+];
+
+fn check_bits(op: &str, idx: usize, got: f64, expected_bits: u64, errs: &mut Vec<String>) {
+    let expected = f64::from_bits(expected_bits);
+    if expected.is_nan() {
+        if !got.is_nan() {
+            errs.push(format!(
+                "{op}[{idx}]: expected NaN ({expected_bits:#018x}), got {} ({:#018x})",
+                got,
+                got.to_bits()
+            ));
+        }
+    } else if got.to_bits() != expected_bits {
+        errs.push(format!(
+            "{op}[{idx}]: got {:#018x} ({}), expected {expected_bits:#018x} ({})",
+            got.to_bits(),
+            got,
+            expected
+        ));
+    }
+}
+
+#[test]
+fn strict_math_unary_matches_jdk25_bit_for_bit() {
+    let mut errs = Vec::new();
+    for (i, &(xb, s, c, t, as_, ac, at, ex, lg, cb)) in UNI_VECTORS.iter().enumerate() {
+        let x = f64::from_bits(xb);
+        check_bits("sin", i, strict_math::sin(x), s, &mut errs);
+        check_bits("cos", i, strict_math::cos(x), c, &mut errs);
+        check_bits("tan", i, strict_math::tan(x), t, &mut errs);
+        check_bits("asin", i, strict_math::asin(x), as_, &mut errs);
+        check_bits("acos", i, strict_math::acos(x), ac, &mut errs);
+        check_bits("atan", i, strict_math::atan(x), at, &mut errs);
+        check_bits("exp", i, strict_math::exp(x), ex, &mut errs);
+        check_bits("log", i, strict_math::log(x), lg, &mut errs);
+        check_bits("cbrt", i, strict_math::cbrt(x), cb, &mut errs);
+    }
+    assert!(errs.is_empty(), "unary mismatches:\n{}", errs.join("\n"));
+}
+
+#[test]
+fn strict_math_binary_matches_jdk25_bit_for_bit() {
+    let mut errs = Vec::new();
+    for (i, &(ab, bb, at2, pw, hyp)) in BIN_VECTORS.iter().enumerate() {
+        let a = f64::from_bits(ab);
+        let b = f64::from_bits(bb);
+        check_bits("atan2", i, strict_math::atan2(a, b), at2, &mut errs);
+        check_bits("pow", i, strict_math::pow(a, b), pw, &mut errs);
+        check_bits("hypot", i, strict_math::hypot(a, b), hyp, &mut errs);
+    }
+    assert!(errs.is_empty(), "binary mismatches:\n{}", errs.join("\n"));
+}
+
+#[test]
+fn strict_math_round_matches_java() {
+    assert_eq!(strict_math::round(0.49999999999999994), 0);
+    assert_eq!(strict_math::round(-0.5), 0);
+    assert_eq!(strict_math::round(0.5), 1);
+    assert_eq!(strict_math::round(f64::NAN), 0);
+    assert_eq!(strict_math::round(f64::INFINITY), i64::MAX);
+    assert_eq!(strict_math::round(f64::NEG_INFINITY), i64::MIN);
+}

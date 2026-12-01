@@ -9,6 +9,7 @@ description = "Headless protocol client (bot); later the base of the wgpu client
 
 [dependencies]
 lux-jcompat.workspace = true
+lux-nbt.workspace = true
 lux-core.workspace = true
 lux-data.workspace = true
 lux-protocol.workspace = true
@@ -18,6 +19,9 @@ uuid.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+indexmap.workspace = true
+reqwest.workspace = true
+rsa = { workspace = true, features = ["getrandom"] }
 
 [lints]
 workspace = true

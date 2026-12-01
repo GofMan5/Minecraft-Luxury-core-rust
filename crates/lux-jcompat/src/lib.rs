@@ -11,6 +11,7 @@ pub mod mth;
 mod mth_atan_tab;
 pub mod number;
 pub mod random;
+pub mod strict_math;
 pub mod string;
 
 pub use fastutil::{

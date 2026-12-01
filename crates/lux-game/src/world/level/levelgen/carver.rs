@@ -1,0 +1,167 @@
+//! port: net.minecraft.world.level.levelgen.carver.CaveWorldCarver @26.3
+//!
+//! Tunnel caves and canyon/ravine carvers with aquifer water-protection and deep-lava (`y <= -54`).
+
+use lux_jcompat::mth;
+use lux_jcompat::random::{LegacyRandomSource, RandomSource};
+use lux_worldgen::DimensionKind;
+
+use crate::world::level::block_state_props::default_state_by_name;
+use crate::world::level::chunk::level_chunk::LevelChunk;
+
+pub fn carve_chunk(seed: i64, dim: DimensionKind, chunk: &mut LevelChunk) {
+    if dim == DimensionKind::End {
+        return;
+    }
+    let air = default_state_by_name("minecraft:cave_air").unwrap_or(0);
+    let water = default_state_by_name("minecraft:water").unwrap_or(0);
+    let lava = default_state_by_name("minecraft:lava").unwrap_or(0);
+    let bedrock = default_state_by_name("minecraft:bedrock").unwrap_or(0);
+
+    let cx = chunk.x;
+    let cz = chunk.z;
+    let range = 4i32;
+
+    for ocx in (cx - range)..=(cx + range) {
+        for ocz in (cz - range)..=(cz + range) {
+            let chunk_seed = seed
+                ^ (i64::from(ocx).wrapping_mul(341_873_128_712))
+                ^ (i64::from(ocz).wrapping_mul(132_897_987_541));
+            let mut rng = LegacyRandomSource::new(chunk_seed);
+
+            // Tunnel cave rooms & branches
+            let cave_count = rng.next_int_bounded(4);
+            for _ in 0..cave_count {
+                let sx = f64::from(ocx * 16 + rng.next_int_bounded(16));
+                let sy = f64::from(rng.next_int_between_inclusive(chunk.min_y + 8, 56));
+                let sz = f64::from(ocz * 16 + rng.next_int_bounded(16));
+                let yaw = rng.next_float() * std::f32::consts::TAU;
+                let pitch = (rng.next_float() - 0.5) * 0.4;
+                let radius = 1.5 + rng.next_double() * 2.2;
+                let len = 24 + rng.next_int_bounded(36);
+                carve_tunnel(
+                    chunk, sx, sy, sz, yaw, pitch, radius, len, air, water, lava, bedrock,
+                );
+            }
+
+            // Occasional canyon / ravine
+            if dim == DimensionKind::Overworld && rng.next_int_bounded(24) == 0 {
+                let sx = f64::from(ocx * 16 + rng.next_int_bounded(16));
+                let sy = f64::from(rng.next_int_between_inclusive(10, 62));
+                let sz = f64::from(ocz * 16 + rng.next_int_bounded(16));
+                let yaw = rng.next_float() * std::f32::consts::TAU;
+                carve_ravine(chunk, sx, sy, sz, yaw, air, water, lava, bedrock);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn carve_tunnel(
+    chunk: &mut LevelChunk,
+    mut x: f64,
+    mut y: f64,
+    mut z: f64,
+    mut yaw: f32,
+    mut pitch: f32,
+    radius: f64,
+    len: i32,
+    air: u16,
+    water: u16,
+    lava: u16,
+    bedrock: u16,
+) {
+    let min_wx = f64::from(chunk.x * 16) - 4.0;
+    let max_wx = f64::from(chunk.x * 16 + 16) + 4.0;
+    let min_wz = f64::from(chunk.z * 16) - 4.0;
+    let max_wz = f64::from(chunk.z * 16 + 16) + 4.0;
+
+    for step in 0..len {
+        let frac = f64::from(step) / f64::from(len.max(1));
+        let r = radius * (0.4 + 0.6 * mth::strict::sin(frac * std::f64::consts::PI));
+        if x >= min_wx && x <= max_wx && z >= min_wz && z <= max_wz {
+            carve_ellipsoid(chunk, x, y, z, r, r * 0.85, air, water, lava, bedrock);
+        }
+        let cos_p = f64::from(mth::cos(f64::from(pitch)));
+        x += f64::from(mth::cos(f64::from(yaw))) * cos_p;
+        y += f64::from(mth::sin(f64::from(pitch)));
+        z += f64::from(mth::sin(f64::from(yaw))) * cos_p;
+        yaw += 0.05 * ((step % 5) as f32 - 2.0);
+        pitch *= 0.9;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn carve_ravine(
+    chunk: &mut LevelChunk,
+    mut x: f64,
+    y: f64,
+    mut z: f64,
+    yaw: f32,
+    air: u16,
+    water: u16,
+    lava: u16,
+    bedrock: u16,
+) {
+    let min_wx = f64::from(chunk.x * 16) - 4.0;
+    let max_wx = f64::from(chunk.x * 16 + 16) + 4.0;
+    let min_wz = f64::from(chunk.z * 16) - 4.0;
+    let max_wz = f64::from(chunk.z * 16 + 16) + 4.0;
+    for step in 0..48 {
+        if x >= min_wx && x <= max_wx && z >= min_wz && z <= max_wz {
+            carve_ellipsoid(chunk, x, y, z, 2.2, 11.0, air, water, lava, bedrock);
+        }
+        x += f64::from(mth::cos(f64::from(yaw))) * 1.1;
+        z += f64::from(mth::sin(f64::from(yaw))) * 1.1;
+        let _ = step;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn carve_ellipsoid(
+    chunk: &mut LevelChunk,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    rx: f64,
+    ry: f64,
+    air: u16,
+    water: u16,
+    lava: u16,
+    bedrock: u16,
+) {
+    let x0 = (mth::floor(cx - rx) - chunk.x * 16).max(0);
+    let x1 = (mth::ceil(cx + rx) - chunk.x * 16).min(15);
+    let z0 = (mth::floor(cz - rx) - chunk.z * 16).max(0);
+    let z1 = (mth::ceil(cz + rx) - chunk.z * 16).min(15);
+    let y0 = mth::floor(cy - ry).max(chunk.min_y + 1);
+    let y1 = mth::ceil(cy + ry).min(chunk.min_y + chunk.height - 2);
+
+    for lx in x0..=x1 {
+        let wx = f64::from(chunk.x * 16 + lx);
+        let dx = (wx + 0.5 - cx) / rx;
+        for lz in z0..=z1 {
+            let wz = f64::from(chunk.z * 16 + lz);
+            let dz = (wz + 0.5 - cz) / rx;
+            if dx * dx + dz * dz >= 1.0 {
+                continue;
+            }
+            for wy in y0..=y1 {
+                let dy = (f64::from(wy) + 0.5 - cy) / ry;
+                if dx * dx + dy * dy + dz * dz >= 1.0 {
+                    continue;
+                }
+                let cur = chunk.get_block_state(lx as usize, wy, lz as usize);
+                if cur == bedrock || cur == water {
+                    continue;
+                }
+                // Protect water ceiling above caves
+                if chunk.get_block_state(lx as usize, wy + 1, lz as usize) == water {
+                    continue;
+                }
+                let fill = if wy <= -54 { lava } else { air };
+                chunk.set_block_state(lx as usize, wy, lz as usize, fill);
+            }
+        }
+    }
+}

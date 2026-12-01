@@ -2,10 +2,12 @@
 
 use crate::EncodeError;
 use bytes::{BufMut, BytesMut};
-use lux_core::BlockPos;
+use lux_core::{BlockPos, ItemStack};
 
-use crate::codec::{BitSet, Decode, DecodeError, Encode};
-use crate::types::ChatSessionData;
+use super::{InteractionHand, SignTextSlot};
+use crate::codec::{BitSet, Decode, DecodeError, Encode, LpVec3, read_string, write_string};
+use crate::packets::id_enum;
+use crate::types::{BlockHitResult, ChatSessionData, ContainerInput, HashedStack};
 
 // port: net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket h=9e5dae46
 #[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
@@ -275,4 +277,244 @@ pub struct PlayerInput {
 #[packet(id = lux_data::packets::play::serverbound::SET_CARRIED_ITEM, name = "minecraft:set_carried_item", state = Play, flow = Serverbound)]
 pub struct SetCarriedItem {
     pub slot: i16,
+}
+
+// ================================= M4 BLOCK & CONTAINER SERVERBOUND =================================
+
+// port: net.minecraft.network.protocol.game.ServerboundUseItemOnPacket h=4fe8c241
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::USE_ITEM_ON, name = "minecraft:use_item_on", state = Play, flow = Serverbound)]
+pub struct UseItemOn {
+    pub hand: InteractionHand,
+    pub hit_result: BlockHitResult,
+    #[varint]
+    pub sequence: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundUseItemPacket h=61515e54
+#[derive(Debug, Clone, Copy, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::USE_ITEM, name = "minecraft:use_item", state = Play, flow = Serverbound)]
+pub struct UseItem {
+    pub hand: InteractionHand,
+    #[varint]
+    pub sequence: i32,
+    pub y_rot: f32,
+    pub x_rot: f32,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundContainerClickPacket h=b608e755
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::CONTAINER_CLICK, name = "minecraft:container_click", state = Play, flow = Serverbound)]
+pub struct ContainerClick {
+    #[varint]
+    pub container_id: i32,
+    #[varint]
+    pub state_id: i32,
+    pub slot_num: i16,
+    pub button_num: i8,
+    pub container_input: ContainerInput,
+    #[max_len = 128]
+    pub changed_slots: Vec<(i16, HashedStack)>,
+    pub carried_item: HashedStack,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundContainerButtonClickPacket h=0ef132b1
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::CONTAINER_BUTTON_CLICK, name = "minecraft:container_button_click", state = Play, flow = Serverbound)]
+pub struct ContainerButtonClick {
+    #[varint]
+    pub container_id: i32,
+    #[varint]
+    pub button_id: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundContainerClosePacket h=54e83ffa
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::CONTAINER_CLOSE, name = "minecraft:container_close", state = Play, flow = Serverbound)]
+pub struct ServerboundContainerClose {
+    #[varint]
+    pub container_id: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket h=f56ae46c
+#[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::SET_CREATIVE_MODE_SLOT, name = "minecraft:set_creative_mode_slot", state = Play, flow = Serverbound)]
+pub struct SetCreativeModeSlot {
+    pub slot_num: i16,
+    pub item_stack: ItemStack,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundPickItemFromBlockPacket h=fa1859ea
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::PICK_ITEM_FROM_BLOCK, name = "minecraft:pick_item_from_block", state = Play, flow = Serverbound)]
+pub struct PickItemFromBlock {
+    pub pos: BlockPos,
+    pub include_data: bool,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundSignUpdatePacket h=138b1c93
+#[derive(Debug, Clone, PartialEq, Eq, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::SIGN_UPDATE, name = "minecraft:sign_update", state = Play, flow = Serverbound)]
+pub struct SignUpdate {
+    pub pos: BlockPos,
+    pub lines: [String; 4],
+    pub slot: SignTextSlot,
+}
+
+impl Encode for SignUpdate {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.pos.encode(w)?;
+        for line in &self.lines {
+            write_string(w, line, 384)?;
+        }
+        self.slot.encode(w)
+    }
+}
+
+impl Decode for SignUpdate {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let pos = BlockPos::decode(r)?;
+        let lines = [
+            read_string(r, 384)?,
+            read_string(r, 384)?,
+            read_string(r, 384)?,
+            read_string(r, 384)?,
+        ];
+        let slot = SignTextSlot::decode(r)?;
+        Ok(Self { pos, lines, slot })
+    }
+}
+
+// ================================= M5 COMBAT & RESPAWN SERVERBOUND =================================
+
+// port: net.minecraft.network.protocol.game.ServerboundAttackPacket h=73529bef
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::ATTACK, name = "minecraft:attack", state = Play, flow = Serverbound)]
+pub struct Attack {
+    #[varint]
+    pub entity_id: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundInteractPacket h=dcd1ce04
+#[derive(Debug, Clone, Copy, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::INTERACT, name = "minecraft:interact", state = Play, flow = Serverbound)]
+pub struct Interact {
+    #[varint]
+    pub entity_id: i32,
+    pub hand: InteractionHand,
+    pub location: LpVec3,
+    pub using_secondary_action: bool,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundClientCommandPacket$Action h=15a6fc8d
+id_enum! { pub enum ClientCommandAction(zero) { PerformRespawn, RequestStats, RequestGameruleValues } }
+
+// port: net.minecraft.network.protocol.game.ServerboundClientCommandPacket h=5c9b4dad
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::CLIENT_COMMAND, name = "minecraft:client_command", state = Play, flow = Serverbound)]
+pub struct ClientCommand {
+    pub action: ClientCommandAction,
+}
+
+// ================================= M7 COMMANDS & GAMERULES SERVERBOUND =================================
+
+// port: net.minecraft.network.protocol.game.ServerboundCommandSuggestionPacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::COMMAND_SUGGESTION, name = "minecraft:command_suggestion", state = Play, flow = Serverbound)]
+pub struct CommandSuggestion {
+    #[varint]
+    pub id: i32,
+    #[max_len = 32500]
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode)]
+pub struct GameRuleEntry {
+    pub key: lux_core::Identifier,
+    pub value: String,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundSetGameRulePacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::SET_GAME_RULE, name = "minecraft:set_game_rule", state = Play, flow = Serverbound)]
+pub struct SetGameRule {
+    pub entries: Vec<GameRuleEntry>,
+}
+
+// ================================= M8 SURVIVAL SERVERBOUND =================================
+
+// port: net.minecraft.network.protocol.game.ServerboundSelectTradePacket
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::SELECT_TRADE, name = "minecraft:select_trade", state = Play, flow = Serverbound)]
+pub struct SelectTrade {
+    #[varint]
+    pub item: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundPlaceRecipePacket
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::PLACE_RECIPE, name = "minecraft:place_recipe", state = Play, flow = Serverbound)]
+pub struct PlaceRecipe {
+    #[varint]
+    pub container_id: i32,
+    #[varint]
+    pub recipe: i32,
+    pub use_max_items: bool,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundRecipeBookChangeSettingsPacket
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::RECIPE_BOOK_CHANGE_SETTINGS, name = "minecraft:recipe_book_change_settings", state = Play, flow = Serverbound)]
+pub struct RecipeBookChangeSettings {
+    #[varint]
+    pub book_type: i32,
+    pub is_open: bool,
+    pub is_filtering: bool,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundRecipeBookSeenRecipePacket
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::RECIPE_BOOK_SEEN_RECIPE, name = "minecraft:recipe_book_seen_recipe", state = Play, flow = Serverbound)]
+pub struct RecipeBookSeenRecipe {
+    #[varint]
+    pub recipe: i32,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundRenameItemPacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::RENAME_ITEM, name = "minecraft:rename_item", state = Play, flow = Serverbound)]
+pub struct RenameItem {
+    pub name: String,
+}
+
+// port: net.minecraft.network.protocol.game.ServerboundSeenAdvancementsPacket
+#[derive(Debug, Clone, PartialEq, Eq, crate::Packet)]
+#[packet(id = lux_data::packets::play::serverbound::SEEN_ADVANCEMENTS, name = "minecraft:seen_advancements", state = Play, flow = Serverbound)]
+pub struct SeenAdvancements {
+    pub action: i32,
+    pub tab: Option<lux_core::Identifier>,
+}
+
+impl Encode for SeenAdvancements {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        crate::codec::write_varint(w, self.action);
+        if self.action == 0
+            && let Some(tab) = &self.tab
+        {
+            tab.encode(w)?;
+        }
+        Ok(())
+    }
+}
+
+impl Decode for SeenAdvancements {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let action = crate::codec::read_varint(r)?;
+        let tab = if action == 0 {
+            Some(lux_core::Identifier::decode(r)?)
+        } else {
+            None
+        };
+        Ok(Self { action, tab })
+    }
 }

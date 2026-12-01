@@ -1,16 +1,14 @@
-//! The game thread (ARCHITECTURE §5): everything vanilla runs on the server thread.
-//! Sockets, tokio and threads live in `lux-server`; the seam is `server::network::connection`.
+//! Game engine (`lux-game`): multi-core regionized world simulation, vanilla parity logic,
+//! commands, and IO/game seam (`server::network::connection`).
+//!
+//! Zero tokio, zero raw sockets, zero `unsafe`.
 // One Java class per module mirrors packages like `commands.Commands`.
 #![allow(clippy::module_inception)]
 
-/// Code not ported yet: `todo_port!("Class#method")`.
-#[macro_export]
-macro_rules! todo_port {
-    ($s:literal) => {
-        todo!($s)
-    };
-}
-
+pub mod advancements;
 pub mod commands;
+pub mod gametest;
+pub mod runtime;
 pub mod server;
+pub mod stats;
 pub mod world;

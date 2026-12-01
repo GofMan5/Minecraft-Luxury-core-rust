@@ -3,8 +3,8 @@
 //!
 //! Every state module has a `Serverbound` / `Clientbound` dispatch enum. Packets this port does not
 //! model decode to `Unhandled { id, body }` when the id is valid for the state.
-// deviation: vanilla rejects nothing it registered; ids it knows but M1 does not model are kept as
-// raw `Unhandled` bodies instead of being parsed.
+// deviation: all 144 clientbound + 69 serverbound play packets are modeled; remaining non-play
+// ids (if any) decode as `Unhandled` rather than rejecting valid registered protocol ids.
 
 pub mod common;
 pub mod configuration;
@@ -16,7 +16,10 @@ pub mod status;
 use crate::EncodeError;
 use bytes::{Bytes, BytesMut};
 use lux_core::chat::{self, Component};
-use lux_core::{BlockPos, ChunkPos, GameProfile, GameType, Identifier, Property, PropertyMap};
+use lux_core::{
+    BlockPos, ChunkPos, Direction, GameProfile, GameType, Identifier, Property, PropertyMap,
+    SectionPos,
+};
 use lux_nbt::Tag;
 
 use crate::codec::nbt::Trusted;
@@ -138,6 +141,35 @@ impl Encode for ChunkPos {
 impl Decode for ChunkPos {
     fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
         i64::decode(r).map(ChunkPos::unpack)
+    }
+}
+
+// port: net.minecraft.core.SectionPos#STREAM_CODEC h=babbbfd8
+impl Encode for SectionPos {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        self.as_long().encode(w)?;
+        Ok(())
+    }
+}
+
+impl Decode for SectionPos {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        i64::decode(r).map(SectionPos::of_long)
+    }
+}
+
+// port: net.minecraft.core.Direction#STREAM_CODEC h=d2ef67ce
+impl Encode for Direction {
+    fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
+        write_varint(w, self.get_3d_data_value());
+        Ok(())
+    }
+}
+
+impl Decode for Direction {
+    fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
+        let id = read_varint(r)?;
+        Ok(Direction::VALUES[id.rem_euclid(6) as usize])
     }
 }
 

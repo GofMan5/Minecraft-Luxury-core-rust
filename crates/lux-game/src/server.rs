@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod crash_report;
 pub mod level;
 pub mod minecraft_server;
 pub mod network;

@@ -3,4 +3,7 @@
 *.jar
 /reference/
 /run/
+/run-server/
 /logs/
+/crash-reports/
+/.claude/

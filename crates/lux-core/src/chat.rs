@@ -7,5 +7,5 @@ mod style;
 mod uri;
 
 pub use component::{Component, ComponentContents, DataSource, ObjectInfo, TranslationArg};
-pub use serial::{from_json, from_nbt, to_json, to_nbt};
+pub use serial::{from_json, from_nbt, style_from_nbt, style_to_nbt, to_json, to_nbt};
 pub use style::{ClickEvent, HoverEvent, Style, TextColor};

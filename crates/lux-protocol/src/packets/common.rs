@@ -219,6 +219,70 @@ macro_rules! common_packets {
             pub id: ::uuid::Uuid,
             pub action: $crate::packets::common::ResourcePackAction,
         }
+
+        // port: net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket
+        #[derive(Debug, Clone, PartialEq, $crate::Encode, $crate::Decode, $crate::Packet)]
+        #[packet(id = ::lux_data::packets::$m::clientbound::RESOURCE_PACK_POP, name = "minecraft:resource_pack_pop", state = $state, flow = Clientbound)]
+        pub struct ResourcePackPop {
+            pub id: Option<::uuid::Uuid>,
+        }
+
+        // port: net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket
+        #[derive(Debug, Clone, PartialEq, $crate::Encode, $crate::Decode, $crate::Packet)]
+        #[packet(id = ::lux_data::packets::$m::clientbound::RESOURCE_PACK_PUSH, name = "minecraft:resource_pack_push", state = $state, flow = Clientbound)]
+        pub struct ResourcePackPush {
+            pub id: ::uuid::Uuid,
+            pub url: String,
+            #[max_len = 40]
+            pub hash: String,
+            pub required: bool,
+            pub prompt: Option<::lux_core::chat::Component>,
+        }
+
+        // port: net.minecraft.network.protocol.common.ClientboundStoreCookiePacket
+        #[derive(Debug, Clone, PartialEq, $crate::Encode, $crate::Decode, $crate::Packet)]
+        #[packet(id = ::lux_data::packets::$m::clientbound::STORE_COOKIE, name = "minecraft:store_cookie", state = $state, flow = Clientbound)]
+        pub struct StoreCookie {
+            pub key: ::lux_core::Identifier,
+            #[max_len = 5120]
+            pub payload: ::bytes::Bytes,
+        }
+
+        // port: net.minecraft.network.protocol.common.ClientboundTransferPacket
+        #[derive(Debug, Clone, PartialEq, $crate::Encode, $crate::Decode, $crate::Packet)]
+        #[packet(id = ::lux_data::packets::$m::clientbound::TRANSFER, name = "minecraft:transfer", state = $state, flow = Clientbound)]
+        pub struct Transfer {
+            pub host: String,
+            #[varint]
+            pub port: i32,
+        }
+
+        // port: net.minecraft.network.protocol.common.ClientboundCustomReportDetailsPacket
+        #[derive(Debug, Clone, PartialEq, $crate::Encode, $crate::Decode, $crate::Packet)]
+        #[packet(id = ::lux_data::packets::$m::clientbound::CUSTOM_REPORT_DETAILS, name = "minecraft:custom_report_details", state = $state, flow = Clientbound)]
+        pub struct CustomReportDetails {
+            #[max_len = 32]
+            pub details: Vec<(String, String)>,
+        }
+
+        // port: net.minecraft.network.protocol.common.ClientboundServerLinksPacket
+        #[derive(Debug, Clone, PartialEq, $crate::Encode, $crate::Decode, $crate::Packet)]
+        #[packet(id = ::lux_data::packets::$m::clientbound::SERVER_LINKS, name = "minecraft:server_links", state = $state, flow = Clientbound)]
+        pub struct ServerLinks {
+            pub payload: $crate::packets::Rest<65536>,
+        }
+
+        // port: net.minecraft.network.protocol.common.ClientboundClearDialogPacket
+        #[derive(Debug, Clone, PartialEq, $crate::Encode, $crate::Decode, $crate::Packet)]
+        #[packet(id = ::lux_data::packets::$m::clientbound::CLEAR_DIALOG, name = "minecraft:clear_dialog", state = $state, flow = Clientbound)]
+        pub struct ClearDialog;
+
+        // port: net.minecraft.network.protocol.common.ClientboundShowDialogPacket
+        #[derive(Debug, Clone, PartialEq, $crate::Encode, $crate::Decode, $crate::Packet)]
+        #[packet(id = ::lux_data::packets::$m::clientbound::SHOW_DIALOG, name = "minecraft:show_dialog", state = $state, flow = Clientbound)]
+        pub struct ShowDialog {
+            pub payload: $crate::packets::Rest<262144>,
+        }
     };
 }
 pub(crate) use common_packets;
