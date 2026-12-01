@@ -352,12 +352,19 @@ impl RegionFile {
     }
 }
 
+const MAX_OPEN_REGION_FILES: usize = 64;
+
+struct CachedRegionFile {
+    file: Arc<Mutex<RegionFile>>,
+    last_used: u64,
+}
+
 /// Thread-safe multi-file Anvil storage cache (`r.<rx>.<rz>.mca`) allowing concurrent reads/writes
-/// across distinct `.mca` files while serializing operations within the same 32×32 chunk file.
+/// across distinct `.mca` files while bounding open file descriptors with LRU eviction.
 pub struct RegionFileStorage {
     pub region_dir: PathBuf,
     pub compression: CompressionMode,
-    files: Mutex<LongOpenHashMap<Arc<Mutex<RegionFile>>>>,
+    files: Mutex<(u64, LongOpenHashMap<CachedRegionFile>)>,
 }
 
 impl RegionFileStorage {
@@ -365,7 +372,7 @@ impl RegionFileStorage {
         Self {
             region_dir,
             compression,
-            files: Mutex::new(LongOpenHashMap::new()),
+            files: Mutex::new((0, LongOpenHashMap::new())),
         }
     }
 
@@ -376,35 +383,80 @@ impl RegionFileStorage {
         ChunkPos::new(rx, rz).as_long()
     }
 
+    fn try_get_cached(&self, key: i64) -> Option<Arc<Mutex<RegionFile>>> {
+        let mut guard = self.files.lock().expect("region storage lock");
+        guard.0 = guard.0.wrapping_add(1);
+        let seq = guard.0;
+        let entry = guard.1.get_mut(&key)?;
+        entry.last_used = seq;
+        Some(Arc::clone(&entry.file))
+    }
+
     fn get_or_open(&self, pos: ChunkPos) -> io::Result<Arc<Mutex<RegionFile>>> {
         let key = Self::region_key(pos);
-        {
-            let guard = self.files.lock().expect("region storage lock");
-            if let Some(rf) = guard.get(&key) {
-                return Ok(Arc::clone(rf));
-            }
+        if let Some(cached) = self.try_get_cached(key) {
+            return Ok(cached);
         }
         let rx = pos.x >> 5;
         let rz = pos.z >> 5;
         let path = self.region_dir.join(format!("r.{rx}.{rz}.mca"));
         let rf = RegionFile::open(&path, &self.region_dir, self.compression)?;
-        let mut guard = self.files.lock().expect("region storage lock");
-        if let Some(existing) = guard.get(&key) {
-            return Ok(Arc::clone(existing));
-        }
         let arc = Arc::new(Mutex::new(rf));
-        guard.insert(key, Arc::clone(&arc));
-        Ok(arc)
+
+        let mut evicted: Option<Arc<Mutex<RegionFile>>> = None;
+        let out = {
+            let mut guard = self.files.lock().expect("region storage lock");
+            guard.0 = guard.0.wrapping_add(1);
+            let seq = guard.0;
+            if let Some(existing) = guard.1.get_mut(&key) {
+                existing.last_used = seq;
+                return Ok(Arc::clone(&existing.file));
+            }
+            if guard.1.len() >= MAX_OPEN_REGION_FILES {
+                let mut oldest: Option<(i64, u64)> = None;
+                for (&k, entry) in guard.1.iter() {
+                    if Arc::strong_count(&entry.file) == 1
+                        && oldest.is_none_or(|(_, prev_seq)| entry.last_used < prev_seq)
+                    {
+                        oldest = Some((k, entry.last_used));
+                    }
+                }
+                if let Some((evict_key, _)) = oldest
+                    && let Some(old_entry) = guard.1.remove(&evict_key)
+                {
+                    evicted = Some(old_entry.file);
+                }
+            }
+            guard.1.insert(
+                key,
+                CachedRegionFile {
+                    file: Arc::clone(&arc),
+                    last_used: seq,
+                },
+            );
+            arc
+        };
+        if let Some(ev) = evicted
+            && let Ok(mut f) = ev.lock()
+        {
+            let _ = f.flush();
+        }
+        Ok(out)
     }
 
     pub fn read_chunk(&self, pos: ChunkPos) -> io::Result<Option<CompoundTag>> {
-        let rx = pos.x >> 5;
-        let rz = pos.z >> 5;
-        let path = self.region_dir.join(format!("r.{rx}.{rz}.mca"));
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let rf = self.get_or_open(pos)?;
+        let key = Self::region_key(pos);
+        let rf = if let Some(cached) = self.try_get_cached(key) {
+            cached
+        } else {
+            let rx = pos.x >> 5;
+            let rz = pos.z >> 5;
+            let path = self.region_dir.join(format!("r.{rx}.{rz}.mca"));
+            if !path.is_file() {
+                return Ok(None);
+            }
+            self.get_or_open(pos)?
+        };
         let mut guard = rf.lock().expect("region file lock");
         guard.read_chunk_nbt(pos)
     }
@@ -418,11 +470,11 @@ impl RegionFileStorage {
     pub fn flush_all(&self) -> io::Result<()> {
         let handles: Vec<Arc<Mutex<RegionFile>>> = {
             let guard = self.files.lock().expect("region storage lock");
-            let mut list = Vec::new();
+            let mut list = Vec::with_capacity(guard.1.len());
             let mut idx_map: IndexMap<usize, Arc<Mutex<RegionFile>>> = IndexMap::new();
-            for (_, rf) in guard.iter() {
-                let ptr = Arc::as_ptr(rf) as usize;
-                idx_map.insert(ptr, Arc::clone(rf));
+            for (_, entry) in guard.1.iter() {
+                let ptr = Arc::as_ptr(&entry.file) as usize;
+                idx_map.insert(ptr, Arc::clone(&entry.file));
             }
             for (_, rf) in idx_map {
                 list.push(rf);
@@ -439,7 +491,7 @@ impl RegionFileStorage {
     pub fn close_all(&self) -> io::Result<()> {
         self.flush_all()?;
         let mut guard = self.files.lock().expect("region storage lock");
-        *guard = LongOpenHashMap::new();
+        guard.1 = LongOpenHashMap::new();
         Ok(())
     }
 }

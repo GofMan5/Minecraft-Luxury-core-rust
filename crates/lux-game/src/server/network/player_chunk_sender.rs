@@ -20,6 +20,7 @@ const MAX_UNACKED_BATCHES: i32 = 10;
 #[derive(Debug)]
 pub struct PlayerChunkSender {
     pending: LongOpenHashSet,
+    scheduled: LongOpenHashSet,
     sent: LongOpenHashSet,
     desired_chunks_per_tick: f32,
     batch_quota: f32,
@@ -37,6 +38,7 @@ impl PlayerChunkSender {
     pub fn new() -> Self {
         Self {
             pending: LongOpenHashSet::new(),
+            scheduled: LongOpenHashSet::new(),
             sent: LongOpenHashSet::new(),
             desired_chunks_per_tick: START_CHUNKS_PER_TICK,
             batch_quota: 0.0,
@@ -55,6 +57,7 @@ impl PlayerChunkSender {
     // port: net.minecraft.server.network.PlayerChunkSender#dropChunk h=9ec92d55
     pub fn drop_chunk(&mut self, conn: &ConnRef, pos: ChunkPos, player_alive: bool) {
         let key = pos.as_long();
+        self.scheduled.remove(&key);
         if self.pending.remove(&key) {
             return;
         }
@@ -107,12 +110,22 @@ impl PlayerChunkSender {
 
         let mut pending_positions: Vec<ChunkPos> =
             self.pending.iter().map(|&k| ChunkPos::unpack(k)).collect();
-        // When ComputePool has background workers (Regional), schedule all pending chunks
-        // asynchronously off the tick thread. In Sequential mode (`worker_count == 0`), defer
-        // synchronous inline builds until a batch slot is open and build only up to `limit`
-        // nearest chunks so tick 0 does not stall generating the entire view square at once.
+        pending_positions
+            .sort_unstable_by_key(|pos| (player_chunk.distance_squared(*pos), pos.x, pos.z));
+
+        // In Regional mode, schedule only previously-unscheduled chunks nearest-first onto ComputePool
+        // so nearby terrain always finishes before distant border chunks without redundant shard locks.
         if pool.worker_count() > 0 {
-            chunks.ensure_scheduled(&pending_positions, pool);
+            let mut newly_scheduled = Vec::new();
+            for &pos in &pending_positions {
+                let key = pos.as_long();
+                if self.scheduled.insert(key) {
+                    newly_scheduled.push(pos);
+                }
+            }
+            if !newly_scheduled.is_empty() {
+                chunks.ensure_scheduled(&newly_scheduled, pool);
+            }
         }
 
         if self.unacknowledged_batches >= self.max_unacknowledged_batches {
@@ -131,41 +144,36 @@ impl PlayerChunkSender {
         }
 
         if pool.worker_count() == 0 {
-            pending_positions
-                .sort_by_key(|pos| (player_chunk.distance_squared(*pos), pos.x, pos.z));
             let batch_slice = &pending_positions[..pending_positions.len().min(limit)];
             chunks.ensure_scheduled(batch_slice, pool);
         }
 
-        let mut ready: Vec<(
-            i32,
-            ChunkPos,
-            Arc<crate::runtime::chunk_store::PreparedChunk>,
-        )> = Vec::new();
+        let mut ready: Vec<(ChunkPos, Arc<crate::runtime::chunk_store::PreparedChunk>)> =
+            Vec::with_capacity(limit);
         for pos in pending_positions {
             if let Some(chunk) = chunks.get_ready(pos) {
-                ready.push((player_chunk.distance_squared(pos), pos, chunk));
+                ready.push((pos, chunk));
+                if ready.len() >= limit {
+                    break;
+                }
             }
         }
         if ready.is_empty() {
             return;
         }
 
-        ready.sort_by_key(|(dist, pos, _)| (*dist, pos.x, pos.z));
-        if ready.len() > limit {
-            ready.truncate(limit);
-        }
-
+        let precompress = chunks.precompress_chunks();
         let count = ready.len() as i32;
         self.unacknowledged_batches += 1;
         if let Ok(start) = PreparedFrame::new(&ChunkBatchStart) {
             conn.send(start);
         }
-        for (_, pos, prepared) in ready {
+        for (pos, prepared) in ready {
             let key = pos.as_long();
             self.pending.remove(&key);
+            self.scheduled.remove(&key);
             self.sent.insert(key);
-            conn.send(prepared.packet_frame.clone());
+            conn.send(prepared.frame(precompress).clone());
         }
         if let Ok(fin) = PreparedFrame::new(&ChunkBatchFinished { batch_size: count }) {
             conn.send(fin);

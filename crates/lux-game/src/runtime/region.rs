@@ -294,9 +294,16 @@ impl RegionInbox {
             .push_back(msg);
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.queue.lock().expect("region inbox poisoned").is_empty()
+    }
+
     pub fn drain_all(&self) -> Vec<RegionMsg> {
         let mut q = self.queue.lock().expect("region inbox poisoned");
-        q.drain(..).collect()
+        if q.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut *q).into()
     }
 }
 
@@ -514,14 +521,18 @@ impl RegionWorld {
         }
 
         for (cid, target) in migrating {
-            if let Some(player) = self.players.shift_remove(&cid) {
+            if let Some(mut player) = self.players.shift_remove(&cid) {
                 player.conn.resume_flushing();
-                player.conn.common().set_region(target.rx, target.rz);
+                player.received_position_this_client_tick = false;
                 self.metrics
                     .cross_region_handoffs
                     .fetch_add(1, Ordering::Relaxed);
+                let conn = player.conn.clone();
+                // Push HandoffPlayer into target's FIFO inbox BEFORE switching IO thread's
+                // atomic region route so subsequent packets never overtake HandoffPlayer.
                 self.router
                     .send_to_region(target, RegionMsg::HandoffPlayer(Box::new(player)));
+                conn.common().set_region(target.rx, target.rz);
             }
         }
 
@@ -1098,9 +1109,44 @@ impl RegionWorld {
             .collect()
     }
 
+    fn cleanup_removed_player(&mut self, mut player: Box<ServerPlayer>) {
+        let conn_id = player.conn.id();
+        player.conn.common().clear_region();
+        let eid = player.entity_id();
+        let uuid = player.uuid();
+        let name = player.name().to_string();
+        let saved = snapshot_player_data(&player);
+        if let Some(view) = player.tracking_view.take() {
+            ChunkTrackingView::difference(
+                Some(view),
+                None,
+                |_| {},
+                |pos| {
+                    self.chunks.remove_ticket(pos);
+                },
+            );
+        }
+        player.viewer_tracker.clear_all(&player.conn);
+        self.entity_dir.remove(eid);
+        self.router.emit_global(GlobalEvent::SavePlayerData {
+            uuid,
+            data: Box::new(saved),
+        });
+        self.router.emit_global(GlobalEvent::PlayerLeft {
+            conn_id,
+            uuid,
+            entity_id: eid,
+            name,
+        });
+    }
+
     fn process_message(&mut self, msg: RegionMsg) {
         match msg {
             RegionMsg::SpawnPlayer(mut player) => {
+                if !player.conn.is_connected() {
+                    self.cleanup_removed_player(player);
+                    return;
+                }
                 player
                     .conn
                     .common()
@@ -1113,7 +1159,12 @@ impl RegionWorld {
                 );
                 self.players.insert(player.conn.id(), *player);
             }
-            RegionMsg::HandoffPlayer(player) => {
+            RegionMsg::HandoffPlayer(mut player) => {
+                if !player.conn.is_connected() || player.player.living.entity.removed {
+                    self.cleanup_removed_player(player);
+                    return;
+                }
+                player.received_position_this_client_tick = false;
                 player
                     .conn
                     .common()
@@ -1122,34 +1173,19 @@ impl RegionWorld {
                 self.players.insert(player.conn.id(), *player);
             }
             RegionMsg::RemovePlayer(conn_id) => {
-                if let Some(mut player) = self.players.shift_remove(&conn_id) {
-                    player.conn.common().clear_region();
-                    let eid = player.entity_id();
-                    let uuid = player.uuid();
-                    let name = player.name().to_string();
-                    let saved = snapshot_player_data(&player);
-                    if let Some(view) = player.tracking_view.take() {
-                        ChunkTrackingView::difference(
-                            Some(view),
-                            None,
-                            |_| {},
-                            |pos| {
-                                self.chunks.remove_ticket(pos);
-                            },
-                        );
+                if let Some(player) = self.players.shift_remove(&conn_id) {
+                    self.cleanup_removed_player(Box::new(player));
+                } else if let Some(snap) = self
+                    .entity_dir
+                    .all_players()
+                    .into_iter()
+                    .find(|s| s.conn_id == conn_id)
+                {
+                    let target = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+                    if target != self.coord {
+                        self.router
+                            .send_to_region(target, RegionMsg::RemovePlayer(conn_id));
                     }
-                    player.viewer_tracker.clear_all(&player.conn);
-                    self.entity_dir.remove(eid);
-                    self.router.emit_global(GlobalEvent::SavePlayerData {
-                        uuid,
-                        data: Box::new(saved),
-                    });
-                    self.router.emit_global(GlobalEvent::PlayerLeft {
-                        conn_id,
-                        uuid,
-                        entity_id: eid,
-                        name,
-                    });
                 }
             }
             RegionMsg::TeleportPlayer {
@@ -1734,7 +1770,7 @@ impl RegionWorld {
             // Player migrated while packet was in flight: forward to current owning region.
             if let Some(snap) = self
                 .entity_dir
-                .all_sorted()
+                .all_players()
                 .into_iter()
                 .find(|s| s.conn_id == conn_id)
             {

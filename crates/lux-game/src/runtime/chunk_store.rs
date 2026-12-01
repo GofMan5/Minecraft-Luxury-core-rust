@@ -1,7 +1,7 @@
 //! 64-shard concurrent chunk cache (`ShardedChunkStore`) with off-tick parallel generation,
 //! Anvil `.mca` persistence, chunk ticket lifecycle, and region-aware incremental lighting.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use indexmap::IndexMap;
 use lux_core::{BlockPos, ChunkPos};
@@ -25,15 +25,103 @@ use crate::world::level::lighting::threaded_level_light_engine::{
 
 const SHARDS: usize = 64;
 
-/// A loaded/generated chunk together with its cached `level_chunk_with_light` wire frame.
-#[derive(Clone)]
+/// A loaded/generated chunk together with an on-demand cached `level_chunk_with_light` wire frame.
 pub struct PreparedChunk {
     pub chunk: Arc<LevelChunk>,
-    pub packet_frame: PreparedFrame,
+    packet_frame: OnceLock<PreparedFrame>,
+}
+
+impl Clone for PreparedChunk {
+    fn clone(&self) -> Self {
+        let next = OnceLock::new();
+        if let Some(f) = self.packet_frame.get() {
+            let _ = next.set(f.clone());
+        }
+        Self {
+            chunk: Arc::clone(&self.chunk),
+            packet_frame: next,
+        }
+    }
+}
+
+impl PreparedChunk {
+    /// Builds `PreparedChunk` without serializing or Zlib-compressing the wire chunk packet yet.
+    /// Used by in-tick block mutations where connected viewers only receive deltas/light updates.
+    #[inline]
+    pub fn lazy(chunk: LevelChunk) -> Arc<Self> {
+        Arc::new(Self {
+            chunk: Arc::new(chunk),
+            packet_frame: OnceLock::new(),
+        })
+    }
+
+    /// Returns the cached `level_chunk_with_light` wire frame, building (and compactly Zlib
+    /// compressing when `precompress` is enabled) lazily on first request.
+    #[inline]
+    pub fn frame(&self, precompress: bool) -> &PreparedFrame {
+        self.packet_frame.get_or_init(|| {
+            let pkt = self.chunk.to_packet();
+            if precompress {
+                PreparedFrame::new_compact(&pkt, Some(256)).expect("chunk packet encode")
+            } else {
+                PreparedFrame::new(&pkt).expect("chunk packet encode")
+            }
+        })
+    }
+}
+
+struct GeneratingSlot {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl GeneratingSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn finish(&self) {
+        let mut done = self.done.lock().expect("chunk gen waiter poisoned");
+        *done = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock().expect("chunk gen waiter poisoned");
+        while !*done {
+            done = self.cv.wait(done).expect("chunk gen waiter poisoned");
+        }
+    }
+}
+
+struct GeneratingGuard<'a> {
+    store: &'a ShardedChunkStore,
+    key: i64,
+    slot: &'a Arc<GeneratingSlot>,
+    committed: bool,
+}
+
+impl Drop for GeneratingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut shard = self.store.shards[ShardedChunkStore::shard_idx(self.key)]
+                .write()
+                .expect("chunk shard poisoned");
+            if let Some(ChunkSlot::Generating(cur)) = shard.get(&self.key)
+                && Arc::ptr_eq(cur, self.slot)
+            {
+                shard.remove(&self.key);
+            }
+        }
+        self.slot.finish();
+    }
 }
 
 enum ChunkSlot {
-    Generating,
+    Generating(Arc<GeneratingSlot>),
     Ready(Arc<PreparedChunk>),
 }
 
@@ -111,17 +199,15 @@ impl ShardedChunkStore {
         ((packed_pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize & (SHARDS - 1)
     }
 
+    #[inline]
+    pub fn precompress_chunks(&self) -> bool {
+        self.precompress_chunks
+    }
+
     fn package_chunk(&self, chunk: LevelChunk) -> Arc<PreparedChunk> {
-        let pkt = chunk.to_packet();
-        let frame = if self.precompress_chunks {
-            PreparedFrame::new_compact(&pkt, Some(256)).expect("chunk packet encode")
-        } else {
-            PreparedFrame::new(&pkt).expect("chunk packet encode")
-        };
-        Arc::new(PreparedChunk {
-            chunk: Arc::new(chunk),
-            packet_frame: frame,
-        })
+        let prepared = PreparedChunk::lazy(chunk);
+        let _ = prepared.frame(self.precompress_chunks);
+        prepared
     }
 
     pub fn get_ready(&self, pos: ChunkPos) -> Option<Arc<PreparedChunk>> {
@@ -159,21 +245,58 @@ impl ShardedChunkStore {
         self.get_ready(pos).is_some()
     }
 
-    /// Generates or loads `pos` synchronously if missing, returning the ready chunk.
+    /// Generates or loads `pos` synchronously if missing, deduplicating concurrent builds for
+    /// the same chunk and never overwriting already-mutated `Ready` chunks.
     pub fn get_or_build_sync(&self, pos: ChunkPos) -> Arc<PreparedChunk> {
-        if let Some(c) = self.get_ready(pos) {
-            return c;
-        }
-        let prepared = self.build_one(pos);
         let key = pos.as_long();
-        let mut shard = self.shards[Self::shard_idx(key)]
-            .write()
-            .expect("chunk shard poisoned");
-        match shard.get(&key) {
-            Some(ChunkSlot::Ready(existing)) => Arc::clone(existing),
-            _ => {
-                shard.insert(key, ChunkSlot::Ready(Arc::clone(&prepared)));
-                prepared
+        let idx = Self::shard_idx(key);
+        loop {
+            enum Action {
+                Ready(Arc<PreparedChunk>),
+                Wait(Arc<GeneratingSlot>),
+                Build(Arc<GeneratingSlot>),
+            }
+
+            let action = {
+                let mut shard = self.shards[idx].write().expect("chunk shard poisoned");
+                match shard.get(&key) {
+                    Some(ChunkSlot::Ready(c)) => Action::Ready(Arc::clone(c)),
+                    Some(ChunkSlot::Generating(slot)) => Action::Wait(Arc::clone(slot)),
+                    None => {
+                        let slot = GeneratingSlot::new();
+                        shard.insert(key, ChunkSlot::Generating(Arc::clone(&slot)));
+                        Action::Build(slot)
+                    }
+                }
+            };
+
+            match action {
+                Action::Ready(c) => return c,
+                Action::Wait(slot) => {
+                    slot.wait();
+                }
+                Action::Build(slot) => {
+                    let mut guard = GeneratingGuard {
+                        store: self,
+                        key,
+                        slot: &slot,
+                        committed: false,
+                    };
+                    let prepared = self.build_one(pos);
+                    let mut shard = self.shards[idx].write().expect("chunk shard poisoned");
+                    let out = if matches!(shard.get(&key), Some(ChunkSlot::Ready(_))) {
+                        if let Some(ChunkSlot::Ready(existing)) = shard.get(&key) {
+                            Arc::clone(existing)
+                        } else {
+                            prepared
+                        }
+                    } else {
+                        shard.insert(key, ChunkSlot::Ready(Arc::clone(&prepared)));
+                        prepared
+                    };
+                    guard.committed = true;
+                    return out;
+                }
             }
         }
     }
@@ -197,20 +320,31 @@ impl ShardedChunkStore {
             }
             let mut shard = self.shards[idx].write().expect("chunk shard poisoned");
             if !shard.contains_key(&key) {
-                shard.insert(key, ChunkSlot::Generating);
-                to_build.push(pos);
+                let slot = GeneratingSlot::new();
+                shard.insert(key, ChunkSlot::Generating(Arc::clone(&slot)));
+                to_build.push((pos, key, slot));
             }
         }
 
-        for pos in to_build {
+        for (pos, key, slot) in to_build {
             let store = Arc::clone(self);
             pool.spawn(move || {
+                let mut guard = GeneratingGuard {
+                    store: &store,
+                    key,
+                    slot: &slot,
+                    committed: false,
+                };
                 let prepared = store.build_one(pos);
-                let key = pos.as_long();
                 let mut shard = store.shards[Self::shard_idx(key)]
                     .write()
                     .expect("chunk shard poisoned");
-                shard.insert(key, ChunkSlot::Ready(prepared));
+                if let Some(ChunkSlot::Generating(cur)) = shard.get(&key)
+                    && Arc::ptr_eq(cur, &slot)
+                {
+                    shard.insert(key, ChunkSlot::Ready(prepared));
+                }
+                guard.committed = true;
             });
         }
     }
@@ -255,12 +389,12 @@ impl ShardedChunkStore {
                     chunk_pos: cp,
                     light_data: chunk.light.to_light_data(),
                 });
-                to_commit.push((cp, self.package_chunk(chunk)));
+                to_commit.push((cp, PreparedChunk::lazy(chunk)));
             }
         }
         // Always commit center chunk even if light levels happened to stay unchanged (block state changed)
         if let Some(chunk) = ws.chunks.shift_remove(&center) {
-            to_commit.push((center, self.package_chunk(chunk)));
+            to_commit.push((center, PreparedChunk::lazy(chunk)));
         }
 
         for (cp, prepared) in to_commit {
@@ -294,7 +428,7 @@ impl ShardedChunkStore {
             }
             next.dirty = true;
             init_chunk_light(&mut next);
-            let prepared = self.package_chunk(next);
+            let prepared = PreparedChunk::lazy(next);
             let key = cp.as_long();
             let mut shard = self.shards[Self::shard_idx(key)]
                 .write()
@@ -332,7 +466,7 @@ impl ShardedChunkStore {
         if let Some(ChunkSlot::Ready(cur)) = shard.get(&key) {
             let mut next = (*cur.chunk).clone();
             next.upsert_block_entity(model.to_anvil_nbt());
-            let prepared = self.package_chunk(next);
+            let prepared = PreparedChunk::lazy(next);
             shard.insert(key, ChunkSlot::Ready(prepared));
         }
     }
@@ -429,11 +563,11 @@ impl ShardedChunkStore {
                     chunk_pos: cp,
                     light_data: chunk.light.to_light_data(),
                 });
-                to_commit.push((cp, self.package_chunk(chunk)));
+                to_commit.push((cp, PreparedChunk::lazy(chunk)));
             }
         }
         if let Some(chunk) = ws.chunks.shift_remove(&center) {
-            to_commit.push((center, self.package_chunk(chunk)));
+            to_commit.push((center, PreparedChunk::lazy(chunk)));
         }
 
         for (cp, prepared) in to_commit {
@@ -494,7 +628,7 @@ impl ShardedChunkStore {
                     chunk_pos: cp,
                     light_data: chunk.light.to_light_data(),
                 });
-                let prepared = self.package_chunk(chunk);
+                let prepared = PreparedChunk::lazy(chunk);
                 let key = cp.as_long();
                 let mut shard = self.shards[Self::shard_idx(key)]
                     .write()
@@ -618,7 +752,7 @@ impl ShardedChunkStore {
             if mutated {
                 chunk.dirty = true;
                 let key = cp.as_long();
-                let prepared = self.package_chunk(chunk);
+                let prepared = PreparedChunk::lazy(chunk);
                 let mut shard = self.shards[Self::shard_idx(key)]
                     .write()
                     .expect("chunk shard poisoned");
@@ -692,14 +826,9 @@ impl ShardedChunkStore {
             {
                 let mut clean = cur.chunk.as_ref().clone();
                 clean.dirty = false;
-                let frame = cur.packet_frame.clone();
-                shard.insert(
-                    key,
-                    ChunkSlot::Ready(Arc::new(PreparedChunk {
-                        chunk: Arc::new(clean),
-                        packet_frame: frame,
-                    })),
-                );
+                let mut updated = cur.as_ref().clone();
+                updated.chunk = Arc::new(clean);
+                shard.insert(key, ChunkSlot::Ready(Arc::new(updated)));
             }
         }
         count

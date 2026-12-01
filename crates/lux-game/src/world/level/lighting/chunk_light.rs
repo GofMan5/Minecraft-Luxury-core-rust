@@ -84,18 +84,26 @@ impl ChunkLightData {
                         self.sky[idx] = Some(DataLayer::new(15));
                     }
                     Some(upper) => {
-                        let mut fresh = DataLayer::new(0);
-                        for cz in 0..16 {
-                            for cx in 0..16 {
-                                let uv = upper.get(cx, 0, cz);
-                                if uv != 0 {
-                                    for cy in 0..16 {
-                                        fresh.set(cx, cy, cz, uv);
+                        if let Some(u) = upper.uniform_nibble() {
+                            if val == u {
+                                return;
+                            }
+                            self.sky[idx] = Some(DataLayer::new(u));
+                        } else {
+                            let mut fresh = DataLayer::new(0);
+                            for cz in 0..16 {
+                                for cx in 0..16 {
+                                    let uv = upper.get(cx, 0, cz);
+                                    if uv != 0 {
+                                        for cy in 0..16 {
+                                            fresh.set(cx, cy, cz, uv);
+                                        }
                                     }
                                 }
                             }
+                            fresh.collapse_if_uniform();
+                            self.sky[idx] = Some(fresh);
                         }
-                        self.sky[idx] = Some(fresh);
                     }
                 }
             }
@@ -141,6 +149,15 @@ impl ChunkLightData {
     pub fn set_block_section(&mut self, light_idx: usize, layer: Option<DataLayer>) {
         if let Some(slot) = self.block.get_mut(light_idx) {
             *slot = layer;
+        }
+    }
+
+    pub fn compact_uniform(&mut self) {
+        for layer in self.sky.iter_mut().flatten() {
+            layer.collapse_if_uniform();
+        }
+        for layer in self.block.iter_mut().flatten() {
+            layer.collapse_if_uniform();
         }
     }
 

@@ -180,7 +180,7 @@ fn place_ore_veins(
             if (0..16).contains(&x) && (0..16).contains(&z) && y >= lo && y <= hi {
                 let cur = chunk.get_block_state(x as usize, y, z as usize);
                 if cur == target_st {
-                    chunk.set_block_state(x as usize, y, z as usize, ore_st);
+                    chunk.set_block_state_raw(x as usize, y, z as usize, ore_st);
                 }
             }
             x += rng.next_int_between_inclusive(-1, 1);
@@ -228,7 +228,7 @@ fn place_amethyst_geode(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
                 } else {
                     continue;
                 };
-                chunk.set_block_state(x as usize, y, z as usize, st);
+                chunk.set_block_state_raw(x as usize, y, z as usize, st);
             }
         }
     }
@@ -280,13 +280,13 @@ fn place_surface_trees_and_plants(
                     1 => poppy,
                     _ => short_grass,
                 };
-                chunk.set_block_state(lx, sy + 1, lz, plant);
+                chunk.set_block_state_raw(lx, sy + 1, lz, plant);
             } else if ground == sand && biome == "minecraft:desert" && rng.next_int_bounded(6) == 0
             {
                 let h = rng.next_int_between_inclusive(1, 3);
                 for dy in 1..=h {
                     if is_air(chunk.get_block_state(lx, sy + dy, lz)) {
-                        chunk.set_block_state(lx, sy + dy, lz, cactus);
+                        chunk.set_block_state_raw(lx, sy + dy, lz, cactus);
                     }
                 }
             }
@@ -321,7 +321,7 @@ fn place_simple_tree(
     };
     let h = rng.next_int_between_inclusive(4, 6);
     for dy in 0..h {
-        chunk.set_block_state(lx, base_y + dy, lz, log);
+        chunk.set_block_state_raw(lx, base_y + dy, lz, log);
     }
     for dy in (h - 2)..=(h + 1) {
         let r = if dy >= h { 1i32 } else { 2i32 };
@@ -336,7 +336,7 @@ fn place_simple_tree(
                     && (0..16).contains(&tz)
                     && is_air(chunk.get_block_state(tx as usize, base_y + dy, tz as usize))
                 {
-                    chunk.set_block_state(tx as usize, base_y + dy, tz as usize, leaves);
+                    chunk.set_block_state_raw(tx as usize, base_y + dy, tz as usize, leaves);
                 }
             }
         }

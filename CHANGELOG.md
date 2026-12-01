@@ -10,12 +10,18 @@
 - `luxd` многопоточный `--release`-бенчмарк против Vanilla (`crates/lux-testkit/examples/stress_vs_vanilla.rs`).
 
 ### Changed & Performance
-- **Итоговый прирост производительности и экономии ОЗУ (пост-оптимизационный замер `--release`)**:
-  - `600 AI Mobs (200 тиков)`: **12 потоков** `169.7 → 475.5 TPS` (`2.103 mspt`, **2.80×** прирост и **8.06×** быстрее Vanilla `59.0 TPS / 16.680 mspt`), **1 поток (`Sequential`)** `51.0 → 140.6 TPS` (`7.113 mspt`, **2.76×** прирост и **2.38×** быстрее Vanilla).
-  - `1 080 AI Mobs (9 регионов × 120 мобов)`: **1 поток** `27.6 → 72.8 TPS` (`13.731 mspt`), **8t/4c** `387.7 TPS` (`2.579 mspt`, **5.32×**), **12t/6c** `375.9 TPS` (`2.661 mspt`, **5.16×**).
-  - `16-Bot Noise Worldgen (minecraft:normal)`: `Regional` `30.45 → 15.98 с`, `217.9 → 454.5 чанк/с` (`7 262` чанка против `1 244 / 15.3 с⁻¹` у Vanilla), пик ОЗУ **`1 277.0 → 606.9 МБ`** (-52.5%, в **4.0×** меньше Vanilla `2 429.1 МБ`); `Sequential` `89.6 → 138.1 чанк/с`, пик ОЗУ `448.3 → 239.1 МБ`.
-  - `64-Bot Stampede (flat)`: `Regional` `1 498.0 → 1 378.9 мс` (`p50 823.8 мс`), `5 183.0 → 5 486.1 чанк/с` (`12 435` чанков), ОЗУ `174.2 → 139.5 МБ`; `Sequential` ОЗУ `130.7 → 97.1 МБ`.
-  - `32-Bot Stampede (flat)`: `Regional` ОЗУ `161.9 → 120.0 МБ` (`825.9 мс`, `3 633.9 чанк/с`); `Sequential` ОЗУ `122.0 → 90.0 МБ` (`723.4 мс`, `3 841.0 чанк/с`).
+- **Итоговый прирост производительности и экономии ОЗУ (финальный замер `--release`)**:
+  - `600 AI Mobs (200 тиков)`: **12 потоков** `169.7 → 689.8 TPS` (`1.450 mspt`, **4.06×** ускорение и **12.54×** быстрее Vanilla `55.0 TPS / 18.170 mspt / 821.6 MB`), **1 поток (`Sequential`)** `51.0 → 178.4 TPS` (`5.606 mspt`, **3.50×** ускорение и **3.24×** быстрее Vanilla).
+  - `1 080 AI Mobs (9 регионов × 120 мобов)`: **1 поток** `27.6 → 95.8 TPS` (`10.440 mspt`), **8t/4c** `494.7 TPS` (`2.021 mspt`, **5.16×**), **12t/6c** **`567.9 TPS`** (`1.761 mspt`, **5.93×**).
+  - `16-Bot Noise Worldgen (minecraft:normal)`: `Regional` `30.45 → 14.49 с`, `217.9 → 547.6 чанк/с` (`7 937` чанков против `1 518 / 18.8 с⁻¹` у Vanilla), пик ОЗУ **`1 277.0 → 568.8 МБ`** (-55.5%, в **4.26×** меньше Vanilla `2 425.3 МБ`); `Sequential` `89.6 → 143.5 чанк/с`, пик ОЗУ `448.3 → 243.8 МБ`.
+  - `64-Bot Stampede (flat)`: `Regional` **`64/64`** выживших за `1 394.8 мс` (`p50 839.3 мс`), `5 412.0 чанк/с` (`12 591` чанков), ОЗУ `174.2 → 143.0 МБ`; `Sequential` `1 304.6 мс`, `5 636.3 чанк/с` (`12 364` чанков), ОЗУ `130.7 → 100.0 МБ`.
+  - `32-Bot Stampede (flat)`: `Regional` ОЗУ `161.9 → 122.8 МБ` (`769.8 мс`, `3 824.7 чанк/с`); `Sequential` ОЗУ `122.0 → 92.9 МБ` (`692.8 мс`, `3 932.2 чанк/с`).
+- **Надёжность, устранение гонок и тонкая многопоточность (2-й аудит)**:
+  - `ShardedChunkStore`: дедупликация генерации чанков (`ChunkSlot::Generating(Arc<GeneratingSlot>)` + `GeneratingGuard`), запрет перезаписи `Ready`-чанков после правок и ленивая упаковка/сжатие (`PreparedChunk::lazy` для тиковых правок редстоуна/воды/поршней без синхронной Zlib-компрессии на тик-тредах).
+  - `RegionFileStorage`: LRU-ограничение открытых `.mca` дескрипторов (`MAX_OPEN_REGION_FILES = 64`) и приоритетный поиск в кэше до syscall `is_file()`.
+  - `RegionScheduler` и `ComputePool`: парковка полностью пустых регионов (`idle_ticks >= 20`) с мгновенным пробуждением в `send_to_region`, `std::mem::take` в `RegionInbox::drain_all`, замена polling `sleep(1ms)` в `ComputePool::wait_idle` на `Condvar` + `ActiveGuard`.
+  - `PlayerChunkSender`: ближне-первая сортировка и кэш `scheduled: LongOpenHashSet` для исключения лишних shard-локов на уже генерируемых чанках.
+  - `ChunkLightData` / `carver` / `feature` / `structure`: коллапс однородных `DataLayer` без аллокаций `[u8; 2048]`, ускоренный `set_sky` для однородных верхних секций и `set_block_state_raw` в декораторах/карверах/структурах до финального `recompute_heightmaps()`.
 - **Ускорение физики сущностей и пути ИИ (`lux-game`)**:
   - `block_state_props::StateMeta`: упакован в 8 байт с предвычисленными битовыми флагами (`air`, `can_occlude`, `water`, `lava`) и статической 32-элементной таблицей `&'static [[f64; 6]]` коллизий (`collision_boxes`), полностью убрав строковые сопоставления, парсинг свойств и аллокации `Vec` внутри `Entity::collide_movement`, `has_line_of_sight` и `PathFinder::find_path`.
   - `block_state_props::default_state_by_name`: убрана обязательная аллокация `String` при наличии префикса и добавлен стековый буфер `[u8; 128]`.
@@ -36,6 +42,7 @@
   - Замена `outbound_protocol: RwLock` на `AtomicU8`, объединение `OutMsg::Flush` в `OutMsg::Frame` и дренирование пакетов в батчи до 64 сообщений в `writer_loop` перед системным вызовом `write_all`.
 
 ### Fixed
+- `lux-game::runtime::region`: устранён кик `invalid_player_movement` и гонка перестановки `ClientTickEnd` при кросс-регионном хэндоффе игроков (`HandoffPlayer` отправляется строго до `conn.common().set_region(...)` со сбросом `received_position_this_client_tick`), добавлена немедленная очистка тикетов/сущностей при отключении в полёте и пересылка `RemovePlayer` / `Packet` через `entity_dir.all_players()` без скана мобов.
 - `lux-game::runtime::scheduler` (`set_sprint_mode`) и `MinecraftServer`: устранён busy-loop координатора в многопоточном спринте.
 - `ComputePool::wait_idle()` и `MinecraftServer::save_and_close`: закрыта гонка потери `SavePlayerData` при остановке сервера.
 - `DedicatedServerProperties::level_type`: корректное снятие экранирования `\\:` (`minecraft\:flat` → `minecraft:flat`).

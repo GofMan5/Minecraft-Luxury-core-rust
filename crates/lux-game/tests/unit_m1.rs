@@ -191,7 +191,7 @@ fn sharded_store_and_entity_dir_multithread_safety() {
     assert!(all.windows(2).all(|w| w[0].entity_id < w[1].entity_id));
 
     let pkt = store.get_or_build_sync(ChunkPos::new(0, 0));
-    let raw = pkt.packet_frame.body();
+    let raw = pkt.frame(false).body();
     assert!(!raw.is_empty());
     let flat_pkt = LevelChunk::with_biome_count(0, 0, 41, 67).to_packet();
     assert_eq!(flat_pkt.x, 0);

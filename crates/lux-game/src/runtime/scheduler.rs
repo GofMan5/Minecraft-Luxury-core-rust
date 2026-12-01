@@ -30,6 +30,7 @@ struct SlotEntry {
     coord: RegionCoord,
     inbox: Arc<RegionInbox>,
     world: Option<Box<RegionWorld>>,
+    parked: bool,
 }
 
 struct SchedulerState {
@@ -71,8 +72,9 @@ struct HubRouter {
 impl RegionRouter for HubRouter {
     fn send_to_region(&self, coord: RegionCoord, msg: RegionMsg) {
         if let Some(s) = self.sched.upgrade() {
-            let inbox = ensure_region_inner(&s, coord);
+            let (inbox, idx) = ensure_region_slot(&s, coord);
             inbox.push(msg);
+            unpark_region_slot(&s, idx);
         }
     }
 
@@ -81,10 +83,28 @@ impl RegionRouter for HubRouter {
     }
 }
 
+fn unpark_region_slot(shared: &Arc<SharedScheduler>, idx: usize) {
+    let mut guard = shared.state.lock().expect("scheduler state poisoned");
+    if let Some(slot) = guard.slots.get_mut(idx)
+        && slot.parked
+    {
+        slot.parked = false;
+        guard.due.push(Reverse((Instant::now(), idx)));
+        shared.cv.notify_one();
+    }
+}
+
 fn ensure_region_inner(shared: &Arc<SharedScheduler>, coord: RegionCoord) -> Arc<RegionInbox> {
+    ensure_region_slot(shared, coord).0
+}
+
+fn ensure_region_slot(
+    shared: &Arc<SharedScheduler>,
+    coord: RegionCoord,
+) -> (Arc<RegionInbox>, usize) {
     let mut guard = shared.state.lock().expect("scheduler state poisoned");
     if let Some(&idx) = guard.coords.get(&coord) {
-        return Arc::clone(&guard.slots[idx].inbox);
+        return (Arc::clone(&guard.slots[idx].inbox), idx);
     }
 
     let inbox = Arc::new(RegionInbox::new());
@@ -132,10 +152,11 @@ fn ensure_region_inner(shared: &Arc<SharedScheduler>, coord: RegionCoord) -> Arc
         coord,
         inbox: Arc::clone(&inbox),
         world: Some(world),
+        parked: false,
     });
     guard.due.push(Reverse((Instant::now(), idx)));
     shared.cv.notify_one();
-    inbox
+    (inbox, idx)
 }
 
 /// Multi-core region scheduler managing all spatial `RegionWorld` instances.
@@ -226,6 +247,12 @@ impl RegionScheduler {
                 for idx in entries {
                     guard.due.push(Reverse((now, idx)));
                 }
+                for idx in 0..guard.slots.len() {
+                    if guard.slots[idx].parked {
+                        guard.slots[idx].parked = false;
+                        guard.due.push(Reverse((now, idx)));
+                    }
+                }
             }
             self.shared.cv.notify_all();
         }
@@ -283,8 +310,9 @@ impl RegionScheduler {
     }
 
     pub fn send_to_region(&self, coord: RegionCoord, msg: RegionMsg) {
-        let inbox = ensure_region_inner(&self.shared, coord);
+        let (inbox, idx) = ensure_region_slot(&self.shared, coord);
         inbox.push(msg);
+        unpark_region_slot(&self.shared, idx);
     }
 
     /// Runs one tick across all regions synchronously on the caller's thread (`ThreadingMode::Sequential`
@@ -416,9 +444,15 @@ fn tick_worker_loop(shared: &SharedScheduler) {
         };
 
         let mut guard = shared.state.lock().expect("scheduler state poisoned");
-        let _coord = guard.slots[idx].coord;
+        let idle_for_park = !shared.sprint_mode.load(Ordering::Acquire)
+            && world.idle_ticks >= 20
+            && guard.slots[idx].inbox.is_empty();
         guard.slots[idx].world = Some(world);
-        guard.due.push(Reverse((next_deadline, idx)));
-        shared.cv.notify_one();
+        if idle_for_park {
+            guard.slots[idx].parked = true;
+        } else {
+            guard.due.push(Reverse((next_deadline, idx)));
+            shared.cv.notify_one();
+        }
     }
 }

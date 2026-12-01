@@ -11,6 +11,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 struct PoolShared {
     queue: Mutex<VecDeque<Job>>,
     cv: Condvar,
+    idle_cv: Condvar,
     shutdown: AtomicBool,
     completed_jobs: AtomicU64,
     active_workers: AtomicUsize,
@@ -29,6 +30,7 @@ impl ComputePool {
         let shared = Arc::new(PoolShared {
             queue: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
+            idle_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             completed_jobs: AtomicU64::new(0),
             active_workers: AtomicUsize::new(0),
@@ -72,20 +74,14 @@ impl ComputePool {
         self.shared.active_workers.load(Ordering::Relaxed)
     }
 
-    /// Blocks until every previously spawned job finishes executing.
+    /// Blocks cleanly until every previously spawned job finishes executing.
     pub fn wait_idle(&self) {
         if self.num_workers == 0 {
             return;
         }
-        loop {
-            let busy = {
-                let q = self.shared.queue.lock().expect("compute queue poisoned");
-                !q.is_empty() || self.shared.active_workers.load(Ordering::Acquire) > 0
-            };
-            if !busy {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        let mut q = self.shared.queue.lock().expect("compute queue poisoned");
+        while !q.is_empty() || self.shared.active_workers.load(Ordering::Acquire) > 0 {
+            q = self.shared.idle_cv.wait(q).expect("compute queue poisoned");
         }
     }
 
@@ -154,6 +150,18 @@ impl Drop for ComputePool {
     }
 }
 
+struct ActiveGuard<'a>(&'a PoolShared);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        let q = self.0.queue.lock().expect("compute queue poisoned");
+        let prev = self.0.active_workers.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && q.is_empty() {
+            self.0.idle_cv.notify_all();
+        }
+    }
+}
+
 fn worker_loop(shared: &PoolShared) {
     loop {
         let job = {
@@ -164,12 +172,15 @@ fn worker_loop(shared: &PoolShared) {
                 }
                 q = shared.cv.wait(q).expect("compute queue poisoned");
             }
-            q.pop_front()
+            let next = q.pop_front();
+            if next.is_some() {
+                shared.active_workers.fetch_add(1, Ordering::AcqRel);
+            }
+            next
         };
         if let Some(job) = job {
-            shared.active_workers.fetch_add(1, Ordering::Relaxed);
+            let _guard = ActiveGuard(shared);
             job();
-            shared.active_workers.fetch_sub(1, Ordering::Relaxed);
             shared.completed_jobs.fetch_add(1, Ordering::Relaxed);
         }
     }

@@ -90,6 +90,25 @@ impl DataLayer {
         buf[pos] = (buf[pos] & mask) | (v << (4 * nibble));
     }
 
+    #[inline]
+    pub fn uniform_nibble(&self) -> Option<u8> {
+        if self.data.is_none() {
+            Some(self.default_value)
+        } else {
+            None
+        }
+    }
+
+    pub fn collapse_if_uniform(&mut self) {
+        if let Some(buf) = &self.data {
+            let first = buf[0];
+            if (first & 0x0F) == (first >> 4) && buf.iter().all(|&b| b == first) {
+                self.default_value = first & 0x0F;
+                self.data = None;
+            }
+        }
+    }
+
     pub fn fill(&mut self, value: u8) {
         self.default_value = value & 0x0F;
         self.data = None;

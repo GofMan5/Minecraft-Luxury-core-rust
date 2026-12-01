@@ -9,7 +9,6 @@ use lux_protocol::packets::play::LevelChunkWithLight;
 use lux_protocol::types::{BlockEntityInfo, ChunkData, HeightmapType};
 
 use super::level_chunk_section::{LevelChunkSection, is_air_state};
-use crate::world::level::block_state_props::default_state_by_name;
 use crate::world::level::levelgen::heightmap::Heightmap;
 use crate::world::level::lighting::chunk_light::ChunkLightData;
 
@@ -82,7 +81,7 @@ impl LevelChunk {
     pub fn get_block_state(&self, x: usize, y: i32, z: usize) -> u16 {
         let rel_y = y - self.min_y;
         if rel_y < 0 || rel_y >= self.height {
-            return default_state_by_name("minecraft:air").unwrap_or(0);
+            return 0;
         }
         let sec_idx = (rel_y >> 4) as usize;
         let local_y = (rel_y & 15) as u32;

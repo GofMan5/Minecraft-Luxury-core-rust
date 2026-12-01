@@ -248,6 +248,7 @@ pub fn init_chunk_light(chunk: &mut LevelChunk) {
     }
 
     chunk.light.is_light_on = true;
+    chunk.light.compact_uniform();
 }
 
 /// Multi-chunk workspace allowing light BFS to traverse chunk and region borders lock-free using
@@ -508,6 +509,9 @@ impl MultiChunkLightWorkspace {
         let mut modified = Vec::new();
         for (&p, &is_dirty) in &self.dirty {
             if is_dirty {
+                if let Some(c) = self.chunks.get_mut(&p) {
+                    c.light.compact_uniform();
+                }
                 modified.push(p);
             }
         }

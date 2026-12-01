@@ -235,7 +235,7 @@ fn build_village_cottage(chunk: &mut LevelChunk) {
     let y0 = find_chunk_center_y(chunk, 8, 8).unwrap_or(64);
     for x in 4..=11 {
         for z in 4..=11 {
-            chunk.set_block_state(x, y0, z, cobble);
+            chunk.set_block_state_raw(x, y0, z, cobble);
             let wall = x == 4 || x == 11 || z == 4 || z == 11;
             for dy in 1..=4 {
                 if wall {
@@ -244,13 +244,13 @@ fn build_village_cottage(chunk: &mut LevelChunk) {
                     } else {
                         planks
                     };
-                    chunk.set_block_state(x, y0 + dy, z, st);
+                    chunk.set_block_state_raw(x, y0 + dy, z, st);
                 }
             }
-            chunk.set_block_state(x, y0 + 5, z, planks);
+            chunk.set_block_state_raw(x, y0 + 5, z, planks);
         }
     }
-    chunk.set_block_state(6, y0 + 1, 6, chest);
+    chunk.set_block_state_raw(6, y0 + 1, 6, chest);
     attach_loot_chest(
         chunk,
         6,
@@ -258,7 +258,7 @@ fn build_village_cottage(chunk: &mut LevelChunk) {
         6,
         "minecraft:chests/village/village_plains_house",
     );
-    chunk.set_block_state(3, y0 + 1, 8, bell);
+    chunk.set_block_state_raw(3, y0 + 1, 8, bell);
 }
 
 fn build_watchtower(chunk: &mut LevelChunk) {
@@ -270,12 +270,17 @@ fn build_watchtower(chunk: &mut LevelChunk) {
         for x in 5..=10 {
             for z in 5..=10 {
                 if x == 5 || x == 10 || z == 5 || z == 10 || dy == 0 || dy == 10 {
-                    chunk.set_block_state(x, y0 + dy, z, if dy < 4 { cobble } else { dark_oak });
+                    chunk.set_block_state_raw(
+                        x,
+                        y0 + dy,
+                        z,
+                        if dy < 4 { cobble } else { dark_oak },
+                    );
                 }
             }
         }
     }
-    chunk.set_block_state(7, y0 + 1, 7, chest);
+    chunk.set_block_state_raw(7, y0 + 1, 7, chest);
     attach_loot_chest(chunk, 7, y0 + 1, 7, "minecraft:chests/pillager_outpost");
 }
 
@@ -285,12 +290,12 @@ fn build_ruined_portal(chunk: &mut LevelChunk) {
     let netherrack = default_state_by_name("minecraft:netherrack").unwrap_or(1);
     let y0 = find_chunk_center_y(chunk, 8, 8).unwrap_or(64);
     for x in 6..=9 {
-        chunk.set_block_state(x, y0, 7, netherrack);
-        chunk.set_block_state(x, y0 + 1, 8, obsidian);
+        chunk.set_block_state_raw(x, y0, 7, netherrack);
+        chunk.set_block_state_raw(x, y0 + 1, 8, obsidian);
     }
     for dy in 2..=5 {
-        chunk.set_block_state(6, y0 + dy, 8, if dy == 4 { crying } else { obsidian });
-        chunk.set_block_state(9, y0 + dy, 8, obsidian);
+        chunk.set_block_state_raw(6, y0 + dy, 8, if dy == 4 { crying } else { obsidian });
+        chunk.set_block_state_raw(9, y0 + dy, 8, obsidian);
     }
 }
 
@@ -298,9 +303,9 @@ fn build_nether_bridge(chunk: &mut LevelChunk) {
     let brick = default_state_by_name("minecraft:nether_bricks").unwrap_or(1);
     for x in 5..=10 {
         for z in 0..16 {
-            chunk.set_block_state(x, 60, z, brick);
+            chunk.set_block_state_raw(x, 60, z, brick);
             if x == 5 || x == 10 {
-                chunk.set_block_state(x, 61, z, brick);
+                chunk.set_block_state_raw(x, 61, z, brick);
             }
         }
     }
@@ -314,11 +319,16 @@ fn build_end_tower(chunk: &mut LevelChunk) {
     for dy in 0..=12 {
         for x in 6..=9 {
             for z in 6..=9 {
-                chunk.set_block_state(x, y0 + dy, z, if dy % 3 == 0 { end_bricks } else { purpur });
+                chunk.set_block_state_raw(
+                    x,
+                    y0 + dy,
+                    z,
+                    if dy % 3 == 0 { end_bricks } else { purpur },
+                );
             }
         }
     }
-    chunk.set_block_state(7, y0 + 13, 7, chest);
+    chunk.set_block_state_raw(7, y0 + 13, 7, chest);
     attach_loot_chest(chunk, 7, y0 + 13, 7, "minecraft:chests/end_city_treasure");
 }
 

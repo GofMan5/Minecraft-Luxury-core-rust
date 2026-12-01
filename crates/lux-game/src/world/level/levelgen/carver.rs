@@ -2,6 +2,8 @@
 //!
 //! Tunnel caves and canyon/ravine carvers with aquifer water-protection and deep-lava (`y <= -54`).
 
+use std::sync::OnceLock;
+
 use lux_jcompat::mth;
 use lux_jcompat::random::{LegacyRandomSource, RandomSource};
 use lux_worldgen::DimensionKind;
@@ -9,14 +11,24 @@ use lux_worldgen::DimensionKind;
 use crate::world::level::block_state_props::default_state_by_name;
 use crate::world::level::chunk::level_chunk::LevelChunk;
 
+#[inline]
+fn carver_states() -> [u16; 4] {
+    static CARVER_STATES: OnceLock<[u16; 4]> = OnceLock::new();
+    *CARVER_STATES.get_or_init(|| {
+        [
+            default_state_by_name("minecraft:cave_air").unwrap_or(0),
+            default_state_by_name("minecraft:water").unwrap_or(0),
+            default_state_by_name("minecraft:lava").unwrap_or(0),
+            default_state_by_name("minecraft:bedrock").unwrap_or(0),
+        ]
+    })
+}
+
 pub fn carve_chunk(seed: i64, dim: DimensionKind, chunk: &mut LevelChunk) {
     if dim == DimensionKind::End {
         return;
     }
-    let air = default_state_by_name("minecraft:cave_air").unwrap_or(0);
-    let water = default_state_by_name("minecraft:water").unwrap_or(0);
-    let lava = default_state_by_name("minecraft:lava").unwrap_or(0);
-    let bedrock = default_state_by_name("minecraft:bedrock").unwrap_or(0);
+    let [air, water, lava, bedrock] = carver_states();
 
     let cx = chunk.x;
     let cz = chunk.z;
@@ -160,7 +172,7 @@ fn carve_ellipsoid(
                     continue;
                 }
                 let fill = if wy <= -54 { lava } else { air };
-                chunk.set_block_state(lx as usize, wy, lz as usize, fill);
+                chunk.set_block_state_raw(lx as usize, wy, lz as usize, fill);
             }
         }
     }

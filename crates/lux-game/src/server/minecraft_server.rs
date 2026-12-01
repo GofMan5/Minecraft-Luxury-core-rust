@@ -983,7 +983,7 @@ impl CommandRuntime for RuntimeBridge {
             for dz in -1..=1 {
                 let pc = store
                     .get_or_build_sync(ChunkPos::new(center_chunk.x + dx, center_chunk.z + dz));
-                self.send_packet_to_uuid(target_uuid, pc.packet_frame.clone());
+                self.send_packet_to_uuid(target_uuid, pc.frame(store.precompress_chunks()).clone());
             }
         }
         if let Ok(f) = PreparedFrame::new(&play::GameEvent {
