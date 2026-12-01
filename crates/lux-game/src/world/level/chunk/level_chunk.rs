@@ -89,6 +89,22 @@ impl LevelChunk {
         self.sections[sec_idx].get_block_state(x as u32, local_y, z as u32)
     }
 
+    /// Bulk worldgen setter that skips per-block heightmap scans (caller invokes `recompute_heightmaps`).
+    #[inline]
+    pub fn set_block_state_raw(&mut self, x: usize, y: i32, z: usize, state: u16) -> u16 {
+        let rel_y = y - self.min_y;
+        if rel_y < 0 || rel_y >= self.height {
+            return 0;
+        }
+        let sec_idx = (rel_y >> 4) as usize;
+        let local_y = (rel_y & 15) as u32;
+        let old = self.sections[sec_idx].set_block_state(x as u32, local_y, z as u32, state);
+        if old != state {
+            self.dirty = true;
+        }
+        old
+    }
+
     pub fn set_block_state(&mut self, x: usize, y: i32, z: usize, state: u16) -> u16 {
         let rel_y = y - self.min_y;
         if rel_y < 0 || rel_y >= self.height {

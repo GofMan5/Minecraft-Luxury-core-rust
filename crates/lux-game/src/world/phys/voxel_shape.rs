@@ -83,9 +83,16 @@ impl VoxelShape {
         })
     }
 
-    /// `Shapes#collide`: clamps `desired` displacement of `mover` along `axis` against all AABBs at `pos`.
-    pub fn collide_axis(&self, axis: Axis, pos: BlockPos, mover: &AABB, mut desired: f64) -> f64 {
-        if desired.abs() < 1.0E-7 || self.boxes.is_empty() {
+    /// `Shapes#collide`: clamps `desired` displacement of `mover` along `axis` against `boxes` at `pos`.
+    #[inline]
+    pub fn collide_boxes_axis(
+        boxes: &[[f64; 6]],
+        axis: Axis,
+        pos: BlockPos,
+        mover: &AABB,
+        mut desired: f64,
+    ) -> f64 {
+        if desired.abs() < 1.0E-7 || boxes.is_empty() {
             return desired;
         }
         let ox = f64::from(pos.x);
@@ -93,7 +100,7 @@ impl VoxelShape {
         let oz = f64::from(pos.z);
         const COLLIDE_EPS: f64 = 1.0E-7;
 
-        for b in &self.boxes {
+        for b in boxes {
             let bmin = [ox + b[0], oy + b[1], oz + b[2]];
             let bmax = [ox + b[3], oy + b[4], oz + b[5]];
             match axis {
@@ -141,14 +148,19 @@ impl VoxelShape {
         desired
     }
 
-    /// Ray-vs-shape intersection returning `(t, hit_pos, face, inside)` if `[from -> to]` hits.
-    pub fn clip(
-        &self,
+    /// `Shapes#collide`: clamps `desired` displacement of `mover` along `axis` against all AABBs at `pos`.
+    pub fn collide_axis(&self, axis: Axis, pos: BlockPos, mover: &AABB, desired: f64) -> f64 {
+        Self::collide_boxes_axis(&self.boxes, axis, pos, mover, desired)
+    }
+
+    /// Ray-vs-box-slice intersection returning `(t, hit_pos, face, inside)` if `[from -> to]` hits.
+    pub fn clip_boxes(
+        boxes: &[[f64; 6]],
         pos: BlockPos,
         from: Vec3,
         to: Vec3,
     ) -> Option<(f64, Vec3, Direction, bool)> {
-        if self.boxes.is_empty() {
+        if boxes.is_empty() {
             return None;
         }
         let ox = f64::from(pos.x);
@@ -159,7 +171,7 @@ impl VoxelShape {
         let dz = to.z - from.z;
 
         let mut best: Option<(f64, Vec3, Direction, bool)> = None;
-        for b in &self.boxes {
+        for b in boxes {
             let aabb = AABB::new(
                 ox + b[0],
                 oy + b[1],
@@ -206,6 +218,16 @@ impl VoxelShape {
         }
         best
     }
+
+    /// Ray-vs-shape intersection returning `(t, hit_pos, face, inside)` if `[from -> to]` hits.
+    pub fn clip(
+        &self,
+        pos: BlockPos,
+        from: Vec3,
+        to: Vec3,
+    ) -> Option<(f64, Vec3, Direction, bool)> {
+        Self::clip_boxes(&self.boxes, pos, from, to)
+    }
 }
 
 fn classify_hit_face(aabb: &AABB, hit: &Vec3) -> Direction {
@@ -225,9 +247,8 @@ fn classify_hit_face(aabb: &AABB, hit: &Vec3) -> Direction {
     }
 }
 
-/// 3D DDA raycast (`BlockGetter#clip`) returning the first non-empty shape hit.
-pub fn raycast_blocks(
-    shape_at: impl Fn(BlockPos) -> VoxelShape,
+fn dda_raycast(
+    mut clip_at: impl FnMut(BlockPos) -> Option<(f64, Vec3, Direction, bool)>,
     from: Vec3,
     to: Vec3,
 ) -> Option<(BlockPos, Direction, Vec3, bool)> {
@@ -236,9 +257,7 @@ pub fn raycast_blocks(
     let dz = to.z - from.z;
     if (dx * dx + dy * dy + dz * dz) < 1.0E-12 {
         let p = BlockPos::new(mth::floor(from.x), mth::floor(from.y), mth::floor(from.z));
-        return shape_at(p)
-            .clip(p, from, to)
-            .map(|(_, hp, dir, inside)| (p, dir, hp, inside));
+        return clip_at(p).map(|(_, hp, dir, inside)| (p, dir, hp, inside));
     }
 
     let steps = 200;
@@ -250,7 +269,7 @@ pub fn raycast_blocks(
     let end_z = mth::floor(to.z);
 
     let first_pos = BlockPos::new(cx, cy, cz);
-    if let Some((_, hp, dir, inside)) = shape_at(first_pos).clip(first_pos, from, to) {
+    if let Some((_, hp, dir, inside)) = clip_at(first_pos) {
         return Some((first_pos, dir, hp, inside));
     }
 
@@ -331,9 +350,31 @@ pub fn raycast_blocks(
             t_max_z += t_delta_z;
         }
         let pos = BlockPos::new(cx, cy, cz);
-        if let Some((_, hp, dir, inside)) = shape_at(pos).clip(pos, from, to) {
+        if let Some((_, hp, dir, inside)) = clip_at(pos) {
             return Some((pos, dir, hp, inside));
         }
     }
     None
+}
+
+/// 3D DDA raycast (`BlockGetter#clip`) returning the first non-empty shape hit.
+pub fn raycast_blocks(
+    shape_at: impl Fn(BlockPos) -> VoxelShape,
+    from: Vec3,
+    to: Vec3,
+) -> Option<(BlockPos, Direction, Vec3, bool)> {
+    dda_raycast(|p| shape_at(p).clip(p, from, to), from, to)
+}
+
+/// Zero-allocation 3D DDA raycast against static collision box slices.
+pub fn raycast_boxes(
+    mut boxes_at: impl FnMut(BlockPos) -> &'static [[f64; 6]],
+    from: Vec3,
+    to: Vec3,
+) -> Option<(BlockPos, Direction, Vec3, bool)> {
+    dda_raycast(
+        |p| VoxelShape::clip_boxes(boxes_at(p), p, from, to),
+        from,
+        to,
+    )
 }

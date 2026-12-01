@@ -45,34 +45,44 @@ impl ViewerTracker {
         let v_pos = viewer.position();
         let viewer_spectator = viewer.game_mode == GameType::Spectator;
 
-        let candidates = dir.query_range_sorted(self_id, v_pos.x, v_pos.z, range_sq);
+        let candidates = dir.query_range_sorted_arc(self_id, v_pos.x, v_pos.z, range_sq);
 
-        let mut visible_now: Vec<i32> = Vec::with_capacity(candidates.len());
-        for snap in &candidates {
+        let mut visible_snaps = Vec::with_capacity(candidates.len());
+        for snap in candidates {
             let broadcast = viewer_spectator || snap.game_mode != GameType::Spectator;
-            if !broadcast {
+            if !broadcast || !viewer.chunk_sender.has_sent_chunk(snap.chunk) {
                 continue;
             }
-            if !viewer.chunk_sender.has_sent_chunk(snap.chunk) {
-                continue;
-            }
-            visible_now.push(snap.entity_id);
+            visible_snaps.push(snap);
         }
 
-        // Remove entities that left visibility or disconnected
-        let current_ids: Vec<i32> = self.seen_entities.iter().map(|(&id, _)| id).collect();
-        for id in current_ids {
-            if !visible_now.contains(&id) {
+        // Remove entities that left visibility or disconnected (binary search on sorted IDs)
+        let mut to_remove = Vec::new();
+        for (&id, _) in self.seen_entities.iter() {
+            if visible_snaps
+                .binary_search_by_key(&id, |s| s.entity_id)
+                .is_err()
+            {
+                to_remove.push(id);
+            }
+        }
+        if !to_remove.is_empty() {
+            let mut pkt_ids = Vec::with_capacity(to_remove.len());
+            for id in to_remove {
                 self.seen_entities.remove(&id);
-                ServerEntity::send_remove(&viewer.conn, id);
+                pkt_ids.push(lux_protocol::codec::VarInt(id));
+            }
+            if let Ok(f) = lux_protocol::frame::PreparedFrame::new(
+                &lux_protocol::packets::play::RemoveEntities {
+                    entity_ids: pkt_ids,
+                },
+            ) {
+                viewer.conn.send(f);
             }
         }
 
         // Pair new entities or send movement/data updates
-        for snap in &candidates {
-            if !visible_now.contains(&snap.entity_id) {
-                continue;
-            }
+        for snap in &visible_snaps {
             if let Some(tracked) = self.seen_entities.get_mut(&snap.entity_id) {
                 tracked.send_changes(&viewer.conn, snap);
             } else {
@@ -84,10 +94,22 @@ impl ViewerTracker {
     }
 
     pub fn clear_all(&mut self, conn: &ConnRef) {
-        let ids: Vec<i32> = self.seen_entities.iter().map(|(&id, _)| id).collect();
+        if self.seen_entities.is_empty() {
+            return;
+        }
+        let ids: Vec<lux_protocol::codec::VarInt> = self
+            .seen_entities
+            .keys()
+            .copied()
+            .map(lux_protocol::codec::VarInt)
+            .collect();
         self.seen_entities.clear();
-        for id in ids {
-            ServerEntity::send_remove(conn, id);
+        if let Ok(f) =
+            lux_protocol::frame::PreparedFrame::new(&lux_protocol::packets::play::RemoveEntities {
+                entity_ids: ids,
+            })
+        {
+            conn.send(f);
         }
     }
 }

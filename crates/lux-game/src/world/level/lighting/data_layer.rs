@@ -1,13 +1,34 @@
 //! port: net.minecraft.world.level.chunk.DataLayer @26.3
 
+use std::sync::OnceLock;
+
 use bytes::Bytes;
 
 /// 4-bit-per-block light nibble array for one 16x16x16 section (`2048` bytes when materialized).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataLayer {
-    data: Option<Vec<u8>>,
+    data: Option<Box<[u8; Self::SIZE]>>,
     default_value: u8,
 }
+
+static UNIFORM_BYTES: [OnceLock<Bytes>; 16] = [
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+];
 
 impl Default for DataLayer {
     fn default() -> Self {
@@ -26,11 +47,13 @@ impl DataLayer {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != Self::SIZE {
-            return None;
+        let arr: &[u8; Self::SIZE] = bytes.try_into().ok()?;
+        let first = arr[0];
+        if (first & 0x0F) == (first >> 4) && arr.iter().all(|&b| b == first) {
+            return Some(Self::new(first & 0x0F));
         }
         Some(Self {
-            data: Some(bytes.to_vec()),
+            data: Some(Box::new(*arr)),
             default_value: 0,
         })
     }
@@ -79,21 +102,26 @@ impl DataLayer {
         }
     }
 
-    pub fn ensure_data(&mut self) -> &mut Vec<u8> {
+    pub fn ensure_data(&mut self) -> &mut [u8; Self::SIZE] {
         if self.data.is_none() {
             let fill = self.default_value | (self.default_value << 4);
-            self.data = Some(vec![fill; Self::SIZE]);
+            self.data = Some(Box::new([fill; Self::SIZE]));
         }
-        self.data.as_mut().expect("data initialized")
+        self.data.as_deref_mut().expect("data initialized")
     }
 
     pub fn to_bytes(&self) -> Bytes {
         match &self.data {
             None => {
-                let fill = self.default_value | (self.default_value << 4);
-                Bytes::from(vec![fill; Self::SIZE])
+                let dv = self.default_value & 0x0F;
+                UNIFORM_BYTES[usize::from(dv)]
+                    .get_or_init(|| {
+                        let fill = dv | (dv << 4);
+                        Bytes::from(vec![fill; Self::SIZE])
+                    })
+                    .clone()
             }
-            Some(buf) => Bytes::copy_from_slice(buf),
+            Some(buf) => Bytes::copy_from_slice(&buf[..]),
         }
     }
 }

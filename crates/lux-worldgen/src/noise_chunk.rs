@@ -62,6 +62,15 @@ pub enum BlockMaterialRole {
     EndStone,
 }
 
+pub struct ChunkBaseCols {
+    pub min_y: i32,
+    pub height: usize,
+    /// `[lx * 16 * height + lz * height + (y - min_y)]`
+    pub blocks: Vec<BlockMaterialRole>,
+    /// 4x4 biome columns `[qx * 4 + qz]`.
+    pub biome_cols: [&'static str; 16],
+}
+
 pub struct ChunkBaseGrid {
     pub min_y: i32,
     pub height: usize,
@@ -94,6 +103,23 @@ impl NoiseWorldGenerator {
     }
 
     pub fn generate_chunk_base(&self, chunk_x: i32, chunk_z: i32) -> ChunkBaseGrid {
+        let cols = self.generate_chunk_base_cols(chunk_x, chunk_z);
+        let q_h = cols.height / 4;
+        let mut biomes = Vec::with_capacity(16 * q_h);
+        for bname in cols.biome_cols {
+            for _ in 0..q_h {
+                biomes.push(bname);
+            }
+        }
+        ChunkBaseGrid {
+            min_y: cols.min_y,
+            height: cols.height,
+            blocks: cols.blocks,
+            biomes,
+        }
+    }
+
+    pub fn generate_chunk_base_cols(&self, chunk_x: i32, chunk_z: i32) -> ChunkBaseCols {
         let min_y = self.settings.min_y;
         let height = self.settings.height as usize;
         let cw = self.settings.cell_width;
@@ -120,18 +146,14 @@ impl NoiseWorldGenerator {
             }
         }
 
-        // 2. Sample 4x4 biome grid
-        let q_h = height / 4;
-        let mut biomes = vec!["minecraft:plains"; 4 * 4 * q_h];
+        // 2. Sample 4x4 biome columns cleanly on stack (no 1536-entry Vec allocation)
+        let mut biome_cols = ["minecraft:plains"; 16];
         for qx in 0..4 {
             for qz in 0..4 {
                 let bqx = chunk_x * 4 + qx as i32;
                 let bqz = chunk_z * 4 + qz as i32;
                 let pt = ClimatePoint::sample(&self.router, bqx, 16, bqz);
-                let bname = pick_biome(self.dim, pt, bqx * 4, bqz * 4);
-                for qy in 0..q_h {
-                    biomes[(qx * 4 + qz) * q_h + qy] = bname;
-                }
+                biome_cols[qx * 4 + qz] = pick_biome(self.dim, pt, bqx * 4, bqz * 4);
             }
         }
 
@@ -143,7 +165,7 @@ impl NoiseWorldGenerator {
             for lz in 0..16 {
                 let cz = lz / cw;
                 let fz = (lz % cw) as f64 / (cw as f64);
-                let biome = biomes[(lx / 4 * 4 + lz / 4) * q_h];
+                let biome = biome_cols[(lx / 4) * 4 + (lz / 4)];
                 let col_base = (lx * 16 + lz) * height;
 
                 for iy in 0..height {
@@ -259,11 +281,11 @@ impl NoiseWorldGenerator {
             }
         }
 
-        ChunkBaseGrid {
+        ChunkBaseCols {
             min_y,
             height,
             blocks,
-            biomes,
+            biome_cols,
         }
     }
 }

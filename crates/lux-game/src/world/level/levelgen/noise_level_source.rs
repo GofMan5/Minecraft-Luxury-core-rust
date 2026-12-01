@@ -3,6 +3,8 @@
 //! Full parallel chunk generator bridging `lux-worldgen` (`NoiseWorldGenerator`) with `lux-game`
 //! carvers, features, structures, and `LevelChunk`.
 
+use std::sync::OnceLock;
+
 use indexmap::IndexMap;
 use lux_worldgen::{BlockMaterialRole, DimensionKind, NoiseWorldGenerator};
 
@@ -11,6 +13,30 @@ use crate::world::level::chunk::level_chunk::LevelChunk;
 use crate::world::level::levelgen::carver::carve_chunk;
 use crate::world::level::levelgen::feature::decorate_chunk;
 use crate::world::level::levelgen::structure::place_structures_in_chunk;
+
+static ROLE_STATES: OnceLock<[u16; 14]> = OnceLock::new();
+
+#[inline]
+fn role_states() -> &'static [u16; 14] {
+    ROLE_STATES.get_or_init(|| {
+        [
+            default_state_by_name("minecraft:air").unwrap_or(0),
+            default_state_by_name("minecraft:bedrock").unwrap_or(0),
+            default_state_by_name("minecraft:stone").unwrap_or(0),
+            default_state_by_name("minecraft:deepslate").unwrap_or(0),
+            default_state_by_name("minecraft:water").unwrap_or(0),
+            default_state_by_name("minecraft:lava").unwrap_or(0),
+            default_state_by_name("minecraft:grass_block").unwrap_or(0),
+            default_state_by_name("minecraft:dirt").unwrap_or(0),
+            default_state_by_name("minecraft:sand").unwrap_or(0),
+            default_state_by_name("minecraft:sandstone").unwrap_or(0),
+            default_state_by_name("minecraft:snow_block").unwrap_or(0),
+            default_state_by_name("minecraft:netherrack").unwrap_or(0),
+            default_state_by_name("minecraft:soul_sand").unwrap_or(0),
+            default_state_by_name("minecraft:end_stone").unwrap_or(0),
+        ]
+    })
+}
 
 pub struct NoiseLevelSource {
     pub noise_gen: NoiseWorldGenerator,
@@ -28,42 +54,18 @@ impl NoiseLevelSource {
     }
 
     pub fn build_terrain(&self, chunk: &mut LevelChunk, biome_map: &IndexMap<String, i32>) {
-        let base = self.noise_gen.generate_chunk_base(chunk.x, chunk.z);
-        let state_of = |role: BlockMaterialRole| -> u16 {
-            let name = match role {
-                BlockMaterialRole::Air => "minecraft:air",
-                BlockMaterialRole::Bedrock => "minecraft:bedrock",
-                BlockMaterialRole::Stone => "minecraft:stone",
-                BlockMaterialRole::Deepslate => "minecraft:deepslate",
-                BlockMaterialRole::Water => "minecraft:water",
-                BlockMaterialRole::Lava => "minecraft:lava",
-                BlockMaterialRole::GrassBlock => "minecraft:grass_block",
-                BlockMaterialRole::Dirt => "minecraft:dirt",
-                BlockMaterialRole::Sand => "minecraft:sand",
-                BlockMaterialRole::Sandstone => "minecraft:sandstone",
-                BlockMaterialRole::SnowBlock => "minecraft:snow_block",
-                BlockMaterialRole::Netherrack => "minecraft:netherrack",
-                BlockMaterialRole::SoulSand => "minecraft:soul_sand",
-                BlockMaterialRole::EndStone => "minecraft:end_stone",
-            };
-            default_state_by_name(name).unwrap_or(0)
-        };
+        let base = self.noise_gen.generate_chunk_base_cols(chunk.x, chunk.z);
+        let states = role_states();
 
-        let sec_count = chunk.sections.len();
-        let q_h = base.height / 4;
-        for qx in 0..4usize {
-            for qz in 0..4usize {
-                let bname = base.biomes[(qx * 4 + qz) * q_h];
-                let bid = biome_map
-                    .get(bname)
-                    .copied()
-                    .unwrap_or(self.default_biome_id);
-                for sec_idx in 0..sec_count {
-                    for qy in 0..4u32 {
-                        chunk.sections[sec_idx].set_biome(qx as u32, qy, qz as u32, bid);
-                    }
-                }
-            }
+        let mut biome_ids = [self.default_biome_id; 16];
+        for (idx, &bname) in base.biome_cols.iter().enumerate() {
+            biome_ids[idx] = biome_map
+                .get(bname)
+                .copied()
+                .unwrap_or(self.default_biome_id);
+        }
+        for sec in &mut chunk.sections {
+            sec.fill_biomes_2d(&biome_ids, self.biome_count);
         }
 
         let max_iy = base.height.min(chunk.height as usize);
@@ -77,13 +79,13 @@ impl NoiseLevelSource {
                     }
                     let role = base.blocks[col_base + iy];
                     if role != BlockMaterialRole::Air {
-                        chunk.set_block_state(lx, wy, lz, state_of(role));
+                        chunk.set_block_state_raw(lx, wy, lz, states[role as usize]);
                     }
                 }
             }
         }
 
-        let primary_biome = base.biomes.first().copied().unwrap_or("minecraft:plains");
+        let primary_biome = base.biome_cols[0];
         carve_chunk(self.noise_gen.seed, self.noise_gen.dim, chunk);
         decorate_chunk(
             self.noise_gen.seed,

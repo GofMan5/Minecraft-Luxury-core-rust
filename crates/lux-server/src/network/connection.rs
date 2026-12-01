@@ -1,7 +1,7 @@
 //! port: net.minecraft.network.Connection @26.3
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -36,8 +36,34 @@ use crate::network::server_status_packet_listener_impl::StatusHandler;
 pub const MAX_OUTBOUND_BYTES: usize = 64 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[inline]
+fn proto_to_u8(p: ConnectionProtocol) -> u8 {
+    match p {
+        ConnectionProtocol::Handshaking => 0,
+        ConnectionProtocol::Status => 1,
+        ConnectionProtocol::Login => 2,
+        ConnectionProtocol::Configuration => 3,
+        ConnectionProtocol::Play => 4,
+    }
+}
+
+#[inline]
+fn proto_from_u8(v: u8) -> ConnectionProtocol {
+    match v {
+        1 => ConnectionProtocol::Status,
+        2 => ConnectionProtocol::Login,
+        3 => ConnectionProtocol::Configuration,
+        4 => ConnectionProtocol::Play,
+        _ => ConnectionProtocol::Handshaking,
+    }
+}
+
 pub enum OutMsg {
-    Frame(PreparedFrame, usize),
+    Frame {
+        frame: PreparedFrame,
+        approx_len: usize,
+        flush: bool,
+    },
     RawBytes(Vec<u8>),
     Flush,
     SetOutbound(ConnectionProtocol),
@@ -51,7 +77,7 @@ pub struct ConnHandle {
     addr: SocketAddr,
     common: CommonShared,
     out_tx: mpsc::UnboundedSender<OutMsg>,
-    outbound_protocol: RwLock<ConnectionProtocol>,
+    outbound_protocol: AtomicU8,
     inbound_tx: watch::Sender<Option<ConnectionProtocol>>,
     pending_bytes: AtomicUsize,
     flush_suspended: AtomicBool,
@@ -75,7 +101,7 @@ impl ConnHandle {
             addr,
             common: CommonShared::new(0, now),
             out_tx,
-            outbound_protocol: RwLock::new(ConnectionProtocol::Handshaking),
+            outbound_protocol: AtomicU8::new(proto_to_u8(ConnectionProtocol::Handshaking)),
             inbound_tx,
             pending_bytes: AtomicUsize::new(0),
             flush_suspended: AtomicBool::new(false),
@@ -91,27 +117,32 @@ impl ConnHandle {
         if self.common.closed.load(Ordering::Acquire) {
             return;
         }
-        let approx_len = frame.body().len() + 8;
+        let approx_len = frame.approx_wire_len();
         let prev = self.pending_bytes.fetch_add(approx_len, Ordering::Relaxed);
         if prev + approx_len > MAX_OUTBOUND_BYTES {
             self.pending_bytes.fetch_sub(approx_len, Ordering::Relaxed);
             self.disconnect(Component::translatable("disconnect.timeout", None, vec![]));
             return;
         }
-        let _ = self.out_tx.send(OutMsg::Frame(frame, approx_len));
-        if !self.flush_suspended.load(Ordering::Acquire) {
-            let _ = self.out_tx.send(OutMsg::Flush);
-        }
+        let flush = !self.flush_suspended.load(Ordering::Acquire);
+        let _ = self.out_tx.send(OutMsg::Frame {
+            frame,
+            approx_len,
+            flush,
+        });
     }
 
     pub fn send_raw_and_close(&self, frame: PreparedFrame) {
         if self.disconnect_sent.swap(true, Ordering::AcqRel) {
             return;
         }
-        let approx_len = frame.body().len() + 8;
+        let approx_len = frame.approx_wire_len();
         self.pending_bytes.fetch_add(approx_len, Ordering::Relaxed);
-        let _ = self.out_tx.send(OutMsg::Frame(frame, approx_len));
-        let _ = self.out_tx.send(OutMsg::Flush);
+        let _ = self.out_tx.send(OutMsg::Frame {
+            frame,
+            approx_len,
+            flush: true,
+        });
         let _ = self
             .out_tx
             .send(OutMsg::Close(Box::new(Component::literal("closed"))));
@@ -155,10 +186,8 @@ impl ConnHandle {
     }
 
     pub fn setup_outbound_protocol(&self, protocol: ConnectionProtocol) {
-        *self
-            .outbound_protocol
-            .write()
-            .expect("outbound proto poisoned") = protocol;
+        self.outbound_protocol
+            .store(proto_to_u8(protocol), Ordering::Release);
         let _ = self.out_tx.send(OutMsg::SetOutbound(protocol));
     }
 
@@ -185,10 +214,7 @@ impl ConnHandle {
             return;
         }
         self.common.closed.store(true, Ordering::Release);
-        let proto = *self
-            .outbound_protocol
-            .read()
-            .expect("outbound proto poisoned");
+        let proto = proto_from_u8(self.outbound_protocol.load(Ordering::Acquire));
         let pkt = match proto {
             ConnectionProtocol::Login => PreparedFrame::new(&login::LoginDisconnect {
                 reason: reason.clone(),
@@ -205,11 +231,14 @@ impl ConnHandle {
             ConnectionProtocol::Handshaking | ConnectionProtocol::Status => None,
         };
         if let Some(frame) = pkt {
-            let len = frame.body().len() + 8;
+            let len = frame.approx_wire_len();
             self.pending_bytes.fetch_add(len, Ordering::Relaxed);
-            let _ = self.out_tx.send(OutMsg::Frame(frame, len));
+            let _ = self.out_tx.send(OutMsg::Frame {
+                frame,
+                approx_len: len,
+                flush: true,
+            });
         }
-        let _ = self.out_tx.send(OutMsg::Flush);
         let _ = self.out_tx.send(OutMsg::Close(Box::new(reason)));
     }
 }
@@ -305,54 +334,79 @@ async fn writer_loop(
     let mut buf = BytesMut::with_capacity(8192);
     let mut raw_buf: Vec<u8> = Vec::new();
 
-    while let Some(msg) = out_rx.recv().await {
-        match msg {
-            OutMsg::Frame(frame, approx_len) => {
-                conn.pending_bytes.fetch_sub(
-                    approx_len.min(conn.pending_bytes.load(Ordering::Relaxed)),
-                    Ordering::Relaxed,
-                );
-                if let Err(e) = writer.write_prepared(&frame, &mut buf) {
-                    tracing::debug!(conn_id = conn.id(), error = %e, "outbound frame encode error");
+    'writer: while let Some(first) = out_rx.recv().await {
+        let mut msg = first;
+        let mut want_flush = false;
+        let mut want_close = false;
+        let mut batch = 0usize;
+
+        loop {
+            match msg {
+                OutMsg::Frame {
+                    frame,
+                    approx_len,
+                    flush,
+                } => {
+                    conn.pending_bytes.fetch_sub(
+                        approx_len.min(conn.pending_bytes.load(Ordering::Relaxed)),
+                        Ordering::Relaxed,
+                    );
+                    if let Err(e) = writer.write_prepared(&frame, &mut buf) {
+                        tracing::debug!(
+                            conn_id = conn.id(),
+                            error = %e,
+                            "outbound frame encode error"
+                        );
+                        break 'writer;
+                    }
+                    want_flush |= flush;
+                }
+                OutMsg::RawBytes(bytes) => {
+                    raw_buf.extend_from_slice(&bytes);
+                }
+                OutMsg::Flush => {
+                    want_flush = true;
+                }
+                OutMsg::SetOutbound(_) => {}
+                OutMsg::EnableCompression(threshold) => {
+                    writer.set_compression(Some(threshold));
+                }
+                OutMsg::EnableEncryption(secret) => {
+                    writer.enable_encryption(&secret);
+                }
+                OutMsg::Close(_) => {
+                    want_flush = true;
+                    want_close = true;
                     break;
                 }
             }
-            OutMsg::RawBytes(bytes) => {
-                raw_buf.extend_from_slice(&bytes);
-            }
-            OutMsg::Flush => {
-                if !raw_buf.is_empty() {
-                    if write_half.write_all(&raw_buf).await.is_err() {
-                        break;
-                    }
-                    raw_buf.clear();
-                }
-                if !buf.is_empty() {
-                    if write_half.write_all(&buf).await.is_err() {
-                        break;
-                    }
-                    buf.clear();
-                }
-            }
-            OutMsg::SetOutbound(_) => {}
-            OutMsg::EnableCompression(threshold) => {
-                writer.set_compression(Some(threshold));
-            }
-            OutMsg::EnableEncryption(secret) => {
-                writer.enable_encryption(&secret);
-            }
-            OutMsg::Close(_) => {
-                if !raw_buf.is_empty() {
-                    let _ = write_half.write_all(&raw_buf).await;
-                    raw_buf.clear();
-                }
-                if !buf.is_empty() {
-                    let _ = write_half.write_all(&buf).await;
-                    buf.clear();
-                }
-                let _ = write_half.shutdown().await;
+            batch += 1;
+            if batch >= 64 {
                 break;
             }
+            match out_rx.try_recv() {
+                Ok(next) => msg = next,
+                Err(_) => break,
+            }
+        }
+
+        if want_flush {
+            if !raw_buf.is_empty() {
+                if write_half.write_all(&raw_buf).await.is_err() {
+                    break;
+                }
+                raw_buf.clear();
+            }
+            if !buf.is_empty() {
+                if write_half.write_all(&buf).await.is_err() {
+                    break;
+                }
+                buf.clear();
+            }
+        }
+        if want_close {
+            let _ = write_half.shutdown().await;
+            break;
         }
     }
     conn.common.closed.store(true, Ordering::Release);

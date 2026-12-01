@@ -113,10 +113,11 @@ impl ShardedChunkStore {
 
     fn package_chunk(&self, chunk: LevelChunk) -> Arc<PreparedChunk> {
         let pkt = chunk.to_packet();
-        let frame = PreparedFrame::new(&pkt).expect("chunk packet encode");
-        if self.precompress_chunks {
-            frame.precompress();
-        }
+        let frame = if self.precompress_chunks {
+            PreparedFrame::new_compact(&pkt, Some(256)).expect("chunk packet encode")
+        } else {
+            PreparedFrame::new(&pkt).expect("chunk packet encode")
+        };
         Arc::new(PreparedChunk {
             chunk: Arc::new(chunk),
             packet_frame: frame,
@@ -518,8 +519,22 @@ impl ShardedChunkStore {
             return (Vec::new(), Vec::new(), Vec::new());
         };
         let random_changes = tick_chunk_random(&ready.chunk, seed, random_tick_speed);
-        let has_bes = !ready.chunk.block_entities.is_empty();
-        if random_changes.is_empty() && !has_bes {
+        let has_tickable_be = ready.chunk.block_entities.iter().any(|tag| {
+            matches!(
+                tag.get("id"),
+                Some(lux_nbt::Tag::String(s))
+                    if matches!(
+                        s.as_str(),
+                        Some(
+                            "minecraft:furnace"
+                                | "minecraft:blast_furnace"
+                                | "minecraft:smoker"
+                                | "minecraft:brewing_stand"
+                        )
+                    )
+            )
+        });
+        if random_changes.is_empty() && !has_tickable_be {
             return (Vec::new(), Vec::new(), Vec::new());
         }
 
@@ -527,7 +542,7 @@ impl ShardedChunkStore {
         let mut ticked_furnaces = Vec::new();
         let mut light_updates = Vec::new();
 
-        if has_bes {
+        if has_tickable_be {
             let mut chunk = clone_chunk_for_relight(&ready.chunk);
             let mut mutated = false;
             let mut lit_toggles: Vec<(BlockPos, u16)> = Vec::new();
@@ -723,6 +738,9 @@ impl ShardedChunkStore {
                 let map = shard.read().expect("chunk shard poisoned");
                 for (_, slot) in map.iter() {
                     if let ChunkSlot::Ready(pc) = slot {
+                        if pc.chunk.dirty && self.storage.is_none() {
+                            continue;
+                        }
                         let cp = ChunkPos::new(pc.chunk.x, pc.chunk.z);
                         if !dm.has_ticket(cp) {
                             candidates.push((cp, Arc::clone(&pc.chunk)));
@@ -730,6 +748,9 @@ impl ShardedChunkStore {
                     }
                 }
             }
+        }
+        if candidates.is_empty() {
+            return 0;
         }
 
         if let Some(storage) = &self.storage {
@@ -742,8 +763,16 @@ impl ShardedChunkStore {
             let _ = storage.flush_all();
         }
 
+        // Strict lock order: `distance_manager` -> `shards` (avoids AB-BA deadlock).
+        let dm = self
+            .distance_manager
+            .lock()
+            .expect("distance_manager poisoned");
         let mut unloaded = 0usize;
         for (cp, arc) in candidates {
+            if dm.has_ticket(cp) {
+                continue;
+            }
             let key = cp.as_long();
             let mut shard = self.shards[Self::shard_idx(key)]
                 .write()
@@ -751,15 +780,8 @@ impl ShardedChunkStore {
             if let Some(ChunkSlot::Ready(cur)) = shard.get(&key)
                 && Arc::ptr_eq(&cur.chunk, &arc)
             {
-                let still_unticketed = !self
-                    .distance_manager
-                    .lock()
-                    .expect("distance_manager poisoned")
-                    .has_ticket(cp);
-                if still_unticketed {
-                    shard.remove(&key);
-                    unloaded += 1;
-                }
+                shard.remove(&key);
+                unloaded += 1;
             }
         }
         unloaded
@@ -803,5 +825,42 @@ impl ShardedChunkStore {
         }
         init_chunk_light(&mut chunk);
         self.package_chunk(chunk)
+    }
+}
+
+/// Thread-local stack cache for chunk-local block lookups, eliminating repeated
+/// `RwLock::read` + `Arc::clone` traffic during entity collision & AI ticks.
+pub struct ChunkBlockReader<'a> {
+    store: &'a ShardedChunkStore,
+    last_pos: ChunkPos,
+    last_chunk: Option<Arc<PreparedChunk>>,
+}
+
+impl<'a> ChunkBlockReader<'a> {
+    #[inline]
+    pub fn new(store: &'a ShardedChunkStore) -> Self {
+        Self {
+            store,
+            last_pos: ChunkPos::new(i32::MAX, i32::MAX),
+            last_chunk: None,
+        }
+    }
+
+    #[inline]
+    pub fn get_chunk(&mut self, cp: ChunkPos) -> &Arc<PreparedChunk> {
+        if self.last_chunk.is_none() || self.last_pos != cp {
+            self.last_pos = cp;
+            self.last_chunk = Some(self.store.get_or_build_sync(cp));
+        }
+        self.last_chunk.as_ref().expect("cached chunk present")
+    }
+
+    #[inline]
+    pub fn get_block_state_at(&mut self, pos: BlockPos) -> u16 {
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        let ready = self.get_chunk(cp);
+        ready
+            .chunk
+            .get_block_state((pos.x & 15) as usize, pos.y, (pos.z & 15) as usize)
     }
 }

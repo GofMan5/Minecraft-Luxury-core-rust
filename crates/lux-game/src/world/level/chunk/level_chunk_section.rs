@@ -117,6 +117,24 @@ impl LevelChunkSection {
         self.biomes.set(x, y, z, biome_id);
     }
 
+    /// Sets all 4x4x4 quart biomes across a section from a 4x4 column table, keeping a `Single`
+    /// palette when the entire chunk column shares one biome.
+    pub fn fill_biomes_2d(&mut self, cols: &[i32; 16], biome_count: i32) {
+        let first = cols[0];
+        if cols.iter().all(|&b| b == first) {
+            self.biomes = PalettedContainer::new(first, biome_strategy(biome_count));
+            return;
+        }
+        for qx in 0..4usize {
+            for qz in 0..4usize {
+                let bid = cols[qx * 4 + qz];
+                for qy in 0..4u32 {
+                    self.biomes.set(qx as u32, qy, qz as u32, bid);
+                }
+            }
+        }
+    }
+
     pub fn non_empty_blocks(&self) -> i16 {
         self.non_empty_block_count
     }

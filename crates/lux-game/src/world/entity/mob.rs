@@ -14,7 +14,7 @@ use lux_jcompat::random::{LegacyRandomSource, RandomSource};
 use lux_protocol::packets::play::{EntityDataEntry, EntityDataValue};
 use uuid::Uuid;
 
-use crate::runtime::chunk_store::ShardedChunkStore;
+use crate::runtime::chunk_store::{ChunkBlockReader, ShardedChunkStore};
 use crate::world::entity::ai::brain::BrainState;
 use crate::world::entity::ai::goal::{GoalFlags, GoalKind, GoalSelector};
 use crate::world::entity::ai::navigation::{LookControl, MoveControl, PathNavigation};
@@ -22,9 +22,9 @@ use crate::world::entity::ai::{AiBreedCandidate, AiTargetCandidate, AiTickOutcom
 use crate::world::entity::entity::{Entity, flags as eflags};
 use crate::world::entity::living_entity::LivingEntity;
 use crate::world::item::trading::{MerchantOffer, profession_offers};
-use crate::world::level::block_state_props::{block_name, collision_shape, is_air};
+use crate::world::level::block_state_props::{collision_boxes, is_water_state};
 use crate::world::level::poi::{PoiManager, PoiType};
-use crate::world::phys::voxel_shape::{VoxelShape, raycast_blocks};
+use crate::world::phys::voxel_shape::raycast_boxes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MobCategory {
@@ -928,7 +928,7 @@ impl MobState {
                     mth::floor(self.living.entity.pos.y + self.species.height * 0.5),
                     mth::floor(self.living.entity.pos.z),
                 );
-                let in_water = block_name(chunks.get_block_state_at(bp)) == "minecraft:water";
+                let in_water = is_water_state(chunks.get_block_state_at(bp));
                 if !in_water && chunks.get_sky_light(bp.offset(0, 1, 0)) >= 15 {
                     self.remaining_fire_ticks = self.remaining_fire_ticks.max(80);
                 }
@@ -948,12 +948,19 @@ impl MobState {
             self.living.entity.set_shared_flag(eflags::ON_FIRE, false);
         }
 
+        let cur_bp = BlockPos::new(
+            mth::floor(self.living.entity.pos.x),
+            mth::floor(self.living.entity.pos.y),
+            mth::floor(self.living.entity.pos.z),
+        );
+        let in_water = is_water_state(chunks.get_block_state_at(cur_bp));
+
         // AI update (Brain + GoalSelector + Navigation)
         if self.ai_enabled && !self.sitting {
             if self.brain.enabled {
                 self.tick_brain(chunks, poi, day_time, candidates, &mut out);
             }
-            self.tick_goals(chunks, candidates, breed_mates, &mut out);
+            self.tick_goals(chunks, cur_bp, in_water, candidates, breed_mates, &mut out);
             if out.creeper_explode {
                 self.living.dead = true;
                 return out;
@@ -976,12 +983,6 @@ impl MobState {
         }
 
         // Physics step with voxel collisions
-        let cur_bp = BlockPos::new(
-            mth::floor(self.living.entity.pos.x),
-            mth::floor(self.living.entity.pos.y),
-            mth::floor(self.living.entity.pos.z),
-        );
-        let in_water = block_name(chunks.get_block_state_at(cur_bp)) == "minecraft:water";
         if !self.no_gravity {
             self.living.entity.delta_movement.y -= if in_water { 0.02 } else { 0.08 };
         }
@@ -1099,19 +1100,16 @@ impl MobState {
     fn tick_goals(
         &mut self,
         chunks: &ShardedChunkStore,
+        cur_bp: BlockPos,
+        in_water: bool,
         candidates: &[AiTargetCandidate],
         breed_mates: &[AiBreedCandidate],
         out: &mut AiTickOutcome,
     ) {
-        let cur_bp = BlockPos::new(
-            mth::floor(self.living.entity.pos.x),
-            mth::floor(self.living.entity.pos.y),
-            mth::floor(self.living.entity.pos.z),
-        );
-        let in_water = block_name(chunks.get_block_state_at(cur_bp)) == "minecraft:water";
         let my_pos = self.living.entity.pos;
         let my_eye = self.eye_pos();
         let follow_sq = self.species.follow_range * self.species.follow_range;
+        let has_player_candidate = candidates.iter().any(|c| c.is_player && !c.dead);
 
         // Validate current attack target
         if let Some(tid) = self.target_entity_id {
@@ -1130,29 +1128,32 @@ impl MobState {
         let mut locked = GoalFlags::NONE;
 
         for idx in 0..slot_count {
-            let kind = self.goals.slots[idx].kind.clone();
+            let kind = self.goals.slots[idx].kind;
             let flags = kind.flags();
+            let mut found_attack_target = None;
 
-            let can_use = match &kind {
+            let can_use = match kind {
                 GoalKind::Float => in_water && self.species.can_swim,
                 GoalKind::HurtByTarget => self.hurt_by_entity_id.is_some(),
                 GoalKind::NearestAttackableTarget {
                     attack_players,
                     attack_monsters,
                 } => {
-                    if self.target_entity_id.is_some() {
+                    if self.target_entity_id.is_some()
+                        || (!attack_monsters && !(attack_players && has_player_candidate))
+                    {
                         false
                     } else {
-                        find_best_target(
+                        found_attack_target = find_best_target(
                             chunks,
                             my_pos,
                             my_eye,
                             follow_sq,
-                            *attack_players,
-                            *attack_monsters,
+                            attack_players,
+                            attack_monsters,
                             candidates,
-                        )
-                        .is_some()
+                        );
+                        found_attack_target.is_some()
                     }
                 }
                 GoalKind::CreeperSwell => {
@@ -1179,7 +1180,9 @@ impl MobState {
                         .is_some()
                 }
                 GoalKind::Tempt { .. } => {
-                    find_tempt_player(my_pos, self.species.breeding_items, candidates).is_some()
+                    has_player_candidate
+                        && find_tempt_player(my_pos, self.species.breeding_items, candidates)
+                            .is_some()
                 }
                 GoalKind::MeleeAttack { .. } | GoalKind::RangedBowAttack { .. } => {
                     self.target_entity_id.is_some()
@@ -1189,10 +1192,14 @@ impl MobState {
                         || (self.nav.is_done() && self.rng.next_int_bounded(80) == 0)
                 }
                 GoalKind::LookAtPlayer { range } => {
-                    let r2 = f64::from(*range) * f64::from(*range);
-                    candidates
-                        .iter()
-                        .any(|c| c.is_player && !c.dead && c.pos.distance_to_sqr(&my_pos) <= r2)
+                    if !has_player_candidate {
+                        false
+                    } else {
+                        let r2 = f64::from(range) * f64::from(range);
+                        candidates
+                            .iter()
+                            .any(|c| c.is_player && !c.dead && c.pos.distance_to_sqr(&my_pos) <= r2)
+                    }
                 }
                 GoalKind::RandomLookAround => {
                     self.goals.slots[idx].running || self.rng.next_int_bounded(50) == 0
@@ -1244,19 +1251,8 @@ impl MobState {
                         self.target_entity_id = Some(hid);
                     }
                 }
-                GoalKind::NearestAttackableTarget {
-                    attack_players,
-                    attack_monsters,
-                } => {
-                    if let Some(tid) = find_best_target(
-                        chunks,
-                        my_pos,
-                        my_eye,
-                        follow_sq,
-                        attack_players,
-                        attack_monsters,
-                        candidates,
-                    ) {
+                GoalKind::NearestAttackableTarget { .. } => {
+                    if let Some(tid) = found_attack_target {
                         self.target_entity_id = Some(tid);
                     }
                 }
@@ -1538,21 +1534,23 @@ fn find_best_target(
     attack_monsters: bool,
     candidates: &[AiTargetCandidate],
 ) -> Option<i32> {
-    candidates
-        .iter()
-        .filter(|c| {
-            !c.dead
-                && !matches!(c.game_mode, GameType::Creative | GameType::Spectator)
-                && ((attack_players && c.is_player) || (attack_monsters && c.is_monster))
-                && c.pos.distance_to_sqr(&my_pos) <= follow_sq
-                && has_line_of_sight(chunks, my_eye, Vec3::new(c.pos.x, c.pos.y + 1.4, c.pos.z))
-        })
-        .min_by(|a, b| {
-            a.pos
-                .distance_to_sqr(&my_pos)
-                .total_cmp(&b.pos.distance_to_sqr(&my_pos))
-        })
-        .map(|c| c.entity_id)
+    let mut best: Option<(i32, f64)> = None;
+    for c in candidates {
+        if c.dead
+            || matches!(c.game_mode, GameType::Creative | GameType::Spectator)
+            || !((attack_players && c.is_player) || (attack_monsters && c.is_monster))
+        {
+            continue;
+        }
+        let d2 = c.pos.distance_to_sqr(&my_pos);
+        if d2 > follow_sq || best.is_some_and(|(_, bd2)| d2 >= bd2) {
+            continue;
+        }
+        if has_line_of_sight(chunks, my_eye, Vec3::new(c.pos.x, c.pos.y + 1.4, c.pos.z)) {
+            best = Some((c.entity_id, d2));
+        }
+    }
+    best.map(|(id, _)| id)
 }
 
 fn find_tempt_player(
@@ -1604,17 +1602,6 @@ fn find_love_mate(
 }
 
 pub fn has_line_of_sight(chunks: &ShardedChunkStore, from: Vec3, to: Vec3) -> bool {
-    raycast_blocks(
-        |p| {
-            let st = chunks.get_block_state_at(p);
-            if is_air(st) {
-                VoxelShape::empty()
-            } else {
-                collision_shape(st)
-            }
-        },
-        from,
-        to,
-    )
-    .is_none()
+    let mut reader = ChunkBlockReader::new(chunks);
+    raycast_boxes(|p| collision_boxes(reader.get_block_state_at(p)), from, to).is_none()
 }

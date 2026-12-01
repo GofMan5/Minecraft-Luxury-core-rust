@@ -119,8 +119,19 @@ pub struct PreparedFrame {
 }
 
 struct PreparedFrameInner {
-    body: Bytes,
-    compressed: OnceLock<Bytes>,
+    payload: FramePayload,
+}
+
+enum FramePayload {
+    Raw {
+        body: Bytes,
+        compressed: OnceLock<Bytes>,
+    },
+    Compact {
+        raw_len: usize,
+        compressed: Bytes,
+        uncompressed: OnceLock<Bytes>,
+    },
 }
 
 impl PreparedFrame {
@@ -130,23 +141,78 @@ impl PreparedFrame {
         p.encode(&mut w)?;
         Ok(PreparedFrame {
             inner: Arc::new(PreparedFrameInner {
-                body: w.freeze(),
-                compressed: OnceLock::new(),
+                payload: FramePayload::Raw {
+                    body: w.freeze(),
+                    compressed: OnceLock::new(),
+                },
             }),
         })
     }
 
+    /// Encodes `p` and drops the uncompressed body buffer immediately when compression
+    /// applies (`raw_len >= threshold`), saving dozens of kilobytes per chunk in RAM.
+    pub fn new_compact<P: Packet>(p: &P, threshold: Option<u32>) -> Result<Self, EncodeError> {
+        let mut w = BytesMut::new();
+        write_varint(&mut w, P::ID);
+        p.encode(&mut w)?;
+        if let Some(t) = threshold
+            && w.len() >= t as usize
+        {
+            let raw_len = w.len();
+            let compressed = deflate(&w);
+            return Ok(PreparedFrame {
+                inner: Arc::new(PreparedFrameInner {
+                    payload: FramePayload::Compact {
+                        raw_len,
+                        compressed,
+                        uncompressed: OnceLock::new(),
+                    },
+                }),
+            });
+        }
+        Ok(PreparedFrame {
+            inner: Arc::new(PreparedFrameInner {
+                payload: FramePayload::Raw {
+                    body: w.freeze(),
+                    compressed: OnceLock::new(),
+                },
+            }),
+        })
+    }
+
+    /// Uncompressed length estimate (without forcing inflation on compact precompressed frames).
+    #[inline]
+    pub fn approx_wire_len(&self) -> usize {
+        match &self.inner.payload {
+            FramePayload::Raw { body, .. } => body.len() + 8,
+            FramePayload::Compact { raw_len, .. } => *raw_len + 8,
+        }
+    }
+
     /// `VarInt id + fields`.
     pub fn body(&self) -> &Bytes {
-        &self.inner.body
+        match &self.inner.payload {
+            FramePayload::Raw { body, .. } => body,
+            FramePayload::Compact {
+                raw_len,
+                compressed,
+                uncompressed,
+            } => uncompressed.get_or_init(|| {
+                let mut out = Vec::with_capacity(*raw_len);
+                let _ = std::io::Read::read_to_end(
+                    &mut flate2::bufread::ZlibDecoder::new(&compressed[..]),
+                    &mut out,
+                );
+                Bytes::from(out)
+            }),
+        }
     }
 
     /// Forces pre-compression on a worker thread so writer tasks only encrypt.
     pub fn precompress(&self) {
-        let _ = self
-            .inner
-            .compressed
-            .get_or_init(|| deflate(&self.inner.body));
+        if let FramePayload::Raw { body, compressed } = &self.inner.payload {
+            let _ = compressed.get_or_init(|| deflate(body));
+        }
     }
 
     /// The full unencrypted frame for a connection with this compression threshold.
@@ -158,21 +224,40 @@ impl PreparedFrame {
 
     // port: net.minecraft.network.Varint21LengthFieldPrepender#encode h=0ae54f1b
     fn write_into(&self, threshold: Option<u32>, out: &mut BytesMut) -> Result<(), FrameError> {
+        if let FramePayload::Compact {
+            raw_len,
+            compressed,
+            ..
+        } = &self.inner.payload
+            && let Some(t) = threshold
+            && *raw_len >= t as usize
+        {
+            if *raw_len > crate::compression::MAXIMUM_UNCOMPRESSED_LENGTH {
+                return Err(FrameError::PacketTooBig(*raw_len));
+            }
+            let mut env = BytesMut::with_capacity(compressed.len() + 5);
+            write_varint(&mut env, *raw_len as i32);
+            env.put_slice(compressed);
+            if env.len() > MAX_FRAME_BODY {
+                return Err(FrameError::FrameTooLarge(env.len()));
+            }
+            write_varint(out, env.len() as i32);
+            out.put_slice(&env);
+            return Ok(());
+        }
+
+        let body = self.body();
         let inner = match threshold {
-            None => self.inner.body.clone(),
+            None => body.clone(),
             Some(t) => {
                 let mut env = BytesMut::new();
-                compress_into(
-                    &self.inner.body,
-                    t,
-                    || {
-                        self.inner
-                            .compressed
-                            .get_or_init(|| deflate(&self.inner.body))
-                            .clone()
-                    },
-                    &mut env,
-                )?;
+                let deflated_closure = || match &self.inner.payload {
+                    FramePayload::Raw { body, compressed } => {
+                        compressed.get_or_init(|| deflate(body)).clone()
+                    }
+                    FramePayload::Compact { compressed, .. } => compressed.clone(),
+                };
+                compress_into(body, t, deflated_closure, &mut env)?;
                 env.freeze()
             }
         };

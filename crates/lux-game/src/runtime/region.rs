@@ -578,16 +578,18 @@ impl RegionWorld {
                     });
                 }
                 if let SimEntityKind::Mob(m) = &e.kind {
-                    ai_targets.push(AiTargetCandidate {
-                        entity_id: e.entity.id,
-                        conn_id: None,
-                        pos: e.entity.pos,
-                        is_player: false,
-                        is_monster: m.species.category == MobCategory::Monster,
-                        game_mode: GameType::Survival,
-                        holding_bare: None,
-                        dead: m.living.dead,
-                    });
+                    if m.species.category == MobCategory::Monster {
+                        ai_targets.push(AiTargetCandidate {
+                            entity_id: e.entity.id,
+                            conn_id: None,
+                            pos: e.entity.pos,
+                            is_player: false,
+                            is_monster: true,
+                            game_mode: GameType::Survival,
+                            holding_bare: None,
+                            dead: m.living.dead,
+                        });
+                    }
                     if m.in_love > 0 && m.age == 0 {
                         breed_mates.push(AiBreedCandidate {
                             entity_id: e.entity.id,
@@ -627,7 +629,7 @@ impl RegionWorld {
                     if ent.entity.removed {
                         removed_sim.push(sid);
                     } else {
-                        self.entity_dir.upsert(ent.to_snapshot());
+                        ent.publish_snapshot(&self.entity_dir);
                         let next_region =
                             RegionCoord::from_chunk(ent.chunk_pos(), self.region_shift);
                         if next_region != self.coord {
@@ -637,12 +639,18 @@ impl RegionWorld {
                 }
             }
 
-            for rid in removed_sim {
-                self.entities.shift_remove(&rid);
-                self.entity_dir.remove(rid);
-                if let Ok(f) = PreparedFrame::new(&RemoveEntities {
-                    entity_ids: vec![VarInt(rid)],
-                }) {
+            if !removed_sim.is_empty() {
+                let mut pkt_ids = Vec::with_capacity(removed_sim.len());
+                for rid in removed_sim {
+                    self.entities.shift_remove(&rid);
+                    self.entity_dir.remove(rid);
+                    pkt_ids.push(VarInt(rid));
+                }
+                if !self.players.is_empty()
+                    && let Ok(f) = PreparedFrame::new(&RemoveEntities {
+                        entity_ids: pkt_ids,
+                    })
+                {
                     for p in self.players.values() {
                         p.conn.send(f.clone());
                     }
@@ -763,26 +771,35 @@ impl RegionWorld {
 
             // 5b. Natural mob spawning & village Raid progression
             let do_mob_spawning = self.command_runtime.gamerules().get_bool("spawn_mobs");
-            let player_positions: Vec<Vec3> = self.players.values().map(|p| p.position()).collect();
-            let existing_mobs: Vec<(MobCategory, Vec3, bool)> = self
-                .entities
-                .values()
-                .filter_map(|e| match &e.kind {
-                    SimEntityKind::Mob(m) => Some((m.species.category, e.entity.pos, m.persistent)),
-                    _ => None,
-                })
-                .collect();
-            let spawned = self.spawner.tick_spawn(
-                &self.chunks,
-                &active_chunk_vec,
-                &player_positions,
-                &existing_mobs,
-                day_time,
-                do_mob_spawning,
-                &mut next_entity_id,
-            );
-            for mob in spawned {
-                self.spawn_sim_entity_local(SimEntity::from_mob(mob));
+            if do_mob_spawning && !self.players.is_empty() {
+                if (self.spawner.tick_counter + 1).is_multiple_of(20) {
+                    let player_positions: Vec<Vec3> =
+                        self.players.values().map(|p| p.position()).collect();
+                    let existing_mobs: Vec<(MobCategory, Vec3, bool)> = self
+                        .entities
+                        .values()
+                        .filter_map(|e| match &e.kind {
+                            SimEntityKind::Mob(m) => {
+                                Some((m.species.category, e.entity.pos, m.persistent))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let spawned = self.spawner.tick_spawn(
+                        &self.chunks,
+                        &active_chunk_vec,
+                        &player_positions,
+                        &existing_mobs,
+                        day_time,
+                        do_mob_spawning,
+                        &mut next_entity_id,
+                    );
+                    for mob in spawned {
+                        self.spawn_sim_entity_local(SimEntity::from_mob(mob));
+                    }
+                } else {
+                    self.spawner.tick_counter += 1;
+                }
             }
 
             self.tick_raids();
@@ -827,6 +844,9 @@ impl RegionWorld {
             self.raids.push(Raid::new(rid, center, level, bossbars));
         }
 
+        if self.raids.is_empty() {
+            return;
+        }
         let alive_hp: Vec<(i32, f32)> = self
             .entities
             .values()

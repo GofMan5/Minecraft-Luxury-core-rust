@@ -5,8 +5,9 @@ use lux_data::entity_data::entity as ed;
 use lux_protocol::packets::play::{EntityDataEntry, EntityDataValue};
 use uuid::Uuid;
 
-use crate::runtime::chunk_store::ShardedChunkStore;
-use crate::world::level::block_state_props::collision_shape;
+use crate::runtime::chunk_store::{ChunkBlockReader, ShardedChunkStore};
+use crate::world::level::block_state_props::collision_boxes;
+use crate::world::phys::voxel_shape::VoxelShape;
 
 pub mod flags {
     pub const ON_FIRE: u8 = 0;
@@ -119,22 +120,45 @@ impl Entity {
         let min_bz = lux_jcompat::mth::floor(sweep.min_z) - 1;
         let max_bz = lux_jcompat::mth::floor(sweep.max_z) + 1;
 
-        let mut shapes = Vec::new();
+        let mut reader = ChunkBlockReader::new(chunks);
+        let mut inline_buf: [(BlockPos, &'static [[f64; 6]]); 64] = [(BlockPos::ZERO, &[]); 64];
+        let mut inline_len = 0usize;
+        let mut extra_shapes: Vec<(BlockPos, &'static [[f64; 6]])> = Vec::new();
+
         for bx in min_bx..=max_bx {
-            for by in min_by..=max_by {
-                for bz in min_bz..=max_bz {
-                    let bp = BlockPos::new(bx, by, bz);
-                    let sh = collision_shape(chunks.get_block_state_at(bp));
-                    if !sh.is_empty() {
-                        shapes.push((bp, sh));
+            let cx = bx >> 4;
+            let lx = (bx & 15) as usize;
+            for bz in min_bz..=max_bz {
+                let cp = ChunkPos::new(cx, bz >> 4);
+                let lz = (bz & 15) as usize;
+                let chunk = &reader.get_chunk(cp).chunk;
+                for by in min_by..=max_by {
+                    let boxes = collision_boxes(chunk.get_block_state(lx, by, lz));
+                    if !boxes.is_empty() {
+                        let bp = BlockPos::new(bx, by, bz);
+                        if inline_len < inline_buf.len() {
+                            inline_buf[inline_len] = (bp, boxes);
+                            inline_len += 1;
+                        } else {
+                            if extra_shapes.is_empty() {
+                                extra_shapes.extend_from_slice(&inline_buf);
+                            }
+                            extra_shapes.push((bp, boxes));
+                        }
                     }
                 }
             }
         }
 
+        let shapes: &[(BlockPos, &'static [[f64; 6]])] = if extra_shapes.is_empty() {
+            &inline_buf[..inline_len]
+        } else {
+            &extra_shapes
+        };
+
         let collide_axis_all = |axis: Axis, mover: &lux_core::AABB, mut d: f64| -> f64 {
-            for (bp, sh) in &shapes {
-                d = sh.collide_axis(axis, *bp, mover, d);
+            for &(bp, boxes) in shapes {
+                d = VoxelShape::collide_boxes_axis(boxes, axis, bp, mover, d);
                 if d.abs() < 1.0e-7 {
                     return 0.0;
                 }

@@ -2,6 +2,8 @@
 //! `FallingBlockEntity`, `PrimedTnt`, `Boat`, `Minecart`, `DisplayEntity`), ticking per
 //! `RegionWorld` and handing off across spatial region boundaries via `RegionMsg::HandoffSimEntity`.
 
+use std::sync::Arc;
+
 use lux_core::chat::Component;
 use lux_core::{AABB, BlockPos, ChunkPos, GameType, Identifier, ItemStack, Vec3};
 use lux_data::builtin_registries::ENTITY_TYPE;
@@ -12,7 +14,7 @@ use lux_protocol::packets::play::{EntityDataEntry, EntityDataValue};
 use uuid::Uuid;
 
 use crate::runtime::chunk_store::ShardedChunkStore;
-use crate::runtime::entity_dir::EntitySnapshot;
+use crate::runtime::entity_dir::{EntitySnapshot, ShardedEntityDirectory};
 use crate::world::entity::ai::{AiBreedCandidate, AiTargetCandidate};
 use crate::world::entity::entity::Entity;
 use crate::world::entity::mob::{MobState, lookup_mob_species};
@@ -93,6 +95,7 @@ pub enum SimEntityKind {
 pub struct SimEntity {
     pub entity: Entity,
     pub kind: SimEntityKind,
+    pub cached_snapshot: Option<Arc<EntitySnapshot>>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +127,11 @@ impl SimEntity {
     pub fn new(id: i32, pos: Vec3, delta: Vec3, kind: SimEntityKind) -> Self {
         let mut entity = Entity::new(id, Uuid::new_v4(), pos);
         entity.delta_movement = delta;
-        Self { entity, kind }
+        Self {
+            entity,
+            kind,
+            cached_snapshot: None,
+        }
     }
 
     pub fn from_mob(mob: MobState) -> Self {
@@ -133,6 +140,7 @@ impl SimEntity {
         Self {
             entity,
             kind: SimEntityKind::Mob(Box::new(mob)),
+            cached_snapshot: None,
         }
     }
 
@@ -782,6 +790,34 @@ impl SimEntity {
 
     pub fn chunk_pos(&self) -> ChunkPos {
         self.entity.chunk_pos()
+    }
+
+    /// Publishes an updated snapshot to `dir` ONLY when pose or metadata actually changed,
+    /// skipping String/Vec allocations and directory write locks for stationary entities.
+    pub fn publish_snapshot(&mut self, dir: &ShardedEntityDirectory) {
+        let (y_head_rot, health) = match &self.kind {
+            SimEntityKind::Mob(m) => (m.living.y_head_rot, m.living.health),
+            _ => (self.entity.y_rot, 1.0),
+        };
+        if let Some(prev) = &self.cached_snapshot
+            && prev.pos == self.entity.pos
+            && prev.delta_movement == self.entity.delta_movement
+            && prev.y_rot == self.entity.y_rot
+            && prev.x_rot == self.entity.x_rot
+            && prev.y_head_rot == y_head_rot
+            && prev.on_ground == self.entity.on_ground
+            && prev.shared_flags == self.entity.shared_flags
+            && prev.pose == self.entity.pose
+            && (prev.health - health).abs() <= 1.0e-5
+            && prev.custom_name == self.entity.custom_name
+            && prev.tags == self.entity.tags
+            && prev.sim_data == self.metadata_entries()
+        {
+            return;
+        }
+        let arc = Arc::new(self.to_snapshot());
+        dir.upsert_arc(Arc::clone(&arc));
+        self.cached_snapshot = Some(arc);
     }
 
     pub fn to_snapshot(&self) -> EntitySnapshot {

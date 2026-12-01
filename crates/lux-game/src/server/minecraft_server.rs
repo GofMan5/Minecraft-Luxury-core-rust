@@ -1139,6 +1139,7 @@ pub struct MinecraftServer {
     tasks: TaskQueue,
     pending_reload: Option<PendingReload>,
     last_scheduler_sprint: bool,
+    unload_in_flight: Arc<AtomicBool>,
 }
 
 impl MinecraftServer {
@@ -1355,6 +1356,7 @@ impl MinecraftServer {
             tasks: TaskQueue::new(),
             pending_reload: None,
             last_scheduler_sprint: false,
+            unload_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1543,17 +1545,17 @@ impl MinecraftServer {
                 .expect("border lock")
                 .tick_ms(50);
 
-            // Border damage check every 20 ticks
+            // Border damage check every 20 ticks (players only)
             if self.tick_count.is_multiple_of(20) {
-                let snaps = self.entity_dir.all_sorted();
                 let border = self
                     .command_runtime
                     .world_border
                     .lock()
                     .expect("border lock")
                     .clone();
-                for s in &snaps {
-                    if s.is_player {
+                if border.damage_per_block > 0.0 && border.current_size() < 59_000_000.0 {
+                    let snaps = self.entity_dir.all_players();
+                    for s in &snaps {
                         let dmg = border.damage_at(s.pos.x, s.pos.z);
                         if dmg > 0.0 {
                             self.command_runtime.damage_entity(
@@ -1581,11 +1583,9 @@ impl MinecraftServer {
                         .lock()
                         .expect("dim lock");
                     self.entity_dir
-                        .all_sorted()
+                        .all_players()
                         .into_iter()
-                        .filter(|s| {
-                            s.is_player && dims.get(&s.uuid).is_some_and(|d| d.path() == "the_end")
-                        })
+                        .filter(|s| dims.get(&s.uuid).is_some_and(|d| d.path() == "the_end"))
                         .map(|s| s.pos)
                         .collect()
                 };
@@ -1648,6 +1648,27 @@ impl MinecraftServer {
                 self.config.gamemode,
                 self.config.difficulty,
             );
+        }
+
+        // Periodic unticketed chunk eviction to keep long-flight/worldgen RAM flat.
+        if self.tick_count.is_multiple_of(100) {
+            let store = Arc::clone(&self.overworld.chunk_source.store);
+            let game_time = self.overworld.clock.game_time;
+            if self.config.threading.mode == ThreadingMode::Regional {
+                if self
+                    .unload_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let guard = Arc::clone(&self.unload_in_flight);
+                    self.compute_pool.spawn(move || {
+                        let _ = store.unload_unticketed(game_time);
+                        guard.store(false, Ordering::Release);
+                    });
+                }
+            } else {
+                let _ = store.unload_unticketed(game_time);
+            }
         }
 
         // Network connection tick

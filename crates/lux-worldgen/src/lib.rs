@@ -11,4 +11,6 @@ pub mod synth;
 
 pub use biome::{ClimatePoint, DimensionKind, pick_biome};
 pub use density::{DensityFunction, FunctionContext, NoiseRouter};
-pub use noise_chunk::{BlockMaterialRole, ChunkBaseGrid, NoiseSettings, NoiseWorldGenerator};
+pub use noise_chunk::{
+    BlockMaterialRole, ChunkBaseCols, ChunkBaseGrid, NoiseSettings, NoiseWorldGenerator,
+};

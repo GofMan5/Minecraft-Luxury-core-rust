@@ -241,23 +241,23 @@
       <div class="kpi-grid">
         <div class="kpi">
           <div class="kpi-label">64-Bot Chunks/sec</div>
-          <div class="kpi-val">49.2x faster</div>
-          <div class="kpi-sub">5,183/s vs Vanilla 105.4/s</div>
+          <div class="kpi-val">5,486 / s</div>
+          <div class="kpi-sub">52.1x vs Vanilla baseline (105.4/s)</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Idle &amp; 64-Bot RAM</div>
-          <div class="kpi-val">34 → 174 MB</div>
-          <div class="kpi-sub">vs Mojang 743 → 849 MB</div>
+          <div class="kpi-val">34 → 140 MB</div>
+          <div class="kpi-sub">97.1 MB Seq · vs Vanilla 849 MB</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">1,080 AI Mobs Scaling</div>
-          <div class="kpi-val">5.20x (143.9 TPS)</div>
-          <div class="kpi-sub">6.95 mspt across 9 regions</div>
+          <div class="kpi-label">600 AI Mobs Parity</div>
+          <div class="kpi-val">475.5 TPS</div>
+          <div class="kpi-sub">8.06x vs Vanilla (59.0 TPS)</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Noise Worldgen Flow</div>
-          <div class="kpi-val">11.7x faster</div>
-          <div class="kpi-sub">217.9 chunks/s vs 18.6/s</div>
+          <div class="kpi-val">29.7x faster</div>
+          <div class="kpi-sub">454.5/s &amp; 607 MB vs 15.3/s &amp; 2.4 GB</div>
         </div>
       </div>
     </section>
@@ -347,130 +347,130 @@ cargo run --release -p lux-testkit --example stress_vs_vanilla</pre>
     const DATA = {
       bots64: {
         title: "64-Bot Simultaneous Join & Cross-Region Stampede",
-        badge: "49.2x chunk throughput · 15.8x lower median join",
+        badge: "5,486.1 chunks/s · 139.5 MB Regional / 97.1 MB Sequential",
         bars: [
           {
             label: "Chunk Delivery Rate (chunks / sec — higher is better)",
             rows: [
-              { name: "luxd Regional (12t/6c/4io)", cls: "fill-reg", pct: 100, val: "5,183.0 / s" },
-              { name: "luxd Sequential (1t/0c/2io)", cls: "fill-seq", pct: 94.8, val: "4,912.8 / s" },
-              { name: "Mojang Vanilla 26.3 (-Xmx2G)", cls: "fill-van", pct: 2.0, val: "105.4 / s" }
+              { name: "luxd Regional (12t/6c/4io)", cls: "fill-reg", pct: 100, val: "5,486.1 / s" },
+              { name: "luxd Sequential (1t/0c/2io)", cls: "fill-seq", pct: 86.7, val: "4,756.9 / s" },
+              { name: "Mojang Vanilla 26.3 (baseline)", cls: "fill-van", pct: 1.9, val: "105.4 / s" }
             ]
           },
           {
             label: "Median Time to Spawn + Initial Chunks (ms — lower is better)",
             rows: [
-              { name: "luxd Regional (12t/6c/4io)", cls: "fill-reg", pct: 6.3, val: "893.4 ms" },
-              { name: "luxd Sequential (1t/0c/2io)", cls: "fill-seq", pct: 9.8, val: "1,387.9 ms" },
-              { name: "Mojang Vanilla 26.3 (-Xmx2G)", cls: "fill-van", pct: 100, val: "14,086.8 ms" }
+              { name: "luxd Regional (12t/6c/4io)", cls: "fill-reg", pct: 5.8, val: "823.8 ms" },
+              { name: "luxd Sequential (1t/0c/2io)", cls: "fill-seq", pct: 10.1, val: "1,420.0 ms" },
+              { name: "Mojang Vanilla 26.3 (baseline)", cls: "fill-van", pct: 100, val: "14,086.8 ms" }
             ]
           },
           {
             label: "Peak Working Set RAM under 64 Bots (MB — lower is better)",
             rows: [
-              { name: "luxd Regional (12t/6c/4io)", cls: "fill-reg", pct: 20.5, val: "174.2 MB" },
-              { name: "luxd Sequential (1t/0c/2io)", cls: "fill-seq", pct: 15.4, val: "130.7 MB" },
-              { name: "Mojang Vanilla 26.3 (-Xmx2G)", cls: "fill-van", pct: 100, val: "849.0 MB" }
+              { name: "luxd Sequential (1t/0c/2io)", cls: "fill-seq", pct: 11.4, val: "97.1 MB" },
+              { name: "luxd Regional (12t/6c/4io)", cls: "fill-reg", pct: 16.4, val: "139.5 MB" },
+              { name: "Mojang Vanilla 26.3 (baseline)", cls: "fill-van", pct: 100, val: "849.0 MB" }
             ]
           }
         ],
         headers: ["Engine", "Cold Boot", "Idle → Peak RAM", "Total 64-Join", "Chunks Delivered", "Alive"],
         rows: [
-          ["luxd Regional (12t/6c/4io)", "619.6 ms", "34.4 → 174.2 MB", "1,498.0 ms", "12,322 (5,183/s)", "64 / 64"],
-          ["luxd Sequential (1t/0c/2io)", "613.1 ms", "33.8 → 130.7 MB", "1,419.7 ms", "11,200 (4,913/s)", "64 / 64"],
-          ["Mojang Vanilla 26.3 (JVM)", "8,659.5 ms", "742.9 → 849.0 MB", "14,101.2 ms", "1,600 (105/s)", "64 / 64"]
+          ["luxd Regional (12t/6c/4io)", "649.6 ms", "34.4 → 139.5 MB", "1,378.9 ms", "12,435 (5,486/s)", "64 / 64"],
+          ["luxd Sequential (1t/0c/2io)", "611.1 ms", "33.7 → 97.1 MB", "1,427.5 ms", "11,170 (4,757/s)", "64 / 64"],
+          ["Mojang Vanilla 26.3 (baseline)", "8,659.5 ms", "742.9 → 849.0 MB", "14,101.2 ms", "1,600 (105/s)", "64 / 64"]
         ]
       },
       worldgen: {
         title: "16-Bot Diverging Noise Worldgen Storm (minecraft:normal)",
-        badge: "11.7x faster worldgen streaming · 47% less RAM",
+        badge: "29.7x faster worldgen streaming · 4.0x less RAM than JVM",
         bars: [
           {
             label: "Noise Chunks Generated & Streamed / sec (higher is better)",
             rows: [
-              { name: "luxd Regional (6 compute workers)", cls: "fill-reg", pct: 100, val: "217.9 / s" },
-              { name: "luxd Sequential (0 compute)", cls: "fill-seq", pct: 41.1, val: "89.6 / s" },
-              { name: "Mojang Vanilla 26.3 (-Xmx2G)", cls: "fill-van", pct: 8.5, val: "18.6 / s" }
+              { name: "luxd Regional (6 compute workers)", cls: "fill-reg", pct: 100, val: "454.5 / s" },
+              { name: "luxd Sequential (0 compute)", cls: "fill-seq", pct: 30.4, val: "138.1 / s" },
+              { name: "Mojang Vanilla 26.3 (-Xmx2G)", cls: "fill-van", pct: 3.4, val: "15.3 / s" }
             ]
           },
           {
             label: "Peak Memory During Multi-Region Noise Gen (MB — lower is better)",
             rows: [
-              { name: "luxd Sequential", cls: "fill-seq", pct: 18.6, val: "448.3 MB" },
-              { name: "luxd Regional", cls: "fill-reg", pct: 52.9, val: "1,277.0 MB" },
-              { name: "Mojang Vanilla 26.3", cls: "fill-van", pct: 100, val: "2,413.2 MB" }
+              { name: "luxd Sequential", cls: "fill-seq", pct: 9.8, val: "239.1 MB" },
+              { name: "luxd Regional", cls: "fill-reg", pct: 25.0, val: "606.9 MB" },
+              { name: "Mojang Vanilla 26.3", cls: "fill-van", pct: 100, val: "2,429.1 MB" }
             ]
           }
         ],
         headers: ["Engine", "Cold Boot", "4-Wave Storm", "Chunks Delivered", "Rate", "Peak RAM"],
         rows: [
-          ["luxd Regional (12t/6c/4io)", "621.6 ms", "30.45 s", "6,635", "217.9 / s", "1,277.0 MB"],
-          ["luxd Sequential (1t/0c/2io)", "631.7 ms", "44.45 s", "3,984", "89.6 / s", "448.3 MB"],
-          ["Mojang Vanilla 26.3 (JVM)", "10,950.9 ms", "81.22 s", "1,507", "18.6 / s", "2,413.2 MB"]
+          ["luxd Regional (12t/6c/4io)", "693.7 ms", "15.98 s", "7,262", "454.5 / s", "606.9 MB"],
+          ["luxd Sequential (1t/0c/2io)", "632.3 ms", "28.85 s", "3,984", "138.1 / s", "239.1 MB"],
+          ["Mojang Vanilla 26.3 (JVM)", "10,705.1 ms", "81.22 s", "1,244", "15.3 / s", "2,429.1 MB"]
         ]
       },
       scaling: {
         title: "RegionScheduler Core Scaling Matrix (9 Regions × 120 AI Mobs = 1,080 Mobs)",
-        badge: "5.20x throughput scaling · 6.95 mspt under 1,080 mobs",
+        badge: "5.32x throughput scaling · 387.7 TPS / 2.579 mspt at 8t/4c",
         bars: [
           {
             label: "Sustained Uncapped World TPS (higher is better)",
             rows: [
-              { name: "Regional 12t / 6c", cls: "fill-reg", pct: 100, val: "143.9 TPS (5.20x)" },
-              { name: "Regional 8t / 4c", cls: "fill-reg", pct: 93.4, val: "134.4 TPS (4.86x)" },
-              { name: "Regional 4t / 2c", cls: "fill-reg", pct: 63.1, val: "90.8 TPS (3.28x)" },
-              { name: "Regional 2t / 2c", cls: "fill-reg", pct: 34.5, val: "49.6 TPS (1.79x)" },
-              { name: "Sequential 1-Core", cls: "fill-seq", pct: 19.2, val: "27.6 TPS (1.00x)" }
+              { name: "Regional 8t / 4c", cls: "fill-reg", pct: 100, val: "387.7 TPS (5.32x)" },
+              { name: "Regional 12t / 6c", cls: "fill-reg", pct: 97.0, val: "375.9 TPS (5.16x)" },
+              { name: "Regional 4t / 2c", cls: "fill-reg", pct: 63.9, val: "247.6 TPS (3.40x)" },
+              { name: "Regional 2t / 2c", cls: "fill-reg", pct: 33.6, val: "130.4 TPS (1.79x)" },
+              { name: "Sequential 1-Core", cls: "fill-seq", pct: 18.8, val: "72.8 TPS (1.00x)" }
             ]
           }
         ],
         headers: ["Topology", "200 Ticks Wall", "World TPS", "Avg MSPT", "Speedup"],
         rows: [
-          ["Sequential (1 core)", "7,233.7 ms", "27.6 TPS", "36.168 ms", "1.00x"],
-          ["Regional (2t / 2c)", "4,035.9 ms", "49.6 TPS", "20.180 ms", "1.79x"],
-          ["Regional (4t / 2c)", "2,204.6 ms", "90.8 TPS", "11.017 ms", "3.28x"],
-          ["Regional (8t / 4c)", "1,488.0 ms", "134.4 TPS", "7.440 ms", "4.86x"],
-          ["Regional (12t / 6c)", "1,390.0 ms", "143.9 TPS", "6.950 ms", "5.20x"]
+          ["Regional (8t / 4c)", "517.3 ms", "387.7 TPS", "2.579 ms", "5.32x"],
+          ["Regional (12t / 6c)", "533.0 ms", "375.9 TPS", "2.661 ms", "5.16x"],
+          ["Regional (4t / 2c)", "809.3 ms", "247.6 TPS", "4.040 ms", "3.40x"],
+          ["Regional (2t / 2c)", "1,535.0 ms", "130.4 TPS", "7.671 ms", "1.79x"],
+          ["Sequential (1 core)", "2,746.3 ms", "72.8 TPS", "13.731 ms", "1.00x"]
         ]
       },
       mobs600: {
         title: "600 AI Mobs Direct Parity Sprint (200 Uncapped Ticks Across 4 Regions)",
-        badge: "2.61x faster than Vanilla 26.3 · 3.33x faster than 1-Core",
+        badge: "8.06x faster than Vanilla 26.3 · 1-Core beats Vanilla by 2.38x",
         bars: [
           {
             label: "Simulated TPS under 600 Zombies/Skeletons/Creepers/Sheep (higher is better)",
             rows: [
-              { name: "luxd Regional (12t/6c)", cls: "fill-reg", pct: 100, val: "169.7 TPS (5.89 mspt)" },
-              { name: "Mojang Vanilla 26.3 (-Xmx2G)", cls: "fill-van", pct: 38.3, val: "65.0 TPS (15.36 mspt)" },
-              { name: "luxd Sequential (1-Core)", cls: "fill-seq", pct: 30.1, val: "51.0 TPS (19.62 mspt)" }
+              { name: "luxd Regional (12t/6c)", cls: "fill-reg", pct: 100, val: "475.5 TPS (2.10 mspt)" },
+              { name: "luxd Sequential (1-Core)", cls: "fill-seq", pct: 29.6, val: "140.6 TPS (7.11 mspt)" },
+              { name: "Mojang Vanilla 26.3 (-Xmx2G)", cls: "fill-van", pct: 12.4, val: "59.0 TPS (16.68 mspt)" }
             ]
           }
         ],
         headers: ["Engine", "TPS", "Avg MSPT", "Relative Speed"],
         rows: [
-          ["luxd Regional (12t/6c)", "169.7 TPS", "5.892 ms", "2.61x vs Vanilla"],
-          ["Mojang Vanilla 26.3 (JVM)", "65.0 TPS", "15.360 ms", "1.00x baseline"],
-          ["luxd Sequential (1-Core)", "51.0 TPS", "19.624 ms", "0.78x"]
+          ["luxd Regional (12t/6c)", "475.5 TPS", "2.103 ms", "8.06x vs Vanilla"],
+          ["luxd Sequential (1-Core)", "140.6 TPS", "7.113 ms", "2.38x vs Vanilla"],
+          ["Mojang Vanilla 26.3 (JVM)", "59.0 TPS", "16.680 ms", "1.00x baseline"]
         ]
       },
       bots32: {
         title: "32-Bot Simultaneous Join & Cross-Region Movement",
-        badge: "30.3x lower median login latency · 76.4x chunk rate",
+        badge: "120.0 MB Regional / 90.0 MB Sequential · 524.8 ms median join",
         bars: [
           {
             label: "Median Join Latency (ms — lower is better)",
             rows: [
-              { name: "luxd Regional (12t/6c/4io)", cls: "fill-reg", pct: 3.3, val: "544.2 ms" },
-              { name: "luxd Sequential (1t/0c/2io)", cls: "fill-seq", pct: 4.5, val: "739.7 ms" },
-              { name: "Mojang Vanilla 26.3 (-Xmx2G)", cls: "fill-van", pct: 100, val: "16,480.4 ms" }
+              { name: "luxd Regional (12t/6c/4io)", cls: "fill-reg", pct: 3.2, val: "524.8 ms" },
+              { name: "luxd Sequential (1t/0c/2io)", cls: "fill-seq", pct: 4.4, val: "719.5 ms" },
+              { name: "Mojang Vanilla 26.3 (baseline)", cls: "fill-van", pct: 100, val: "16,480.4 ms" }
             ]
           }
         ],
         headers: ["Engine", "Boot", "RAM (Idle → Peak)", "32-Join Total", "Chunks / sec", "Alive"],
         rows: [
-          ["luxd Regional (12t/6c/4io)", "764.5 ms", "34.4 → 161.9 MB", "897.9 ms", "3,508.0 / s", "32 / 32"],
-          ["luxd Sequential (1t/0c/2io)", "610.7 ms", "33.8 → 122.0 MB", "766.3 ms", "3,755.3 / s", "32 / 32"],
-          ["Mojang Vanilla 26.3 (JVM)", "8,614.4 ms", "729.8 → 818.0 MB", "16,491.1 ms", "45.9 / s", "32 / 32"]
+          ["luxd Regional (12t/6c/4io)", "789.8 ms", "34.4 → 120.0 MB", "825.9 ms", "3,633.9 / s", "32 / 32"],
+          ["luxd Sequential (1t/0c/2io)", "612.5 ms", "33.8 → 90.0 MB", "723.4 ms", "3,841.0 / s", "32 / 32"],
+          ["Mojang Vanilla 26.3 (baseline)", "8,614.4 ms", "729.8 → 818.0 MB", "16,491.1 ms", "45.9 / s", "32 / 32"]
         ]
       }
     };

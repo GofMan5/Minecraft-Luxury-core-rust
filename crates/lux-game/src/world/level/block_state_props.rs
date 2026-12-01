@@ -10,13 +10,144 @@ use lux_nbt::{CompoundTag, Tag};
 
 use crate::world::phys::voxel_shape::VoxelShape;
 
+const FLAG_AIR: u8 = 1 << 0;
+const FLAG_CAN_OCCLUDE: u8 = 1 << 1;
+const FLAG_WATER: u8 = 1 << 2;
+const FLAG_LAVA: u8 = 1 << 3;
+
+const COL_EMPTY: u8 = 0;
+const COL_FULL_CUBE: u8 = 1;
+const COL_SLAB_BOTTOM: u8 = 2;
+const COL_SLAB_TOP: u8 = 3;
+const COL_REPEATER: u8 = 4;
+const COL_CARPET: u8 = 5;
+const COL_SNOW_BASE: u8 = 6; // + (layers - 2), layers in 2..=8 -> 6..=12
+const COL_CHEST: u8 = 13;
+const COL_FENCE_WALL: u8 = 14;
+const COL_FENCE_GATE_CLOSED: u8 = 15;
+const COL_FARMLAND: u8 = 16;
+const COL_BED: u8 = 17;
+const COL_THIN_N: u8 = 18;
+const COL_THIN_S: u8 = 19;
+const COL_THIN_W: u8 = 20;
+const COL_THIN_E: u8 = 21;
+const COL_TRAPDOOR_TOP: u8 = 22;
+const COL_TRAPDOOR_BOTTOM: u8 = 23;
+const COL_STAIRS_BASE: u8 = 24; // + (if top { 4 } else { 0 }) + dir (N=0,S=1,W=2,E=3) -> 24..=31
+
+const BOX_EMPTY: &[[f64; 6]] = &[];
+const BOX_FULL_CUBE: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+const BOX_SLAB_BOTTOM: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]];
+const BOX_SLAB_TOP: &[[f64; 6]] = &[[0.0, 0.5, 0.0, 1.0, 1.0, 1.0]];
+const BOX_REPEATER: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 2.0 / 16.0, 1.0]];
+const BOX_CARPET: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 1.0 / 16.0, 1.0]];
+const BOX_SNOW_2: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 2.0 / 16.0, 1.0]];
+const BOX_SNOW_3: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 4.0 / 16.0, 1.0]];
+const BOX_SNOW_4: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 6.0 / 16.0, 1.0]];
+const BOX_SNOW_5: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 8.0 / 16.0, 1.0]];
+const BOX_SNOW_6: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 10.0 / 16.0, 1.0]];
+const BOX_SNOW_7: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 12.0 / 16.0, 1.0]];
+const BOX_SNOW_8: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 14.0 / 16.0, 1.0]];
+const BOX_CHEST: &[[f64; 6]] = &[[
+    1.0 / 16.0,
+    0.0,
+    1.0 / 16.0,
+    15.0 / 16.0,
+    14.0 / 16.0,
+    15.0 / 16.0,
+]];
+const BOX_FENCE_WALL: &[[f64; 6]] = &[[
+    4.0 / 16.0,
+    0.0,
+    4.0 / 16.0,
+    12.0 / 16.0,
+    24.0 / 16.0,
+    12.0 / 16.0,
+]];
+const BOX_FENCE_GATE_CLOSED: &[[f64; 6]] = &[[0.0, 0.0, 6.0 / 16.0, 1.0, 24.0 / 16.0, 10.0 / 16.0]];
+const BOX_FARMLAND: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 15.0 / 16.0, 1.0]];
+const BOX_BED: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 9.0 / 16.0, 1.0]];
+const BOX_THIN_N: &[[f64; 6]] = &[[0.0, 0.0, 13.0 / 16.0, 1.0, 1.0, 1.0]];
+const BOX_THIN_S: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 1.0, 3.0 / 16.0]];
+const BOX_THIN_W: &[[f64; 6]] = &[[13.0 / 16.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+const BOX_THIN_E: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 3.0 / 16.0, 1.0, 1.0]];
+const BOX_TRAPDOOR_TOP: &[[f64; 6]] = &[[0.0, 13.0 / 16.0, 0.0, 1.0, 1.0, 1.0]];
+const BOX_TRAPDOOR_BOTTOM: &[[f64; 6]] = &[[0.0, 0.0, 0.0, 1.0, 3.0 / 16.0, 1.0]];
+const BOX_STAIRS_B_N: &[[f64; 6]] = &[
+    [0.0, 0.0, 0.0, 1.0, 0.5, 1.0],
+    [0.0, 0.5, 0.0, 1.0, 1.0, 0.5],
+];
+const BOX_STAIRS_B_S: &[[f64; 6]] = &[
+    [0.0, 0.0, 0.0, 1.0, 0.5, 1.0],
+    [0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+];
+const BOX_STAIRS_B_W: &[[f64; 6]] = &[
+    [0.0, 0.0, 0.0, 1.0, 0.5, 1.0],
+    [0.0, 0.5, 0.0, 0.5, 1.0, 1.0],
+];
+const BOX_STAIRS_B_E: &[[f64; 6]] = &[
+    [0.0, 0.0, 0.0, 1.0, 0.5, 1.0],
+    [0.5, 0.5, 0.0, 1.0, 1.0, 1.0],
+];
+const BOX_STAIRS_T_N: &[[f64; 6]] = &[
+    [0.0, 0.5, 0.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 1.0, 0.5, 0.5],
+];
+const BOX_STAIRS_T_S: &[[f64; 6]] = &[
+    [0.0, 0.5, 0.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.5, 1.0, 0.5, 1.0],
+];
+const BOX_STAIRS_T_W: &[[f64; 6]] = &[
+    [0.0, 0.5, 0.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.5, 0.5, 1.0],
+];
+const BOX_STAIRS_T_E: &[[f64; 6]] = &[
+    [0.0, 0.5, 0.0, 1.0, 1.0, 1.0],
+    [0.5, 0.0, 0.0, 1.0, 0.5, 1.0],
+];
+
+static COLLISION_PRESETS: [&[[f64; 6]]; 32] = [
+    BOX_EMPTY,
+    BOX_FULL_CUBE,
+    BOX_SLAB_BOTTOM,
+    BOX_SLAB_TOP,
+    BOX_REPEATER,
+    BOX_CARPET,
+    BOX_SNOW_2,
+    BOX_SNOW_3,
+    BOX_SNOW_4,
+    BOX_SNOW_5,
+    BOX_SNOW_6,
+    BOX_SNOW_7,
+    BOX_SNOW_8,
+    BOX_CHEST,
+    BOX_FENCE_WALL,
+    BOX_FENCE_GATE_CLOSED,
+    BOX_FARMLAND,
+    BOX_BED,
+    BOX_THIN_N,
+    BOX_THIN_S,
+    BOX_THIN_W,
+    BOX_THIN_E,
+    BOX_TRAPDOOR_TOP,
+    BOX_TRAPDOOR_BOTTOM,
+    BOX_STAIRS_B_N,
+    BOX_STAIRS_B_S,
+    BOX_STAIRS_B_W,
+    BOX_STAIRS_B_E,
+    BOX_STAIRS_T_N,
+    BOX_STAIRS_T_S,
+    BOX_STAIRS_T_W,
+    BOX_STAIRS_T_E,
+];
+
 #[derive(Debug, Clone, Copy)]
 pub struct StateMeta {
     pub block_id: u16,
     pub light_emission: u8,
     pub light_dampening: u8,
-    pub can_occlude: bool,
-    pub air: bool,
+    pub flags: u8,
+    pub collision_id: u8,
 }
 
 static STATE_TABLE: OnceLock<Box<[StateMeta]>> = OnceLock::new();
@@ -27,26 +158,160 @@ fn build_state_table() -> Box<[StateMeta]> {
     for (block_idx, block) in BLOCKS.iter().enumerate() {
         let name = BLOCK.name(block_idx as i32).unwrap_or("minecraft:air");
         let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+        let is_water = bare == "water";
+        let is_lava = bare == "lava";
+        let air = matches!(bare, "air" | "cave_air" | "void_air");
         let next_first = BLOCKS
             .get(block_idx + 1)
             .map_or(STATE_COUNT, |b| b.first_state);
         for state_id in block.first_state..next_first {
             let props = decode_props_slice(block.properties, state_id - block.first_state);
             let lit = prop_value(&props, "lit") == Some("true");
-            let air = matches!(bare, "air" | "cave_air" | "void_air");
             let emission = compute_emission(bare, &props, lit);
             let (dampening, can_occlude) = compute_opacity(bare, &props, air);
+            let flags = (u8::from(air) * FLAG_AIR)
+                | (u8::from(can_occlude) * FLAG_CAN_OCCLUDE)
+                | (u8::from(is_water) * FLAG_WATER)
+                | (u8::from(is_lava) * FLAG_LAVA);
+            let collision_id = compute_collision_id(bare, &props, air);
             table.push(StateMeta {
                 block_id: block_idx as u16,
                 light_emission: emission,
                 light_dampening: dampening,
-                can_occlude,
-                air,
+                flags,
+                collision_id,
             });
         }
     }
     debug_assert_eq!(table.len(), STATE_COUNT as usize);
     table.into_boxed_slice()
+}
+
+fn compute_collision_id(bare: &str, props: &[(&str, &str)], air: bool) -> u8 {
+    if air || matches!(bare, "water" | "lava" | "moving_piston") {
+        return COL_EMPTY;
+    }
+    if matches!(bare, "repeater" | "comparator") {
+        return COL_REPEATER;
+    }
+    if matches!(
+        bare,
+        "torch"
+            | "wall_torch"
+            | "soul_torch"
+            | "soul_wall_torch"
+            | "redstone_torch"
+            | "redstone_wall_torch"
+            | "copper_torch"
+            | "copper_wall_torch"
+            | "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "dead_bush"
+            | "dandelion"
+            | "poppy"
+            | "wheat"
+            | "carrots"
+            | "potatoes"
+            | "beetroots"
+            | "sugar_cane"
+            | "vine"
+            | "rail"
+            | "powered_rail"
+            | "detector_rail"
+            | "activator_rail"
+            | "lever"
+            | "redstone_wire"
+            | "cobweb"
+    ) || bare.ends_with("_sapling")
+        || bare.ends_with("_button")
+        || bare.ends_with("_pressure_plate")
+        || bare.ends_with("_sign")
+        || bare.ends_with("_banner")
+    {
+        return COL_EMPTY;
+    }
+    if bare.ends_with("_slab") {
+        return match prop_value(props, "type") {
+            Some("top") => COL_SLAB_TOP,
+            Some("double") => COL_FULL_CUBE,
+            _ => COL_SLAB_BOTTOM,
+        };
+    }
+    if bare.ends_with("_carpet") {
+        return COL_CARPET;
+    }
+    if bare == "snow" {
+        let layers = prop_value(props, "layers")
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(1);
+        return if layers <= 1 {
+            COL_EMPTY
+        } else {
+            COL_SNOW_BASE + (layers.min(8) - 2)
+        };
+    }
+    if matches!(bare, "chest" | "trapped_chest" | "ender_chest") {
+        return COL_CHEST;
+    }
+    if bare.ends_with("_fence") || bare.ends_with("_wall") {
+        return COL_FENCE_WALL;
+    }
+    if bare.ends_with("_fence_gate") {
+        return if prop_value(props, "open") == Some("true") {
+            COL_EMPTY
+        } else {
+            COL_FENCE_GATE_CLOSED
+        };
+    }
+    if bare.ends_with("_trapdoor") {
+        if prop_value(props, "open") == Some("true") {
+            return match prop_value(props, "facing") {
+                Some("north") => COL_THIN_N,
+                Some("south") => COL_THIN_S,
+                Some("west") => COL_THIN_W,
+                _ => COL_THIN_E,
+            };
+        }
+        return if prop_value(props, "half") == Some("top") {
+            COL_TRAPDOOR_TOP
+        } else {
+            COL_TRAPDOOR_BOTTOM
+        };
+    }
+    if bare.ends_with("_door") {
+        if prop_value(props, "open") == Some("true") {
+            return COL_THIN_E;
+        }
+        return match prop_value(props, "facing").unwrap_or("north") {
+            "south" => COL_THIN_S,
+            "west" => COL_THIN_W,
+            "east" => COL_THIN_E,
+            _ => COL_THIN_N,
+        };
+    }
+    if bare.ends_with("_stairs") {
+        let top_off = if prop_value(props, "half") == Some("top") {
+            4
+        } else {
+            0
+        };
+        let dir_off = match prop_value(props, "facing") {
+            Some("south") => 1,
+            Some("west") => 2,
+            Some("east") => 3,
+            _ => 0,
+        };
+        return COL_STAIRS_BASE + top_off + dir_off;
+    }
+    if matches!(bare, "farmland" | "dirt_path") {
+        return COL_FARMLAND;
+    }
+    if bare.ends_with("_bed") {
+        return COL_BED;
+    }
+    COL_FULL_CUBE
 }
 
 fn state_table() -> &'static [StateMeta] {
@@ -293,21 +558,44 @@ pub fn light_dampening(state: u16) -> u8 {
 
 #[inline]
 pub fn can_occlude(state: u16) -> bool {
-    state_meta(state).can_occlude
+    (state_meta(state).flags & FLAG_CAN_OCCLUDE) != 0
 }
 
 #[inline]
 pub fn is_air(state: u16) -> bool {
-    state_meta(state).air
+    (state_meta(state).flags & FLAG_AIR) != 0
+}
+
+#[inline]
+pub fn is_water_state(state: u16) -> bool {
+    (state_meta(state).flags & FLAG_WATER) != 0
+}
+
+#[inline]
+pub fn is_lava_state(state: u16) -> bool {
+    (state_meta(state).flags & FLAG_LAVA) != 0
+}
+
+#[inline]
+pub fn is_liquid_state(state: u16) -> bool {
+    (state_meta(state).flags & (FLAG_WATER | FLAG_LAVA)) != 0
 }
 
 pub fn default_state_by_name(name: &str) -> Option<u16> {
-    let full = if name.contains(':') {
-        name.to_string()
+    let map = block_lookup_map();
+    let block_id = if name.contains(':') {
+        *map.get(name)?
+    } else if name.len() <= 118 {
+        let mut buf = [0u8; 128];
+        let prefix = b"minecraft:";
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()..prefix.len() + name.len()].copy_from_slice(name.as_bytes());
+        let key = std::str::from_utf8(&buf[..prefix.len() + name.len()]).ok()?;
+        *map.get(key)?
     } else {
-        format!("minecraft:{name}")
+        let full = format!("minecraft:{name}");
+        *map.get(full.as_str())?
     };
-    let &block_id = block_lookup_map().get(full.as_str())?;
     Some(BLOCKS[usize::from(block_id)].default_state as u16)
 }
 
@@ -763,142 +1051,19 @@ pub fn block_behaviour(state: u16) -> BlockBehaviour {
     }
 }
 
+#[inline]
+pub fn collision_boxes(state: u16) -> &'static [[f64; 6]] {
+    COLLISION_PRESETS[usize::from(state_meta(state).collision_id)]
+}
+
+#[inline]
 pub fn collision_shape(state: u16) -> VoxelShape {
-    let name = block_name(state);
-    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-    if is_air(state) || matches!(bare, "water" | "lava" | "moving_piston") {
-        return VoxelShape::empty();
+    let boxes = collision_boxes(state);
+    if boxes.is_empty() {
+        VoxelShape::empty()
+    } else {
+        VoxelShape::from_boxes(boxes.to_vec())
     }
-    if matches!(bare, "repeater" | "comparator") {
-        return VoxelShape::from_pixels(0.0, 0.0, 0.0, 16.0, 2.0, 16.0);
-    }
-    if matches!(
-        bare,
-        "torch"
-            | "wall_torch"
-            | "soul_torch"
-            | "soul_wall_torch"
-            | "redstone_torch"
-            | "redstone_wall_torch"
-            | "copper_torch"
-            | "copper_wall_torch"
-            | "short_grass"
-            | "tall_grass"
-            | "fern"
-            | "large_fern"
-            | "dead_bush"
-            | "dandelion"
-            | "poppy"
-            | "wheat"
-            | "carrots"
-            | "potatoes"
-            | "beetroots"
-            | "sugar_cane"
-            | "vine"
-            | "rail"
-            | "powered_rail"
-            | "detector_rail"
-            | "activator_rail"
-            | "lever"
-            | "redstone_wire"
-            | "cobweb"
-    ) || bare.ends_with("_sapling")
-        || bare.ends_with("_button")
-        || bare.ends_with("_pressure_plate")
-        || bare.ends_with("_sign")
-        || bare.ends_with("_banner")
-    {
-        return VoxelShape::empty();
-    }
-
-    if bare.ends_with("_slab") {
-        return match get_state_property(state, "type") {
-            Some("top") => VoxelShape::from_pixels(0.0, 8.0, 0.0, 16.0, 16.0, 16.0),
-            Some("double") => VoxelShape::full_cube(),
-            _ => VoxelShape::from_pixels(0.0, 0.0, 0.0, 16.0, 8.0, 16.0),
-        };
-    }
-    if bare.ends_with("_carpet") {
-        return VoxelShape::from_pixels(0.0, 0.0, 0.0, 16.0, 1.0, 16.0);
-    }
-    if bare == "snow" {
-        let layers: f64 = get_state_property(state, "layers")
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(1.0);
-        return if layers <= 1.0 {
-            VoxelShape::empty()
-        } else {
-            VoxelShape::from_pixels(0.0, 0.0, 0.0, 16.0, (layers - 1.0) * 2.0, 16.0)
-        };
-    }
-    if matches!(bare, "chest" | "trapped_chest" | "ender_chest") {
-        return VoxelShape::from_pixels(1.0, 0.0, 1.0, 15.0, 14.0, 15.0);
-    }
-    if bare.ends_with("_fence") || bare.ends_with("_wall") {
-        return VoxelShape::from_pixels(4.0, 0.0, 4.0, 12.0, 24.0, 12.0);
-    }
-    if bare.ends_with("_fence_gate") {
-        if get_state_property(state, "open") == Some("true") {
-            return VoxelShape::empty();
-        }
-        return VoxelShape::from_pixels(0.0, 0.0, 6.0, 16.0, 24.0, 10.0);
-    }
-    if bare.ends_with("_trapdoor") {
-        let open = get_state_property(state, "open") == Some("true");
-        let half = get_state_property(state, "half");
-        if open {
-            return match get_state_property(state, "facing") {
-                Some("north") => VoxelShape::from_pixels(0.0, 0.0, 13.0, 16.0, 16.0, 16.0),
-                Some("south") => VoxelShape::from_pixels(0.0, 0.0, 0.0, 16.0, 16.0, 3.0),
-                Some("west") => VoxelShape::from_pixels(13.0, 0.0, 0.0, 16.0, 16.0, 16.0),
-                _ => VoxelShape::from_pixels(0.0, 0.0, 0.0, 3.0, 16.0, 16.0),
-            };
-        }
-        return if half == Some("top") {
-            VoxelShape::from_pixels(0.0, 13.0, 0.0, 16.0, 16.0, 16.0)
-        } else {
-            VoxelShape::from_pixels(0.0, 0.0, 0.0, 16.0, 3.0, 16.0)
-        };
-    }
-    if bare.ends_with("_door") {
-        let open = get_state_property(state, "open") == Some("true");
-        let facing = get_state_property(state, "facing").unwrap_or("north");
-        if open {
-            return VoxelShape::from_pixels(0.0, 0.0, 0.0, 3.0, 16.0, 16.0);
-        }
-        return match facing {
-            "south" => VoxelShape::from_pixels(0.0, 0.0, 0.0, 16.0, 16.0, 3.0),
-            "west" => VoxelShape::from_pixels(13.0, 0.0, 0.0, 16.0, 16.0, 16.0),
-            "east" => VoxelShape::from_pixels(0.0, 0.0, 0.0, 3.0, 16.0, 16.0),
-            _ => VoxelShape::from_pixels(0.0, 0.0, 13.0, 16.0, 16.0, 16.0),
-        };
-    }
-    if bare.ends_with("_stairs") {
-        let half = get_state_property(state, "half");
-        let (base_y0, base_y1, step_y0, step_y1) = if half == Some("top") {
-            (8.0, 16.0, 0.0, 8.0)
-        } else {
-            (0.0, 8.0, 8.0, 16.0)
-        };
-        let step_box = match get_state_property(state, "facing") {
-            Some("south") => [0.0, step_y0 / 16.0, 0.5, 1.0, step_y1 / 16.0, 1.0],
-            Some("west") => [0.0, step_y0 / 16.0, 0.0, 0.5, step_y1 / 16.0, 1.0],
-            Some("east") => [0.5, step_y0 / 16.0, 0.0, 1.0, step_y1 / 16.0, 1.0],
-            _ => [0.0, step_y0 / 16.0, 0.0, 1.0, step_y1 / 16.0, 0.5],
-        };
-        return VoxelShape::from_boxes(vec![
-            [0.0, base_y0 / 16.0, 0.0, 1.0, base_y1 / 16.0, 1.0],
-            step_box,
-        ]);
-    }
-    if matches!(bare, "farmland" | "dirt_path") {
-        return VoxelShape::from_pixels(0.0, 0.0, 0.0, 16.0, 15.0, 16.0);
-    }
-    if bare.ends_with("_bed") {
-        return VoxelShape::from_pixels(0.0, 0.0, 0.0, 16.0, 9.0, 16.0);
-    }
-
-    VoxelShape::full_cube()
 }
 
 pub fn outline_shape(state: u16) -> VoxelShape {
