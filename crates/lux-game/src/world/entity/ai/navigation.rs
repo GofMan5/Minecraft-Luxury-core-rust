@@ -168,16 +168,43 @@ impl PathNavigation {
         speed_modifier: f64,
         reach_dist: i32,
     ) -> bool {
+        self.move_to_pos_sized_with_reader(
+            reader,
+            cur_pos,
+            target,
+            0.6,
+            mob_height,
+            can_swim,
+            avoid_water,
+            speed_modifier,
+            reach_dist,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_to_pos_sized_with_reader(
+        &mut self,
+        reader: &mut ChunkBlockReader<'_>,
+        cur_pos: Vec3,
+        target: BlockPos,
+        mob_width: f32,
+        mob_height: f32,
+        can_swim: bool,
+        avoid_water: bool,
+        speed_modifier: f64,
+        reach_dist: i32,
+    ) -> bool {
         let start = BlockPos::new(
             mth::floor(cur_pos.x),
             mth::floor(cur_pos.y),
             mth::floor(cur_pos.z),
         );
         let pf = PathFinder::default();
-        if let Some(p) = pf.find_path_with_reader(
+        if let Some(p) = pf.find_path_sized_with_reader(
             reader,
             start,
             target,
+            mob_width,
             mob_height,
             can_swim,
             avoid_water,
@@ -188,6 +215,7 @@ impl PathNavigation {
             self.stuck_ticks = 0;
             true
         } else {
+            self.recompute_cooldown = self.recompute_cooldown.max(10);
             false
         }
     }

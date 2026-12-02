@@ -30,6 +30,9 @@ use crate::world::inventory::player_inventory::PlayerInventory;
 use crate::world::level::border::world_border::WorldBorder;
 use crate::world::level::storage::player_data_storage::{PlayerDataStorage, PlayerSavedData};
 
+pub const GLOBAL_TAB_BROADCAST_LIMIT: usize = 256;
+pub const PLAYER_INFO_BATCH_SIZE: usize = 128;
+
 static NEXT_ENTITY_ID: AtomicI32 = AtomicI32::new(1);
 
 pub fn next_entity_id() -> i32 {
@@ -49,6 +52,7 @@ pub struct ListedPlayer {
     pub allows_listing: bool,
     pub show_hat: bool,
     pub last_sent_latency: i32,
+    pub was_globally_listed: bool,
 }
 
 impl ListedPlayer {
@@ -193,7 +197,7 @@ impl PlayerList {
             return;
         }
         self.latency_tick_counter = 0;
-        if self.players.is_empty() {
+        if self.players.is_empty() || self.players.len() > GLOBAL_TAB_BROADCAST_LIMIT {
             return;
         }
         let mut actions = BitSet::default();
@@ -208,8 +212,13 @@ impl PlayerList {
                 ..Default::default()
             });
         }
-        if let Ok(frame) = PreparedFrame::new(&PlayerInfoUpdate { actions, entries }) {
-            self.broadcast_all(&frame);
+        for chunk in entries.chunks(PLAYER_INFO_BATCH_SIZE) {
+            if let Ok(frame) = PreparedFrame::new(&PlayerInfoUpdate {
+                actions: actions.clone(),
+                entries: chunk.to_vec(),
+            }) {
+                self.broadcast_all(&frame);
+            }
         }
     }
 
@@ -226,24 +235,51 @@ impl PlayerList {
         entity_id: i32,
         name: &str,
     ) {
-        if let Some(cid) = expected_conn_id
-            && let Some(cur) = self.players.get(&uuid)
-            && cur.conn_id != cid
-        {
-            return;
+        if let Some(cid) = expected_conn_id {
+            self.by_conn.swap_remove(&cid);
+            if let Some(cur) = self.players.get(&uuid)
+                && cur.conn_id != cid
+            {
+                return;
+            }
         }
-        if let Some(removed) = self.players.shift_remove(&uuid) {
-            self.by_conn.shift_remove(&removed.conn_id);
+        if let Some(removed) = self.players.swap_remove(&uuid) {
+            self.by_conn.swap_remove(&removed.conn_id);
+            if self.players.len() > GLOBAL_TAB_BROADCAST_LIMIT {
+                if removed.was_globally_listed {
+                    let rm_ent = PreparedFrame::new(&lux_protocol::packets::play::RemoveEntities {
+                        entity_ids: vec![VarInt(entity_id)],
+                    })
+                    .ok();
+                    let rm_info = PreparedFrame::new(&PlayerInfoRemove {
+                        profile_ids: vec![uuid],
+                    })
+                    .ok();
+                    for p in self.players.values() {
+                        if p.was_globally_listed {
+                            if let Some(ref f) = rm_ent {
+                                p.conn.send(f.clone());
+                            }
+                            if let Some(ref f) = rm_info {
+                                p.conn.send(f.clone());
+                            }
+                        }
+                    }
+                }
+                return;
+            }
 
-            let left_msg = ServerPlayer::yellow_message(
-                "multiplayer.player.left",
-                vec![Component::literal(name)],
-            );
-            if let Ok(f) = PreparedFrame::new(&SystemChat {
-                content: left_msg,
-                overlay: false,
-            }) {
-                self.broadcast_all(&f);
+            if removed.was_globally_listed {
+                let left_msg = ServerPlayer::yellow_message(
+                    "multiplayer.player.left",
+                    vec![Component::literal(name)],
+                );
+                if let Ok(f) = PreparedFrame::new(&SystemChat {
+                    content: left_msg,
+                    overlay: false,
+                }) {
+                    self.broadcast_all(&f);
+                }
             }
             if let Ok(f) = PreparedFrame::new(&lux_protocol::packets::play::RemoveEntities {
                 entity_ids: vec![VarInt(entity_id)],
@@ -279,6 +315,10 @@ fn all_player_info_actions() -> BitSet {
 /// (`docs/protocol/03-play-join.md` §4 & §21) and handing ownership to the spawn `RegionWorld`.
 #[allow(clippy::too_many_arguments)]
 // port: net.minecraft.server.players.PlayerList#placeNewPlayer h=4cf929c6
+/// (dim_id, dimension_identifier, dimension_type_id, sea_level, is_flat)
+pub type DimensionJoinInfo = (u16, Identifier, i32, i32, bool);
+
+#[allow(clippy::too_many_arguments)]
 pub fn place_new_player(
     player_list: &mut PlayerList,
     scheduler: &RegionScheduler,
@@ -304,6 +344,61 @@ pub fn place_new_player(
     server_data_packet: Option<&lux_protocol::packets::play::ServerData>,
     player_storage: Option<&PlayerDataStorage>,
 ) {
+    place_new_player_in_dimensions(
+        player_list,
+        scheduler,
+        region_shift,
+        conn,
+        profile,
+        client_info,
+        transferred,
+        spawn_pos,
+        default_mode,
+        difficulty,
+        online_mode,
+        world_seed,
+        operators,
+        commands,
+        clock,
+        border,
+        tick_rate,
+        scoreboard,
+        bossbars,
+        gamerules,
+        pack,
+        server_data_packet,
+        player_storage,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place_new_player_in_dimensions(
+    player_list: &mut PlayerList,
+    scheduler: &RegionScheduler,
+    region_shift: u8,
+    conn: ConnRef,
+    profile: GameProfile,
+    client_info: lux_protocol::packets::common::ClientInformation,
+    transferred: bool,
+    spawn_pos: Vec3,
+    default_mode: GameType,
+    difficulty: lux_protocol::packets::play::Difficulty,
+    online_mode: bool,
+    world_seed: i64,
+    operators: &[Uuid],
+    commands: &Commands,
+    clock: &WorldClock,
+    border: &WorldBorder,
+    tick_rate: &crate::commands::tick_rate::SharedTickRateManager,
+    scoreboard: &crate::world::scores::scoreboard::SharedScoreboard,
+    bossbars: &crate::world::scores::bossbar::SharedBossBars,
+    gamerules: &crate::world::level::gamerules::SharedGameRules,
+    pack: &VanillaPack,
+    server_data_packet: Option<&lux_protocol::packets::play::ServerData>,
+    player_storage: Option<&PlayerDataStorage>,
+    dim_resolver: Option<&dyn Fn(&str) -> DimensionJoinInfo>,
+) {
     let eid = next_entity_id();
     let saved_data: Option<PlayerSavedData> =
         player_storage.and_then(|st| st.load(profile.id).ok().flatten());
@@ -311,6 +406,10 @@ pub fn place_new_player(
     let initial_yaw = saved_data.as_ref().map_or(0.0, |d| d.y_rot);
     let initial_pitch = saved_data.as_ref().map_or(0.0, |d| d.x_rot);
     let initial_mode = saved_data.as_ref().map_or(default_mode, |d| d.game_mode);
+    let (dim_id, spawn_dim, dim_type, sea_level, is_flat) = match (&saved_data, dim_resolver) {
+        (Some(d), Some(resolve)) if d.dimension != "minecraft:overworld" => resolve(&d.dimension),
+        _ => (0, Identifier::vanilla("overworld"), 0, -63, true),
+    };
 
     let perm_level = if operators.contains(&profile.id) {
         4
@@ -331,6 +430,8 @@ pub fn place_new_player(
         client_info,
         conn.clone(),
     );
+    sp.dim_id = dim_id;
+    sp.dimension = spawn_dim.clone();
     sp.player.living.entity.y_rot = initial_yaw;
     sp.player.living.entity.x_rot = initial_pitch;
     sp.player.skin_parts = sp.client_info.model_customisation;
@@ -343,6 +444,7 @@ pub fn place_new_player(
     }
 
     let player_uuid = profile.id;
+    let global_broadcast = player_list.players.len() < GLOBAL_TAB_BROADCAST_LIMIT;
     let listed = ListedPlayer {
         conn_id: conn.id(),
         entity_id: eid,
@@ -353,13 +455,19 @@ pub fn place_new_player(
         allows_listing,
         show_hat,
         last_sent_latency: conn.common().latency(),
+        was_globally_listed: global_broadcast,
     };
 
-    let existing_entries: Vec<PlayerInfoEntry> = player_list
-        .players
-        .values()
-        .map(ListedPlayer::to_info_entry)
-        .collect();
+    let existing_entries: Vec<PlayerInfoEntry> = if global_broadcast {
+        player_list
+            .players
+            .values()
+            .filter(|p| p.was_globally_listed)
+            .map(ListedPlayer::to_info_entry)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let joiner_entry = listed.to_info_entry();
 
     conn.suspend_flushing();
@@ -386,16 +494,16 @@ pub fn place_new_player(
         show_death_screen: true,
         do_limited_crafting: false,
         spawn_info: CommonPlayerSpawnInfo {
-            dimension_type: 0, // sorted: overworld is index 0
-            dimension: Identifier::vanilla("overworld"),
+            dimension_type: dim_type,
+            dimension: spawn_dim,
             seed: obfuscate_seed(world_seed),
             game_type: initial_mode,
             previous_game_type: OptionalVarInt(None),
             is_debug: false,
-            is_flat: true,
+            is_flat,
             last_death_location: None,
             portal_cooldown: 0,
-            sea_level: -63,
+            sea_level,
         },
         online_mode,
         enforces_secure_chat: false,
@@ -437,13 +545,17 @@ pub fn place_new_player(
     conn.send(commands.packet_frame(perm_level));
 
     // 10. system_chat joined -> existing players BEFORE inserting joiner
-    let joined_msg =
-        ServerPlayer::yellow_message("multiplayer.player.joined", vec![Component::literal(&name)]);
-    if let Ok(joined_frame) = PreparedFrame::new(&SystemChat {
-        content: joined_msg,
-        overlay: false,
-    }) {
-        player_list.broadcast_all(&joined_frame);
+    if global_broadcast {
+        let joined_msg = ServerPlayer::yellow_message(
+            "multiplayer.player.joined",
+            vec![Component::literal(&name)],
+        );
+        if let Ok(joined_frame) = PreparedFrame::new(&SystemChat {
+            content: joined_msg,
+            overlay: false,
+        }) {
+            player_list.broadcast_all(&joined_frame);
+        }
     }
 
     // 11. player_position (initial teleport id = 1)
@@ -459,19 +571,23 @@ pub fn place_new_player(
     player_list.players.insert(uuid, listed);
 
     let all_actions = all_player_info_actions();
-    // 13. existing players -> joiner
-    if !existing_entries.is_empty() {
+    // 13. existing players -> joiner (batched so tab lists stay below `MAX_FRAME_BODY`)
+    for batch in existing_entries.chunks(PLAYER_INFO_BATCH_SIZE) {
         send(PreparedFrame::new(&PlayerInfoUpdate {
             actions: all_actions.clone(),
-            entries: existing_entries,
+            entries: batch.to_vec(),
         }));
     }
-    // 14. joiner -> everyone including joiner
+    // 14. joiner -> everyone (or joiner self-entry only above global broadcast cap)
     if let Ok(joiner_info) = PreparedFrame::new(&PlayerInfoUpdate {
         actions: all_actions,
         entries: vec![joiner_entry],
     }) {
-        player_list.broadcast_all(&joiner_info);
+        if global_broadcast {
+            player_list.broadcast_all(&joiner_info);
+        } else {
+            conn.send(joiner_info);
+        }
     }
 
     // 15. initialize_border
@@ -569,7 +685,9 @@ pub fn place_new_player(
 
     // 24. container_set_content (window 0, 46 slots)
     let win0_items = sp.containers.snapshot_slots(&sp.player.inventory);
-    sp.containers.last_sent_slots = win0_items.clone();
+    if win0_items.iter().any(|s| !s.is_empty()) {
+        sp.containers.last_sent_slots = win0_items.clone();
+    }
     send(PreparedFrame::new(&ContainerSetContent {
         container_id: 0,
         state_id: sp.containers.state_id,
@@ -584,9 +702,21 @@ pub fn place_new_player(
     // Transfer player ownership to its spawn RegionWorld BEFORE switching IO thread's route.
     let mut sp = sp;
     sp.next_play_seq = conn.common().current_play_seq() + 1;
-    let coord = RegionCoord::from_chunk(spawn_chunk, region_shift);
+    let coord = RegionCoord::from_chunk_dim(dim_id, spawn_chunk, region_shift);
+    if global_broadcast {
+        tracing::info!(
+            player = %sp.name(),
+            entity_id = eid,
+            dim = %sp.dimension,
+            x = lux_jcompat::mth::floor(initial_pos.x),
+            y = lux_jcompat::mth::floor(initial_pos.y),
+            z = lux_jcompat::mth::floor(initial_pos.z),
+            "Player joined the game"
+        );
+    }
     scheduler.send_to_region(coord, RegionMsg::SpawnPlayer(Box::new(sp)));
-    conn.common().set_region(coord.rx, coord.rz);
+    conn.common()
+        .set_region_dim(coord.dim_id, coord.rx, coord.rz);
 
     // Keep reference to RegionWorld type clean
     let _ = std::mem::size_of::<Arc<RegionWorld>>();

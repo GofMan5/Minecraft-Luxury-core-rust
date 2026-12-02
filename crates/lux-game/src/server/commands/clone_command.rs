@@ -88,30 +88,32 @@ fn execute_clone(
         return Ok(0);
     }
 
-    let dx = max_x - min_x + 1;
-    let dy = max_y - min_y + 1;
-    let dz = max_z - min_z + 1;
-    let vol = i64::from(dx) * i64::from(dy) * i64::from(dz);
-    if vol > MAX_CLONE_BLOCKS {
+    let dx64 = i64::from(max_x) - i64::from(min_x) + 1;
+    let dy64 = i64::from(max_y) - i64::from(min_y) + 1;
+    let dz64 = i64::from(max_z) - i64::from(min_z) + 1;
+    let vol = i128::from(dx64)
+        .saturating_mul(i128::from(dy64))
+        .saturating_mul(i128::from(dz64));
+    if vol > i128::from(MAX_CLONE_BLOCKS) {
         src.send_failure(Component::literal(format!(
             "Too many blocks in the specified area (maximum {MAX_CLONE_BLOCKS}, specified {vol})"
         )));
         return Ok(0);
     }
 
-    let dmin_x = d.x;
-    let dmax_x = d.x + dx - 1;
-    let dmin_y = d.y;
-    let dmax_y = d.y + dy - 1;
-    let dmin_z = d.z;
-    let dmax_z = d.z + dz - 1;
+    let dmin_x = i64::from(d.x);
+    let dmax_x = i64::from(d.x) + dx64 - 1;
+    let dmin_y = i64::from(d.y);
+    let dmax_y = i64::from(d.y) + dy64 - 1;
+    let dmin_z = i64::from(d.z);
+    let dmax_z = i64::from(d.z) + dz64 - 1;
 
-    let overlaps = !(max_x < dmin_x
-        || min_x > dmax_x
-        || max_y < dmin_y
-        || min_y > dmax_y
-        || max_z < dmin_z
-        || min_z > dmax_z);
+    let overlaps = !(i64::from(max_x) < dmin_x
+        || i64::from(min_x) > dmax_x
+        || i64::from(max_y) < dmin_y
+        || i64::from(min_y) > dmax_y
+        || i64::from(max_z) < dmin_z
+        || i64::from(min_z) > dmax_z);
     if overlaps && mode == CloneMode::Normal {
         src.send_failure(Component::literal("Source and destination can not overlap"));
         return Ok(0);

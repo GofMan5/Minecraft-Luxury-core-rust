@@ -2,7 +2,7 @@
 
 use indexmap::IndexSet;
 use lux_core::chat::{Component, TextColor};
-use lux_core::{GameProfile, GameType, Identifier, ItemStack, Vec3};
+use lux_core::{ChunkPos, GameProfile, GameType, Identifier, ItemStack, Vec3};
 use lux_data::builtin_registries::ENTITY_TYPE;
 use lux_jcompat::mth;
 use lux_protocol::codec::OptionalVarInt;
@@ -16,11 +16,11 @@ use lux_protocol::packets::play::{
 };
 
 use crate::advancements::{AdvancementRewards, AdvancementTree, PlayerAdvancements};
-use crate::runtime::chunk_store::ShardedChunkStore;
+use crate::runtime::chunk_store::{ChunkBlockReader, ShardedChunkStore};
 use crate::runtime::entity_dir::EntitySnapshot;
 use crate::server::level::chunk_map::ViewerTracker;
 use crate::server::level::chunk_tracking_view::ChunkTrackingView;
-use crate::server::level::server_player_game_mode::ServerPlayerGameMode;
+use crate::server::level::server_player_game_mode::{BlockActionEffects, ServerPlayerGameMode};
 use crate::server::network::connection::ConnRef;
 use crate::server::network::player_chunk_sender::PlayerChunkSender;
 use crate::stats::StatsCounter;
@@ -78,6 +78,8 @@ pub struct ServerPlayer {
     pub container_state_id: i32,
     pub containers: ContainerState,
     pub game_mode_ctrl: ServerPlayerGameMode,
+    pub dim_id: u16,
+    pub dimension: Identifier,
 
     // Client-loaded gate (03 §17.1)
     pub client_loaded_timeout_timer: i32,
@@ -119,6 +121,7 @@ pub struct ServerPlayer {
     pub pending_reconfigure: bool,
     pub next_play_seq: u64,
     pub reordered_packets: std::collections::BTreeMap<u64, play::Serverbound>,
+    pub last_pub_snapshot: Option<std::sync::Arc<crate::runtime::entity_dir::EntitySnapshot>>,
 }
 
 impl std::fmt::Debug for ServerPlayer {
@@ -155,6 +158,8 @@ impl ServerPlayer {
             container_state_id: 1,
             containers: ContainerState::new(),
             game_mode_ctrl: ServerPlayerGameMode::default(),
+            dim_id: 0,
+            dimension: Identifier::vanilla("overworld"),
             client_loaded_timeout_timer: 60,
             waiting_for_respawn: false,
             awaiting_teleport: 0,
@@ -184,6 +189,7 @@ impl ServerPlayer {
             pending_reconfigure: false,
             next_play_seq: 1,
             reordered_packets: std::collections::BTreeMap::new(),
+            last_pub_snapshot: None,
         }
     }
 
@@ -217,10 +223,11 @@ impl ServerPlayer {
         EntitySnapshot {
             entity_id: e.id,
             uuid: self.player.profile.id,
-            name: self.player.profile.name.clone(),
+            name: std::borrow::Cow::Owned(self.player.profile.name.clone()),
             is_player: true,
             entity_type_id: ENTITY_TYPE.id("minecraft:player").unwrap_or(0),
             extra_data: 0,
+            dim_id: self.dim_id,
             pos: e.pos,
             delta_movement: e.delta_movement,
             y_rot: e.y_rot,
@@ -236,11 +243,83 @@ impl ServerPlayer {
             experience_level: self.player.experience_level,
             tags: e.tags.clone(),
             custom_name: e.custom_name.clone(),
-            sim_data: self.player.collect_non_default_data(),
+            sim_data: std::sync::Arc::from([]),
+            sim_data_version: 0,
             chunk: e.chunk_pos(),
             conn_id: self.conn.id(),
             conn: Some(self.conn.clone()),
+            pairing_packets: std::sync::OnceLock::new(),
         }
+    }
+
+    pub fn update_viewers(
+        &mut self,
+        server_view_distance: i32,
+        entity_broadcast_pct: i32,
+        dir: &crate::runtime::entity_dir::ShardedEntityDirectory,
+    ) {
+        self.update_viewers_capped(server_view_distance, entity_broadcast_pct, dir, None);
+    }
+
+    pub fn update_viewers_capped(
+        &mut self,
+        server_view_distance: i32,
+        entity_broadcast_pct: i32,
+        dir: &crate::runtime::entity_dir::ShardedEntityDirectory,
+        max_viewed_override: Option<usize>,
+    ) {
+        self.viewer_tracker.update_for_viewer_parts_capped(
+            self.player.living.entity.id,
+            self.dim_id,
+            self.player.living.entity.pos,
+            self.client_info.view_distance,
+            self.game_mode,
+            &self.chunk_sender,
+            &self.conn,
+            server_view_distance,
+            entity_broadcast_pct,
+            dir,
+            max_viewed_override,
+        );
+    }
+
+    pub fn tick_game_mode(&mut self, chunks: &ShardedChunkStore) -> BlockActionEffects {
+        let held = self.player.held_item();
+        self.game_mode_ctrl.tick_state(
+            self.player.living.entity.id,
+            held,
+            self.player.living.entity.on_ground,
+            chunks,
+        )
+    }
+
+    /// Publishes an updated snapshot to `dir` ONLY when pose, flags, health, mode, or chunk
+    /// actually changed, eliminating per-tick shard & player directory writes for idle players.
+    pub fn publish_snapshot(&mut self, dir: &crate::runtime::entity_dir::ShardedEntityDirectory) {
+        let e = &self.player.living.entity;
+        if let Some(prev) = &self.last_pub_snapshot
+            && prev.dim_id == self.dim_id
+            && prev.pos == e.pos
+            && prev.delta_movement == e.delta_movement
+            && prev.y_rot == e.y_rot
+            && prev.x_rot == e.x_rot
+            && prev.y_head_rot == self.player.living.y_head_rot
+            && prev.on_ground == e.on_ground
+            && prev.shared_flags == e.shared_flags
+            && prev.pose == e.pose
+            && prev.skin_parts == self.player.skin_parts
+            && prev.main_hand == self.player.main_hand
+            && prev.game_mode == self.game_mode
+            && (prev.health - self.player.living.health).abs() <= 1.0e-5
+            && prev.experience_level == self.player.experience_level
+            && prev.custom_name == e.custom_name
+            && prev.tags == e.tags
+        {
+            return;
+        }
+        let arc = std::sync::Arc::new(self.snapshot());
+        dir.upsert_arc(std::sync::Arc::clone(&arc));
+        self.last_pub_snapshot = Some(arc);
     }
 
     // port: net.minecraft.server.level.ServerPlayer#tick h=ba306b27
@@ -404,6 +483,29 @@ impl ServerPlayer {
         horizontal_collision: bool,
         chunks: Option<&ShardedChunkStore>,
     ) -> Option<f32> {
+        if let Some(store) = chunks {
+            let mut reader = ChunkBlockReader::new(store);
+            self.handle_move_with_reader(
+                new_pos,
+                new_rot,
+                on_ground,
+                horizontal_collision,
+                Some(&mut reader),
+            )
+        } else {
+            self.handle_move_with_reader(new_pos, new_rot, on_ground, horizontal_collision, None)
+        }
+    }
+
+    /// Processes `move_player_*` using a pre-warmed `ChunkBlockReader` cache.
+    pub fn handle_move_with_reader(
+        &mut self,
+        new_pos: Option<[f64; 3]>,
+        new_rot: Option<(f32, f32)>,
+        on_ground: bool,
+        horizontal_collision: bool,
+        reader: Option<&mut ChunkBlockReader<'_>>,
+    ) -> Option<f32> {
         if !self.has_client_loaded() || self.player.living.dead {
             return None;
         }
@@ -498,20 +600,38 @@ impl ServerPlayer {
             if !self.player.abilities.instabuild
                 && !self.player.abilities.mayfly
                 && self.game_mode != GameType::Spectator
-                && let Some(store) = chunks
+                && let Some(r) = reader
             {
                 let start_bb = self.player.living.entity.bounding_box();
+                let delta_vec = Vec3::new(dx, dy, dz);
+                let store = r.store();
+                if store.has_noise_generator() {
+                    let sweep = start_bb.expand_towards_vec(&delta_vec).inflate(1.0e-3);
+                    let min_cx = mth::floor(sweep.min_x) >> 4;
+                    let max_cx = mth::floor(sweep.max_x) >> 4;
+                    let min_cz = mth::floor(sweep.min_z) >> 4;
+                    let max_cz = mth::floor(sweep.max_z) >> 4;
+                    for cx in min_cx..=max_cx {
+                        for cz in min_cz..=max_cz {
+                            if store.is_generating(ChunkPos::new(cx, cz)) {
+                                // Destination chunk is actively generating off-tick: hold position for
+                                // this tick instead of stalling the region thread on GeneratingSlot::wait().
+                                return None;
+                            }
+                        }
+                    }
+                }
                 let step_h = self
                     .player
                     .living
                     .attributes
                     .get_value("minecraft:step_height");
-                let resolved = Entity::collide_movement(
+                let resolved = Entity::collide_movement_with_reader(
                     start_bb,
-                    Vec3::new(dx, dy, dz),
+                    delta_vec,
                     step_h,
                     was_on_ground,
-                    store,
+                    r,
                 );
                 let rem_x = dx - resolved.x;
                 let rem_y = dy - resolved.y;
@@ -592,6 +712,9 @@ impl ServerPlayer {
             if self.containers.container_id == 0 {
                 self.containers.state_id = (self.containers.state_id % 32767) + 1;
                 let stack = self.containers.get_slot(&self.player.inventory, s);
+                if self.containers.last_sent_slots.is_empty() && !stack.is_empty() {
+                    self.containers.last_sent_slots = vec![ItemStack::empty(); 46];
+                }
                 if s < self.containers.last_sent_slots.len() {
                     self.containers.last_sent_slots[s] = stack.clone();
                 }
@@ -686,35 +809,40 @@ impl ServerPlayer {
         let eid = self.entity_id();
         let pos = self.position();
         let range = f64::from(view_distance.clamp(2, 32) * 16);
-        let viewers = entity_dir.query_range_sorted(eid, pos.x, pos.z, range * range);
-
-        if outcome.send_hurt_anim
-            && let Ok(f) = PreparedFrame::new(&HurtAnimation {
+        let hurt_frame = if outcome.send_hurt_anim {
+            PreparedFrame::new(&HurtAnimation {
                 id: eid,
                 yaw: self.player.living.entity.y_rot,
             })
-        {
+            .ok()
+        } else {
+            None
+        };
+        if let Some(f) = &hurt_frame {
             self.conn.send(f.clone());
-            for v in &viewers {
-                if let Some(c) = &v.conn {
-                    c.send(f.clone());
-                }
-            }
         }
-
-        if let Ok(f) = PreparedFrame::new(&DamageEvent {
+        let dmg_frame = PreparedFrame::new(&DamageEvent {
             entity_id: eid,
             source_type: source.kind.fallback_wire_id(),
             source_cause_id: OptionalVarInt(source.causing_entity_id),
             source_direct_id: OptionalVarInt(source.direct_entity_id),
             source_position: source.source_pos.map(|p| [p.x, p.y, p.z]),
-        }) {
+        })
+        .ok();
+        if let Some(f) = &dmg_frame {
             self.conn.send(f.clone());
-            for v in &viewers {
+        }
+        if hurt_frame.is_some() || dmg_frame.is_some() {
+            entity_dir.for_each_in_range(eid, self.dim_id, pos.x, pos.z, range * range, |v| {
                 if let Some(c) = &v.conn {
-                    c.send(f.clone());
+                    if let Some(f) = &hurt_frame {
+                        c.send(f.clone());
+                    }
+                    if let Some(f) = &dmg_frame {
+                        c.send(f.clone());
+                    }
                 }
-            }
+            });
         }
 
         let mut drops = Vec::new();

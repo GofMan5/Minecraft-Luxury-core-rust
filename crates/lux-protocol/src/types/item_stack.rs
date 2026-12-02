@@ -132,9 +132,14 @@ fn read_value(r: &mut &[u8], shape: Shape) -> Result<ComponentValue, DecodeError
                 let ambient = bool::decode(r)?;
                 let show_particles = bool::decode(r)?;
                 let show_icon = bool::decode(r)?;
-                // Skip optional hidden_effect chain if present
+                // Skip optional hidden_effect chain if present (bounded against crafted cycles)
                 let mut has_hidden = bool::decode(r)?;
+                let mut depth = 0usize;
                 while has_hidden {
+                    if depth >= 32 {
+                        return Err(DecodeError::Invalid("Potion hidden_effect depth exceeded"));
+                    }
+                    depth += 1;
                     let _ = read_varint(r)?;
                     let _ = read_varint(r)?;
                     let _ = bool::decode(r)?;
@@ -287,8 +292,8 @@ impl Encode for DataComponentPatch {
 
 impl Decode for DataComponentPatch {
     fn decode(r: &mut &[u8]) -> Result<Self, DecodeError> {
-        let positive = read_varint(r)?;
-        let negative = read_varint(r)?;
+        let positive = read_count(r, 256)?;
+        let negative = read_count(r, 256)?;
         let mut patch = DataComponentPatch::default();
         for _ in 0..positive {
             let t = read_type(r)?;

@@ -10,11 +10,31 @@ use lux_nbt::{CompoundTag, Tag};
 
 use crate::world::phys::voxel_shape::VoxelShape;
 
-const FLAG_AIR: u8 = 1 << 0;
-const FLAG_CAN_OCCLUDE: u8 = 1 << 1;
-const FLAG_WATER: u8 = 1 << 2;
-const FLAG_LAVA: u8 = 1 << 3;
-const FLAG_RANDOM_TICKING: u8 = 1 << 4;
+const FLAG_AIR: u16 = 1 << 0;
+const FLAG_CAN_OCCLUDE: u16 = 1 << 1;
+const FLAG_WATER: u16 = 1 << 2;
+const FLAG_LAVA: u16 = 1 << 3;
+const FLAG_RANDOM_TICKING: u16 = 1 << 4;
+const FLAG_LEAVES: u16 = 1 << 5;
+const FLAG_REDSTONE_CONDUCTOR: u16 = 1 << 6;
+const FLAG_SIGNAL_SOURCE: u16 = 1 << 7;
+const FLAG_DIODE: u16 = 1 << 8;
+const FLAG_WASHABLE: u16 = 1 << 9;
+
+pub const PATH_BLOCKED: u8 = 0;
+pub const PATH_OPEN: u8 = 1;
+pub const PATH_WATER: u8 = 2;
+pub const PATH_LAVA: u8 = 3;
+pub const PATH_DAMAGE_FIRE: u8 = 4;
+pub const PATH_DAMAGE_OTHER: u8 = 5;
+pub const PATH_STICKY_HONEY: u8 = 6;
+pub const PATH_POWDER_SNOW: u8 = 7;
+pub const PATH_DOOR_OPEN: u8 = 8;
+pub const PATH_FENCE: u8 = 9;
+pub const PATH_DOOR_IRON_CLOSED: u8 = 10;
+pub const PATH_DOOR_WOOD_CLOSED: u8 = 11;
+pub const PATH_TRAPDOOR: u8 = 12;
+pub const PATH_WALKABLE: u8 = 13;
 
 const COL_EMPTY: u8 = 0;
 const COL_FULL_CUBE: u8 = 1;
@@ -147,12 +167,171 @@ pub struct StateMeta {
     pub block_id: u16,
     pub light_emission: u8,
     pub light_dampening: u8,
-    pub flags: u8,
+    pub path_type: u8,
     pub collision_id: u8,
+    pub flags: u16,
 }
 
 static STATE_TABLE: OnceLock<Box<[StateMeta]>> = OnceLock::new();
 static BLOCK_BY_NAME: OnceLock<IndexMap<&'static str, u16>> = OnceLock::new();
+
+fn compute_path_type(
+    bare: &str,
+    props: &[(&str, &str)],
+    air: bool,
+    is_water: bool,
+    is_lava: bool,
+    collision_id: u8,
+) -> u8 {
+    if air {
+        return PATH_OPEN;
+    }
+    if is_water {
+        return PATH_WATER;
+    }
+    if is_lava {
+        return PATH_LAVA;
+    }
+    match bare {
+        "fire" | "soul_fire" | "campfire" | "soul_campfire" => PATH_DAMAGE_FIRE,
+        "magma_block" | "cactus" | "sweet_berry_bush" | "wither_rose" => PATH_DAMAGE_OTHER,
+        "honey_block" => PATH_STICKY_HONEY,
+        "powder_snow" => PATH_POWDER_SNOW,
+        b if b.ends_with("_fence") || b.ends_with("_wall") || b.ends_with("_fence_gate") => {
+            if b.ends_with("_fence_gate") && prop_value(props, "open") == Some("true") {
+                PATH_DOOR_OPEN
+            } else {
+                PATH_FENCE
+            }
+        }
+        b if b.ends_with("_door") => {
+            if prop_value(props, "open") == Some("true") {
+                PATH_DOOR_OPEN
+            } else if b == "iron_door" {
+                PATH_DOOR_IRON_CLOSED
+            } else {
+                PATH_DOOR_WOOD_CLOSED
+            }
+        }
+        b if b.ends_with("_trapdoor") => PATH_TRAPDOOR,
+        _ if collision_id == COL_EMPTY
+            || collision_id == COL_CARPET
+            || collision_id == COL_REPEATER
+            || (COL_SNOW_BASE..=COL_SNOW_BASE + 2).contains(&collision_id) =>
+        {
+            PATH_OPEN
+        }
+        _ if collision_id == COL_SLAB_BOTTOM || collision_id == COL_BED => PATH_WALKABLE,
+        _ => PATH_BLOCKED,
+    }
+}
+
+fn compute_redstone_conductor(
+    bare: &str,
+    air: bool,
+    is_water: bool,
+    is_lava: bool,
+    solid_blocking: bool,
+) -> bool {
+    if air || is_water || is_lava || !solid_blocking {
+        return false;
+    }
+    !(matches!(
+        bare,
+        "redstone_block"
+            | "obsidian"
+            | "glowstone"
+            | "sea_lantern"
+            | "ice"
+            | "packed_ice"
+            | "blue_ice"
+            | "slime_block"
+            | "honey_block"
+            | "tnt"
+            | "piston"
+            | "sticky_piston"
+            | "observer"
+            | "hopper"
+            | "cauldron"
+            | "water_cauldron"
+            | "lava_cauldron"
+            | "powder_snow_cauldron"
+            | "farmland"
+            | "dirt_path"
+            | "chest"
+            | "trapped_chest"
+            | "ender_chest"
+            | "spawner"
+    ) || bare.contains("glass")
+        || bare.ends_with("leaves")
+        || bare.ends_with("_slab")
+        || bare.ends_with("_stairs")
+        || bare.ends_with("_fence")
+        || bare.ends_with("_wall")
+        || bare.ends_with("_fence_gate")
+        || bare.ends_with("_door")
+        || bare.ends_with("_trapdoor")
+        || bare.ends_with("_bed"))
+}
+
+fn compute_signal_source(bare: &str) -> bool {
+    matches!(
+        bare,
+        "redstone_block"
+            | "redstone_torch"
+            | "redstone_wall_torch"
+            | "redstone_wire"
+            | "lever"
+            | "repeater"
+            | "comparator"
+            | "observer"
+            | "target"
+            | "trapped_chest"
+            | "lectern"
+            | "daylight_detector"
+            | "detector_rail"
+            | "lightning_rod"
+    ) || bare.ends_with("_button")
+        || bare.ends_with("_pressure_plate")
+}
+
+fn compute_washable(bare: &str, air: bool) -> bool {
+    air || matches!(
+        bare,
+        "torch"
+            | "wall_torch"
+            | "soul_torch"
+            | "soul_wall_torch"
+            | "redstone_torch"
+            | "redstone_wall_torch"
+            | "copper_torch"
+            | "copper_wall_torch"
+            | "redstone_wire"
+            | "repeater"
+            | "comparator"
+            | "lever"
+            | "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "dead_bush"
+            | "dandelion"
+            | "poppy"
+            | "wheat"
+            | "carrots"
+            | "potatoes"
+            | "beetroots"
+            | "sugar_cane"
+            | "snow"
+            | "cobweb"
+            | "fire"
+            | "soul_fire"
+    ) || bare.ends_with("_button")
+        || bare.ends_with("_carpet")
+        || bare.ends_with("_sapling")
+        || bare.ends_with("_pressure_plate")
+        || bare.ends_with("rail")
+}
 
 fn build_state_table() -> Box<[StateMeta]> {
     let mut table = Vec::with_capacity(STATE_COUNT as usize);
@@ -162,10 +341,14 @@ fn build_state_table() -> Box<[StateMeta]> {
         let is_water = bare == "water";
         let is_lava = bare == "lava";
         let air = matches!(bare, "air" | "cave_air" | "void_air");
+        let is_leaves = bare.ends_with("leaves");
         let random_ticking = matches!(
             bare,
             "grass_block" | "ice" | "wheat" | "carrots" | "potatoes" | "beetroots" | "farmland"
         );
+        let is_sig = compute_signal_source(bare);
+        let is_diode_flag = matches!(bare, "repeater" | "comparator");
+        let is_wash = compute_washable(bare, air);
         let next_first = BLOCKS
             .get(block_idx + 1)
             .map_or(STATE_COUNT, |b| b.first_state);
@@ -174,18 +357,27 @@ fn build_state_table() -> Box<[StateMeta]> {
             let lit = prop_value(&props, "lit") == Some("true");
             let emission = compute_emission(bare, &props, lit);
             let (dampening, can_occlude) = compute_opacity(bare, &props, air);
-            let flags = (u8::from(air) * FLAG_AIR)
-                | (u8::from(can_occlude) * FLAG_CAN_OCCLUDE)
-                | (u8::from(is_water) * FLAG_WATER)
-                | (u8::from(is_lava) * FLAG_LAVA)
-                | (u8::from(random_ticking) * FLAG_RANDOM_TICKING);
             let collision_id = compute_collision_id(bare, &props, air);
+            let solid_blocking = collision_id == COL_FULL_CUBE || can_occlude;
+            let is_cond = compute_redstone_conductor(bare, air, is_water, is_lava, solid_blocking);
+            let flags = (u16::from(air) * FLAG_AIR)
+                | (u16::from(can_occlude) * FLAG_CAN_OCCLUDE)
+                | (u16::from(is_water) * FLAG_WATER)
+                | (u16::from(is_lava) * FLAG_LAVA)
+                | (u16::from(random_ticking) * FLAG_RANDOM_TICKING)
+                | (u16::from(is_leaves) * FLAG_LEAVES)
+                | (u16::from(is_cond) * FLAG_REDSTONE_CONDUCTOR)
+                | (u16::from(is_sig) * FLAG_SIGNAL_SOURCE)
+                | (u16::from(is_diode_flag) * FLAG_DIODE)
+                | (u16::from(is_wash) * FLAG_WASHABLE);
+            let path_type = compute_path_type(bare, &props, air, is_water, is_lava, collision_id);
             table.push(StateMeta {
                 block_id: block_idx as u16,
                 light_emission: emission,
                 light_dampening: dampening,
-                flags,
+                path_type,
                 collision_id,
+                flags,
             });
         }
     }
@@ -592,6 +784,16 @@ pub fn is_random_ticking(state: u16) -> bool {
     (state_meta(state).flags & FLAG_RANDOM_TICKING) != 0
 }
 
+#[inline]
+pub fn is_leaves_state(state: u16) -> bool {
+    (state_meta(state).flags & FLAG_LEAVES) != 0
+}
+
+#[inline]
+pub fn state_path_type_id(state: u16) -> u8 {
+    state_meta(state).path_type
+}
+
 pub fn default_state_by_name(name: &str) -> Option<u16> {
     let map = block_lookup_map();
     let block_id = if name.contains(':') {
@@ -684,17 +886,24 @@ pub fn block_default_state(state: u16) -> u16 {
     BLOCKS[bid].default_state as u16
 }
 
+#[inline]
 pub fn get_state_property(state: u16, prop_name: &str) -> Option<&'static str> {
     let bid = state_meta(state).block_id as usize;
     let block = &BLOCKS[bid];
     if block.properties.is_empty() {
         return None;
     }
-    let props = decode_props_slice(block.properties, u32::from(state) - block.first_state);
-    props
-        .into_iter()
-        .find(|(k, _)| *k == prop_name)
-        .map(|(_, v)| v)
+    let mut offset = u32::from(state) - block.first_state;
+    for &pidx in block.properties.iter().rev() {
+        let prop = &PROPERTIES[pidx as usize];
+        let count = prop.values.len() as u32;
+        let v_idx = (offset % count) as usize;
+        offset /= count;
+        if prop.name == prop_name {
+            return Some(prop.values[v_idx]);
+        }
+    }
+    None
 }
 
 pub fn with_state_property(state: u16, prop_name: &str, value: &str) -> Option<u16> {
@@ -1208,121 +1417,22 @@ pub fn push_reaction(state: u16) -> PushReaction {
     PushReaction::Normal
 }
 
+#[inline]
 pub fn is_redstone_conductor(state: u16) -> bool {
-    let bare = block_name(state).strip_prefix("minecraft:").unwrap_or("");
-    if is_air(state) {
-        return false;
-    }
-    if !block_behaviour(state).solid_blocking {
-        return false;
-    }
-    if matches!(
-        bare,
-        "redstone_block"
-            | "obsidian"
-            | "glowstone"
-            | "sea_lantern"
-            | "ice"
-            | "packed_ice"
-            | "blue_ice"
-            | "slime_block"
-            | "honey_block"
-            | "tnt"
-            | "piston"
-            | "sticky_piston"
-            | "observer"
-            | "hopper"
-            | "cauldron"
-            | "water_cauldron"
-            | "lava_cauldron"
-            | "powder_snow_cauldron"
-            | "farmland"
-            | "dirt_path"
-            | "chest"
-            | "trapped_chest"
-            | "ender_chest"
-            | "spawner"
-    ) || bare.contains("glass")
-        || bare.ends_with("leaves")
-        || bare.ends_with("_slab")
-        || bare.ends_with("_stairs")
-        || bare.ends_with("_fence")
-        || bare.ends_with("_wall")
-        || bare.ends_with("_fence_gate")
-        || bare.ends_with("_door")
-        || bare.ends_with("_trapdoor")
-        || bare.ends_with("_bed")
-    {
-        return false;
-    }
-    true
+    (state_meta(state).flags & FLAG_REDSTONE_CONDUCTOR) != 0
 }
 
+#[inline]
 pub fn is_signal_source(state: u16) -> bool {
-    let bare = block_name(state).strip_prefix("minecraft:").unwrap_or("");
-    matches!(
-        bare,
-        "redstone_block"
-            | "redstone_torch"
-            | "redstone_wall_torch"
-            | "redstone_wire"
-            | "lever"
-            | "repeater"
-            | "comparator"
-            | "observer"
-            | "target"
-            | "trapped_chest"
-            | "lectern"
-            | "daylight_detector"
-            | "detector_rail"
-            | "lightning_rod"
-    ) || bare.ends_with("_button")
-        || bare.ends_with("_pressure_plate")
+    (state_meta(state).flags & FLAG_SIGNAL_SOURCE) != 0
 }
 
+#[inline]
 pub fn is_diode(state: u16) -> bool {
-    let bare = block_name(state).strip_prefix("minecraft:").unwrap_or("");
-    matches!(bare, "repeater" | "comparator")
+    (state_meta(state).flags & FLAG_DIODE) != 0
 }
 
+#[inline]
 pub fn is_washable_by_fluid(state: u16) -> bool {
-    if is_air(state) {
-        return true;
-    }
-    let bare = block_name(state).strip_prefix("minecraft:").unwrap_or("");
-    matches!(
-        bare,
-        "torch"
-            | "wall_torch"
-            | "soul_torch"
-            | "soul_wall_torch"
-            | "redstone_torch"
-            | "redstone_wall_torch"
-            | "copper_torch"
-            | "copper_wall_torch"
-            | "redstone_wire"
-            | "repeater"
-            | "comparator"
-            | "lever"
-            | "short_grass"
-            | "tall_grass"
-            | "fern"
-            | "large_fern"
-            | "dead_bush"
-            | "dandelion"
-            | "poppy"
-            | "wheat"
-            | "carrots"
-            | "potatoes"
-            | "beetroots"
-            | "sugar_cane"
-            | "snow"
-            | "cobweb"
-            | "fire"
-            | "soul_fire"
-    ) || bare.ends_with("_button")
-        || bare.ends_with("_carpet")
-        || bare.ends_with("_sapling")
-        || bare.ends_with("_pressure_plate")
-        || bare.ends_with("rail")
+    (state_meta(state).flags & FLAG_WASHABLE) != 0
 }

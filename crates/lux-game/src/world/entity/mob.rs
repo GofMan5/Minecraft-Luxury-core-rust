@@ -926,9 +926,12 @@ impl MobState {
         let mut out = AiTickOutcome::default();
         self.ticks_lived += 1;
 
-        let (_, _, fatal_wither) = self.living.tick_living();
+        let (_, _, fatal_wither) = self.living.tick_living_sim();
         if fatal_wither {
-            self.living.dead = true;
+            out.self_damage = Some((
+                crate::world::entity::damage_source::DamageKind::Wither,
+                f32::MAX / 4.0,
+            ));
             return out;
         }
         if self.living.dead {
@@ -988,9 +991,9 @@ impl MobState {
             self.remaining_fire_ticks -= 1;
             self.living.entity.set_shared_flag(eflags::ON_FIRE, true);
             if self.ticks_lived % 20 == 0 {
-                self.living.health = (self.living.health - 1.0).max(0.0);
-                if self.living.health <= 0.0 {
-                    self.living.dead = true;
+                out.self_damage =
+                    Some((crate::world::entity::damage_source::DamageKind::InFire, 1.0));
+                if self.living.health <= 1.0 {
                     return out;
                 }
             }
@@ -1025,31 +1028,33 @@ impl MobState {
             );
         }
 
-        // Physics step with voxel collisions
-        if !self.no_gravity {
-            self.living.entity.delta_movement.y -= if in_water { 0.02 } else { 0.08 };
-        }
+        // Physics step with voxel collisions (sweep BEFORE applying gravity so jumps clear 1.25 blocks)
+        let pre_dy = self.living.entity.delta_movement.y;
         let aabb = self.bounding_box();
         let moved = Entity::collide_movement_with_reader(
             aabb,
             self.living.entity.delta_movement,
-            0.5,
+            0.6,
             self.living.entity.on_ground,
             reader,
         );
         let hit_horiz = (moved.x - self.living.entity.delta_movement.x).abs() > 1.0e-5
             || (moved.z - self.living.entity.delta_movement.z).abs() > 1.0e-5;
-        let hit_ground = self.living.entity.delta_movement.y < 0.0
-            && (moved.y - self.living.entity.delta_movement.y).abs() > 1.0e-5;
+        let hit_ground = pre_dy < 0.0 && (moved.y - pre_dy).abs() > 1.0e-5;
+        let hit_ceiling = pre_dy > 0.0 && (moved.y - pre_dy).abs() > 1.0e-5;
         self.living.entity.pos.x += moved.x;
         self.living.entity.pos.y += moved.y;
         self.living.entity.pos.z += moved.z;
         self.living.entity.on_ground = hit_ground;
-        if hit_ground {
+        if hit_ground || hit_ceiling {
             self.living.entity.delta_movement.y = 0.0;
         } else {
-            self.living.entity.delta_movement.y *= 0.98;
+            self.living.entity.delta_movement.y = moved.y;
         }
+        if !self.no_gravity {
+            self.living.entity.delta_movement.y -= if in_water { 0.02 } else { 0.08 };
+        }
+        self.living.entity.delta_movement.y *= 0.98;
         if hit_horiz
             && self.living.entity.on_ground
             && self.ai_enabled
@@ -1061,6 +1066,14 @@ impl MobState {
         }
         self.living.entity.delta_movement.x *= 0.6;
         self.living.entity.delta_movement.z *= 0.6;
+        // Vanilla LivingEntity#aiStep threshold (0.003): stop sub-ULP asymptotic drift so idle mobs
+        // reliably enter resting ground collision and skip directory snapshot churn.
+        if self.living.entity.delta_movement.x.abs() < 0.003 {
+            self.living.entity.delta_movement.x = 0.0;
+        }
+        if self.living.entity.delta_movement.z.abs() < 0.003 {
+            self.living.entity.delta_movement.z = 0.0;
+        }
 
         out
     }
@@ -1169,11 +1182,16 @@ impl MobState {
 
         let slot_count = self.goals.slots.len();
         let mut locked = GoalFlags::NONE;
+        let idle_target_scan = self.ticks_lived == 1
+            || ((self.living.entity.id as u32).wrapping_add(self.ticks_lived as u32) & 3) == 0;
 
         for idx in 0..slot_count {
             let kind = self.goals.slots[idx].kind;
             let flags = kind.flags();
             let mut found_attack_target = None;
+            let mut cached_tempt_pos: Option<Vec3> = None;
+            let mut cached_breed_mate: Option<(i32, Vec3)> = None;
+            let mut cached_look_pos: Option<Vec3> = None;
 
             let can_use = match kind {
                 GoalKind::Float => in_water && self.species.can_swim,
@@ -1189,6 +1207,7 @@ impl MobState {
                     attack_monsters,
                 } => {
                     if self.target_entity_id.is_some()
+                        || !idle_target_scan
                         || (!attack_monsters && !(attack_players && has_player_candidate))
                     {
                         false
@@ -1211,20 +1230,26 @@ impl MobState {
                 }
                 GoalKind::Panic { .. } => self.hurt_by_ticks > 0,
                 GoalKind::Breed { .. } => {
-                    self.in_love > 0
-                        && self.age == 0
-                        && find_love_mate(
+                    if self.in_love > 0 && self.age == 0 {
+                        cached_breed_mate = find_love_mate(
                             self.living.entity.id,
                             my_pos,
                             self.species.id,
                             breed_mates,
-                        )
-                        .is_some()
+                        );
+                        cached_breed_mate.is_some()
+                    } else {
+                        false
+                    }
                 }
                 GoalKind::Tempt { .. } => {
-                    has_player_candidate
-                        && find_tempt_player(my_pos, self.species.breeding_items, candidates)
-                            .is_some()
+                    if has_player_candidate {
+                        cached_tempt_pos =
+                            find_tempt_player(my_pos, self.species.breeding_items, candidates);
+                        cached_tempt_pos.is_some()
+                    } else {
+                        false
+                    }
                 }
                 GoalKind::MeleeAttack { .. } | GoalKind::RangedBowAttack { .. } => {
                     self.target_entity_id.is_some()
@@ -1237,10 +1262,18 @@ impl MobState {
                     if !has_player_candidate {
                         false
                     } else {
-                        let r2 = f64::from(range) * f64::from(range);
-                        candidates
-                            .iter()
-                            .any(|c| c.is_player && !c.dead && c.pos.distance_to_sqr(&my_pos) <= r2)
+                        let r2 = f64::from(range * range);
+                        let mut best_p: Option<(Vec3, f64)> = None;
+                        for c in candidates {
+                            if c.is_player && !c.dead {
+                                let d2 = c.pos.distance_to_sqr(&my_pos);
+                                if d2 <= r2 && best_p.is_none_or(|(_, bd2)| d2 < bd2) {
+                                    best_p = Some((c.pos, d2));
+                                }
+                            }
+                        }
+                        cached_look_pos = best_p.map(|(pos, _)| pos);
+                        cached_look_pos.is_some()
                     }
                 }
                 GoalKind::RandomLookAround => {
@@ -1327,17 +1360,24 @@ impl MobState {
                                 mth::floor(t.pos.y),
                                 mth::floor(t.pos.z),
                             );
-                            let _ = self.nav.move_to_pos_with_reader(
+                            let _ = self.nav.move_to_pos_sized_with_reader(
                                 reader,
                                 my_pos,
                                 tbp,
+                                self.species.width as f32,
                                 self.species.height as f32,
                                 self.species.can_swim,
                                 self.species.avoid_water,
                                 f64::from(speed) / 100.0,
                                 1,
                             );
-                            self.nav.recompute_cooldown = 8;
+                            self.nav.recompute_cooldown = if d2 > 256.0 {
+                                20
+                            } else if d2 > 64.0 {
+                                14
+                            } else {
+                                10
+                            };
                         }
                         let reach = (self.species.width * 2.0 + 0.8).powi(2);
                         if d2 <= reach
@@ -1372,10 +1412,11 @@ impl MobState {
                                 mth::floor(t.pos.y),
                                 mth::floor(t.pos.z),
                             );
-                            let _ = self.nav.move_to_pos_with_reader(
+                            let _ = self.nav.move_to_pos_sized_with_reader(
                                 reader,
                                 my_pos,
                                 tbp,
+                                self.species.width as f32,
                                 self.species.height as f32,
                                 self.species.can_swim,
                                 self.species.avoid_water,
@@ -1407,11 +1448,12 @@ impl MobState {
                     if self.nav.is_done() && self.nav.recompute_cooldown <= 0 {
                         let ox = self.rng.next_int_between_inclusive(-6, 6);
                         let oz = self.rng.next_int_between_inclusive(-6, 6);
-                        let dst = cur_bp.offset(ox, 0, oz);
-                        let _ = self.nav.move_to_pos_with_reader(
+                        let dst = snap_target_to_floor(reader, cur_bp.offset(ox, 0, oz));
+                        let _ = self.nav.move_to_pos_sized_with_reader(
                             reader,
                             my_pos,
                             dst,
+                            self.species.width as f32,
                             self.species.height as f32,
                             self.species.can_swim,
                             true,
@@ -1422,16 +1464,15 @@ impl MobState {
                     }
                 }
                 GoalKind::Tempt { speed } => {
-                    if let Some(tp) =
-                        find_tempt_player(my_pos, self.species.breeding_items, candidates)
-                    {
+                    if let Some(tp) = cached_tempt_pos {
                         self.look_ctrl
                             .set_look_at(Vec3::new(tp.x, tp.y + 1.5, tp.z));
                         if tp.distance_to_sqr(&my_pos) > 6.25 && self.nav.recompute_cooldown <= 0 {
-                            let _ = self.nav.move_to_pos_with_reader(
+                            let _ = self.nav.move_to_pos_sized_with_reader(
                                 reader,
                                 my_pos,
                                 BlockPos::new(mth::floor(tp.x), mth::floor(tp.y), mth::floor(tp.z)),
+                                self.species.width as f32,
                                 self.species.height as f32,
                                 self.species.can_swim,
                                 self.species.avoid_water,
@@ -1443,9 +1484,7 @@ impl MobState {
                     }
                 }
                 GoalKind::Breed { speed } => {
-                    if let Some((mate_id, mate_pos)) =
-                        find_love_mate(self.living.entity.id, my_pos, self.species.id, breed_mates)
-                    {
+                    if let Some((mate_id, mate_pos)) = cached_breed_mate {
                         self.look_ctrl.set_look_at(mate_pos);
                         if mate_pos.distance_to_sqr(&my_pos) <= 4.0 {
                             self.in_love = 0;
@@ -1453,7 +1492,7 @@ impl MobState {
                             out.consume_love_partner = Some(mate_id);
                             out.spawn_baby_species = Some((self.species.id, my_pos));
                         } else if self.nav.recompute_cooldown <= 0 {
-                            let _ = self.nav.move_to_pos_with_reader(
+                            let _ = self.nav.move_to_pos_sized_with_reader(
                                 reader,
                                 my_pos,
                                 BlockPos::new(
@@ -1461,6 +1500,7 @@ impl MobState {
                                     mth::floor(mate_pos.y),
                                     mth::floor(mate_pos.z),
                                 ),
+                                self.species.width as f32,
                                 self.species.height as f32,
                                 self.species.can_swim,
                                 self.species.avoid_water,
@@ -1472,37 +1512,33 @@ impl MobState {
                     }
                 }
                 GoalKind::WaterAvoidingRandomStroll { speed } => {
-                    if self.nav.is_done() && self.goals.slots[idx].active_ticks == 0 {
+                    if self.nav.is_done()
+                        && self.goals.slots[idx].active_ticks == 0
+                        && self.nav.recompute_cooldown <= 0
+                    {
                         let ox = self.rng.next_int_between_inclusive(-8, 8);
                         let oz = self.rng.next_int_between_inclusive(-8, 8);
-                        let dst = cur_bp.offset(ox, 0, oz);
-                        let _ = self.nav.move_to_pos_with_reader(
+                        let dst = snap_target_to_floor(reader, cur_bp.offset(ox, 0, oz));
+                        let _ = self.nav.move_to_pos_sized_with_reader(
                             reader,
                             my_pos,
                             dst,
+                            self.species.width as f32,
                             self.species.height as f32,
                             self.species.can_swim,
                             self.species.avoid_water,
                             f64::from(speed) / 100.0,
                             1,
                         );
+                        self.nav.recompute_cooldown = 15;
                     } else if self.nav.is_done() {
                         self.goals.slots[idx].running = false;
                     }
                 }
-                GoalKind::LookAtPlayer { range } => {
-                    let r2 = f64::from(range * range);
-                    if let Some(p) = candidates
-                        .iter()
-                        .filter(|c| c.is_player && !c.dead && c.pos.distance_to_sqr(&my_pos) <= r2)
-                        .min_by(|a, b| {
-                            a.pos
-                                .distance_to_sqr(&my_pos)
-                                .total_cmp(&b.pos.distance_to_sqr(&my_pos))
-                        })
-                    {
+                GoalKind::LookAtPlayer { .. } => {
+                    if let Some(p_pos) = cached_look_pos {
                         self.look_ctrl
-                            .set_look_at(Vec3::new(p.pos.x, p.pos.y + 1.5, p.pos.z));
+                            .set_look_at(Vec3::new(p_pos.x, p_pos.y + 1.5, p_pos.z));
                     }
                 }
                 GoalKind::RandomLookAround => {
@@ -1621,9 +1657,7 @@ fn find_tempt_player(
             c.is_player
                 && !c.dead
                 && c.pos.distance_to_sqr(&my_pos) <= 100.0
-                && c.holding_bare
-                    .as_deref()
-                    .is_some_and(|h| items.contains(&h))
+                && c.holding_bare.is_some_and(|h| items.contains(&h))
         })
         .min_by(|a, b| {
             a.pos
@@ -1667,4 +1701,16 @@ pub fn has_line_of_sight_with_reader(
     to: Vec3,
 ) -> bool {
     raycast_boxes(|p| collision_boxes(reader.get_block_state_at(p)), from, to).is_none()
+}
+
+fn snap_target_to_floor(reader: &mut ChunkBlockReader<'_>, dst: BlockPos) -> BlockPos {
+    for dy in [0, -1, 1, -2, 2, -3, 3] {
+        let p = dst.offset(0, dy, 0);
+        if collision_boxes(reader.get_block_state_at(p)).is_empty()
+            && !collision_boxes(reader.get_block_state_at(p.offset(0, -1, 0))).is_empty()
+        {
+            return p;
+        }
+    }
+    dst
 }

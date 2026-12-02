@@ -9,20 +9,21 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use indexmap::IndexMap;
 use lux_core::BlockPos;
-use lux_jcompat::mth;
+use lux_jcompat::{LongOpenHashMap, mth};
 
 use crate::runtime::chunk_store::{ChunkBlockReader, ShardedChunkStore};
 use crate::world::level::block_state_props::{
-    block_name, collision_boxes, get_state_property, is_air, is_lava_state, is_water_state,
+    PATH_DAMAGE_FIRE, PATH_DAMAGE_OTHER, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN,
+    PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_LAVA, PATH_OPEN, PATH_POWDER_SNOW, PATH_STICKY_HONEY,
+    PATH_TRAPDOOR, PATH_WALKABLE, PATH_WATER, state_path_type_id,
 };
 use path::{BlockPathType, Path};
 
 #[derive(Default)]
 struct PathFinderScratch {
     nodes: Vec<(BlockPos, f32, f32, Option<usize>, bool)>,
-    by_pos: IndexMap<BlockPos, usize>,
+    by_pos: LongOpenHashMap<usize>,
     heap: BinaryHeap<HeapEntry>,
 }
 
@@ -55,46 +56,21 @@ impl PartialOrd for HeapEntry {
 
 #[inline]
 pub fn block_path_type_of_state(st: u16) -> BlockPathType {
-    if is_air(st) {
-        return BlockPathType::Open;
-    }
-    if is_water_state(st) {
-        return BlockPathType::Water;
-    }
-    if is_lava_state(st) {
-        return BlockPathType::Lava;
-    }
-    let name = block_name(st);
-    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-    match bare {
-        "fire" | "soul_fire" | "campfire" | "soul_campfire" => BlockPathType::DamageFire,
-        "magma_block" | "cactus" | "sweet_berry_bush" | "wither_rose" => BlockPathType::DamageOther,
-        "honey_block" => BlockPathType::StickyHoney,
-        "powder_snow" => BlockPathType::PowderSnow,
-        b if b.ends_with("_fence") || b.ends_with("_wall") || b.ends_with("_fence_gate") => {
-            if b.ends_with("_fence_gate") && get_state_property(st, "open") == Some("true") {
-                BlockPathType::DoorOpen
-            } else {
-                BlockPathType::Fence
-            }
-        }
-        b if b.ends_with("_door") => {
-            if get_state_property(st, "open") == Some("true") {
-                BlockPathType::DoorOpen
-            } else if b == "iron_door" {
-                BlockPathType::DoorIronClosed
-            } else {
-                BlockPathType::DoorWoodClosed
-            }
-        }
-        b if b.ends_with("_trapdoor") => BlockPathType::Trapdoor,
-        _ => {
-            if collision_boxes(st).is_empty() {
-                BlockPathType::Open
-            } else {
-                BlockPathType::Blocked
-            }
-        }
+    match state_path_type_id(st) {
+        PATH_OPEN => BlockPathType::Open,
+        PATH_WATER => BlockPathType::Water,
+        PATH_LAVA => BlockPathType::Lava,
+        PATH_DAMAGE_FIRE => BlockPathType::DamageFire,
+        PATH_DAMAGE_OTHER => BlockPathType::DamageOther,
+        PATH_STICKY_HONEY => BlockPathType::StickyHoney,
+        PATH_POWDER_SNOW => BlockPathType::PowderSnow,
+        PATH_DOOR_OPEN => BlockPathType::DoorOpen,
+        PATH_FENCE => BlockPathType::Fence,
+        PATH_DOOR_IRON_CLOSED => BlockPathType::DoorIronClosed,
+        PATH_DOOR_WOOD_CLOSED => BlockPathType::DoorWoodClosed,
+        PATH_TRAPDOOR => BlockPathType::Trapdoor,
+        PATH_WALKABLE => BlockPathType::Walkable,
+        _ => BlockPathType::Blocked,
     }
 }
 
@@ -109,23 +85,48 @@ pub fn block_path_type_at(chunks: &ShardedChunkStore, pos: BlockPos) -> BlockPat
 }
 
 #[inline]
-fn is_standable_cached(
+fn is_standable_col_cached(
     reader: &mut ChunkBlockReader<'_>,
     pos: BlockPos,
     mob_height_blocks: i32,
     can_swim: bool,
 ) -> Option<BlockPathType> {
-    let below = block_path_type_cached(reader, pos.offset(0, -1, 0));
-    match below {
-        BlockPathType::Blocked | BlockPathType::Trapdoor | BlockPathType::StickyHoney => {}
-        BlockPathType::Water if can_swim => {}
-        _ => return None,
-    }
     let feet = block_path_type_cached(reader, pos);
-    let _malus = match feet {
-        BlockPathType::Open | BlockPathType::DoorOpen => 0.0,
-        BlockPathType::Water if can_swim => BlockPathType::Water.malus(),
-        BlockPathType::DamageFire | BlockPathType::DamageOther => feet.malus(),
+    let result_pt = match feet {
+        BlockPathType::Walkable => BlockPathType::Walkable,
+        BlockPathType::Open | BlockPathType::DoorOpen => {
+            let below = block_path_type_cached(reader, pos.offset(0, -1, 0));
+            match below {
+                BlockPathType::Blocked
+                | BlockPathType::Trapdoor
+                | BlockPathType::StickyHoney
+                | BlockPathType::Walkable => BlockPathType::Walkable,
+                BlockPathType::Water if can_swim => BlockPathType::Water,
+                _ => return None,
+            }
+        }
+        BlockPathType::Water if can_swim => {
+            let below = block_path_type_cached(reader, pos.offset(0, -1, 0));
+            if matches!(
+                below,
+                BlockPathType::Water
+                    | BlockPathType::Blocked
+                    | BlockPathType::Trapdoor
+                    | BlockPathType::Walkable
+            ) {
+                BlockPathType::Water
+            } else {
+                return None;
+            }
+        }
+        BlockPathType::DamageFire | BlockPathType::DamageOther => {
+            let below = block_path_type_cached(reader, pos.offset(0, -1, 0));
+            if matches!(below, BlockPathType::Blocked | BlockPathType::Walkable) {
+                feet
+            } else {
+                return None;
+            }
+        }
         _ => return None,
     };
     for dy in 1..mob_height_blocks.max(1) {
@@ -137,11 +138,40 @@ fn is_standable_cached(
             return None;
         }
     }
-    Some(if feet == BlockPathType::Water {
-        BlockPathType::Water
-    } else {
-        BlockPathType::Walkable
-    })
+    Some(result_pt)
+}
+
+#[inline]
+fn is_standable_cached(
+    reader: &mut ChunkBlockReader<'_>,
+    pos: BlockPos,
+    mob_width_blocks: i32,
+    mob_height_blocks: i32,
+    can_swim: bool,
+) -> Option<BlockPathType> {
+    let center = is_standable_col_cached(reader, pos, mob_height_blocks, can_swim)?;
+    if mob_width_blocks <= 1 {
+        return Some(center);
+    }
+    let span = mob_width_blocks - 1;
+    let mut worst = center;
+    for ox in 0..=span {
+        for oz in 0..=span {
+            if ox == 0 && oz == 0 {
+                continue;
+            }
+            let col_pt = is_standable_col_cached(
+                reader,
+                pos.offset(ox, 0, oz),
+                mob_height_blocks,
+                can_swim,
+            )?;
+            if col_pt.malus() > worst.malus() {
+                worst = col_pt;
+            }
+        }
+    }
+    Some(worst)
 }
 
 /// Checks whether a mob of height `mob_height` blocks can stand with feet at `pos`.
@@ -152,7 +182,7 @@ pub fn is_standable_at(
     can_swim: bool,
 ) -> Option<BlockPathType> {
     let mut reader = ChunkBlockReader::new(chunks);
-    is_standable_cached(&mut reader, pos, mob_height_blocks, can_swim)
+    is_standable_cached(&mut reader, pos, 1, mob_height_blocks, can_swim)
 }
 
 pub struct PathFinder {
@@ -205,8 +235,34 @@ impl PathFinder {
         avoid_water: bool,
         reach_dist: i32,
     ) -> Option<Path> {
+        self.find_path_sized_with_reader(
+            reader,
+            start,
+            target,
+            0.6,
+            mob_height,
+            can_swim,
+            avoid_water,
+            reach_dist,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_path_sized_with_reader(
+        &self,
+        reader: &mut ChunkBlockReader<'_>,
+        start: BlockPos,
+        target: BlockPos,
+        mob_width: f32,
+        mob_height: f32,
+        can_swim: bool,
+        avoid_water: bool,
+        reach_dist: i32,
+    ) -> Option<Path> {
         let height_blocks = mth::ceil(f64::from(mob_height)).max(1);
-        let start_node = Self::snap_to_floor(reader, start, 2)?;
+        let width_blocks = mth::ceil(f64::from(mob_width)).max(1);
+        let start_node =
+            Self::snap_to_floor(reader, start, 2, width_blocks, height_blocks, can_swim)?;
         let h0 = Self::heuristic(start_node, target);
 
         PF_SCRATCH.with(|cell| {
@@ -219,12 +275,9 @@ impl PathFinder {
             nodes.clear();
             by_pos.clear();
             heap.clear();
-            if by_pos.capacity() > 1024 {
-                *by_pos = IndexMap::with_capacity(64);
-            }
 
             nodes.push((start_node, 0.0, h0, None, false));
-            by_pos.insert(start_node, 0);
+            by_pos.insert(start_node.as_long(), 0);
             heap.push(HeapEntry { idx: 0, f: h0 });
 
             let mut best_idx = 0usize;
@@ -262,7 +315,9 @@ impl PathFinder {
                 for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let mut cand = None;
                     let same = cur_pos.offset(dx, 0, dz);
-                    if let Some(pt) = is_standable_cached(reader, same, height_blocks, can_swim) {
+                    if let Some(pt) =
+                        is_standable_cached(reader, same, width_blocks, height_blocks, can_swim)
+                    {
                         cand = Some((same, pt));
                     } else {
                         let ok =
@@ -279,8 +334,13 @@ impl PathFinder {
                             });
                         let up = cur_pos.offset(dx, 1, dz);
                         if ok
-                            && let Some(pt) =
-                                is_standable_cached(reader, up, height_blocks, can_swim)
+                            && let Some(pt) = is_standable_cached(
+                                reader,
+                                up,
+                                width_blocks,
+                                height_blocks,
+                                can_swim,
+                            )
                         {
                             cand = Some((up, pt));
                         } else if matches!(
@@ -289,9 +349,13 @@ impl PathFinder {
                         ) {
                             for drop in 1..=self.max_fall_distance {
                                 let dpos = cur_pos.offset(dx, -drop, dz);
-                                if let Some(pt) =
-                                    is_standable_cached(reader, dpos, height_blocks, can_swim)
-                                {
+                                if let Some(pt) = is_standable_cached(
+                                    reader,
+                                    dpos,
+                                    width_blocks,
+                                    height_blocks,
+                                    can_swim,
+                                ) {
                                     cand = Some((dpos, pt));
                                     break;
                                 }
@@ -321,7 +385,7 @@ impl PathFinder {
                     let nh = Self::heuristic(npos, target);
                     let nf = ng + nh;
 
-                    if let Some(&existing_idx) = by_pos.get(&npos) {
+                    if let Some(&existing_idx) = by_pos.get(&npos.as_long()) {
                         if !nodes[existing_idx].4 && ng < nodes[existing_idx].1 {
                             nodes[existing_idx].1 = ng;
                             nodes[existing_idx].2 = nf;
@@ -334,7 +398,7 @@ impl PathFinder {
                     } else {
                         let nidx = nodes.len();
                         nodes.push((npos, ng, nf, Some(idx), false));
-                        by_pos.insert(npos, nidx);
+                        by_pos.insert(npos.as_long(), nidx);
                         heap.push(HeapEntry { idx: nidx, f: nf });
                     }
                 }
@@ -362,11 +426,23 @@ impl PathFinder {
         reader: &mut ChunkBlockReader<'_>,
         pos: BlockPos,
         max_down: i32,
+        width_blocks: i32,
+        height_blocks: i32,
+        can_swim: bool,
     ) -> Option<BlockPos> {
         for dy in 0..=max_down {
             let p = pos.offset(0, -dy, 0);
-            if is_standable_cached(reader, p, 2, true).is_some() {
+            if is_standable_cached(reader, p, width_blocks, height_blocks, can_swim).is_some() {
                 return Some(p);
+            }
+        }
+        // Fallback: try 1x1 standable check so wide mobs spawned tight against a wall still start.
+        if width_blocks > 1 {
+            for dy in 0..=max_down {
+                let p = pos.offset(0, -dy, 0);
+                if is_standable_cached(reader, p, 1, height_blocks, can_swim).is_some() {
+                    return Some(p);
+                }
             }
         }
         Some(pos)

@@ -3,9 +3,7 @@
 use crate::EncodeError;
 use bytes::{BufMut, BytesMut};
 
-use super::{
-    Decode, DecodeError, Encode, read_byte_array, read_varint, take, write_byte_array, write_varint,
-};
+use super::{Decode, DecodeError, Encode, read_byte_array, read_varint, take, write_varint};
 
 /// Little-endian words with trailing zero words trimmed, so equality is by set bits like Java.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -71,9 +69,11 @@ impl BitSet {
     }
 
     // port: net.minecraft.network.codec.ByteBufCodecs#BIT_SET h=c474741f
-    /// `ByteBufCodecs.BIT_SET`: byte array of `toByteArray()`.
+    /// `ByteBufCodecs.BIT_SET`: byte array of `toByteArray()` written directly without heap temp.
     pub fn encode_bytes(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
-        write_byte_array(w, &self.to_bytes(), usize::MAX)?;
+        let byte_len = self.len().div_ceil(8);
+        write_varint(w, byte_len as i32);
+        self.put_le_bytes(w, byte_len);
         Ok(())
     }
 
@@ -87,10 +87,29 @@ impl BitSet {
     /// is set (vanilla `EncoderException`).
     pub fn encode_fixed(&self, w: &mut BytesMut, size: usize) -> Result<(), EncodeError> {
         super::check_len("BitSet", self.len(), size)?;
-        let mut b = self.to_bytes();
-        b.resize(size.div_ceil(8), 0);
-        w.put_slice(&b);
+        self.put_le_bytes(w, size.div_ceil(8));
         Ok(())
+    }
+
+    #[inline]
+    fn put_le_bytes(&self, w: &mut BytesMut, total_bytes: usize) {
+        if total_bytes == 0 {
+            return;
+        }
+        w.reserve(total_bytes);
+        let mut written = 0usize;
+        for &word in &self.0 {
+            if written >= total_bytes {
+                break;
+            }
+            let le = word.to_le_bytes();
+            let take_n = (total_bytes - written).min(8);
+            w.put_slice(&le[..take_n]);
+            written += take_n;
+        }
+        if written < total_bytes {
+            w.put_bytes(0, total_bytes - written);
+        }
     }
 
     // port: net.minecraft.network.FriendlyByteBuf#readFixedBitSet(ByteBuf,int) h=776a7778

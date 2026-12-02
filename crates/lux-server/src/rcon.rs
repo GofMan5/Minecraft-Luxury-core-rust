@@ -4,8 +4,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use lux_core::chat::{Component, ComponentContents};
+use lux_core::chat::Component;
 use lux_game::server::network::connection::TaskQueue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -15,20 +16,22 @@ const PKT_EXEC_COMMAND: i32 = 2;
 const PKT_AUTH_RESPONSE: i32 = 2;
 const PKT_AUTH: i32 = 3;
 const MAX_RCON_PACKET: usize = 4096;
+const MAX_RCON_CHUNK: usize = 3900;
+const RCON_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn const_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= usize::from(ba ^ bb);
+    }
+    std::hint::black_box(diff) == 0
+}
 
 pub fn component_plain_text(c: &Component) -> String {
-    let mut out = match &c.contents {
-        ComponentContents::Text(s) => s.clone(),
-        ComponentContents::Translatable { key, fallback, .. } => {
-            fallback.clone().unwrap_or_else(|| key.clone())
-        }
-        ComponentContents::Keybind(k) => k.clone(),
-        _ => format!("{:?}", c.contents),
-    };
-    for s in &c.siblings {
-        out.push_str(&component_plain_text(s));
-    }
-    out
+    crate::ui_bridge::component_plain_text(c)
 }
 
 pub async fn run_rcon_listener(
@@ -57,18 +60,29 @@ async fn handle_rcon_client(
     stop_flag: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let mut authed = false;
+    let mut failed_auths = 0u32;
     while !stop_flag.load(Ordering::Acquire) {
-        let Some((req_id, ptype, payload)) = read_rcon_packet(&mut stream).await? else {
+        let Ok(pkt_res) =
+            tokio::time::timeout(RCON_READ_TIMEOUT, read_rcon_packet(&mut stream)).await
+        else {
+            break;
+        };
+        let Some((req_id, ptype, payload)) = pkt_res? else {
             break;
         };
         match ptype {
             PKT_AUTH => {
-                if !password.is_empty() && payload == password {
+                if !password.is_empty() && const_time_eq(payload.as_bytes(), password.as_bytes()) {
                     authed = true;
+                    failed_auths = 0;
                     write_rcon_packet(&mut stream, req_id, PKT_AUTH_RESPONSE, "").await?;
                 } else {
                     authed = false;
+                    failed_auths += 1;
                     write_rcon_packet(&mut stream, -1, PKT_AUTH_RESPONSE, "").await?;
+                    if failed_auths >= 5 {
+                        break;
+                    }
                 }
             }
             PKT_EXEC_COMMAND => {
@@ -84,7 +98,7 @@ async fn handle_rcon_client(
                     let _ = tx.send(joined.join("\n"));
                 });
                 let reply = rx.await.unwrap_or_default();
-                write_rcon_packet(&mut stream, req_id, PKT_RESPONSE_VALUE, &reply).await?;
+                write_rcon_chunked(&mut stream, req_id, PKT_RESPONSE_VALUE, &reply).await?;
             }
             _ => {
                 write_rcon_packet(&mut stream, req_id, PKT_RESPONSE_VALUE, "").await?;
@@ -115,6 +129,30 @@ async fn read_rcon_packet(stream: &mut TcpStream) -> std::io::Result<Option<(i32
     let raw_str = &body[8..body.len().saturating_sub(2)];
     let payload = String::from_utf8_lossy(raw_str).into_owned();
     Ok(Some((req_id, ptype, payload)))
+}
+
+async fn write_rcon_chunked(
+    stream: &mut TcpStream,
+    req_id: i32,
+    ptype: i32,
+    payload: &str,
+) -> std::io::Result<()> {
+    if payload.is_empty() {
+        return write_rcon_packet(stream, req_id, ptype, "").await;
+    }
+    let mut start = 0;
+    while start < payload.len() {
+        let mut end = (start + MAX_RCON_CHUNK).min(payload.len());
+        while end > start && !payload.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = payload.ceil_char_boundary(start + 1);
+        }
+        write_rcon_packet(stream, req_id, ptype, &payload[start..end]).await?;
+        start = end;
+    }
+    Ok(())
 }
 
 async fn write_rcon_packet(

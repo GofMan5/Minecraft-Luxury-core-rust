@@ -6,23 +6,23 @@
 use lux_jcompat::mth;
 use lux_jcompat::random::{PositionalRandomFactory, RandomSource, XoroshiroRandomSource};
 
-const GRADIENT: [[i32; 3]; 16] = [
-    [1, 1, 0],
-    [-1, 1, 0],
-    [1, -1, 0],
-    [-1, -1, 0],
-    [1, 0, 1],
-    [-1, 0, 1],
-    [1, 0, -1],
-    [-1, 0, -1],
-    [0, 1, 1],
-    [0, -1, 1],
-    [0, 1, -1],
-    [0, -1, -1],
-    [1, 1, 0],
-    [0, -1, 1],
-    [-1, 1, 0],
-    [0, -1, -1],
+const GRADIENT: [[f64; 3]; 16] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, -1.0, -1.0],
 ];
 
 #[derive(Debug, Clone)]
@@ -57,7 +57,7 @@ impl ImprovedNoise {
     #[inline]
     fn grad_dot(grad_idx: i32, x: f64, y: f64, z: f64) -> f64 {
         let g = GRADIENT[(grad_idx & 15) as usize];
-        f64::from(g[0]) * x + f64::from(g[1]) * y + f64::from(g[2]) * z
+        g[0] * x + g[1] * y + g[2] * z
     }
 
     pub fn noise(&self, x: f64, y: f64, z: f64) -> f64 {
@@ -152,11 +152,16 @@ pub fn lerp3_f64(
 }
 
 #[derive(Debug, Clone)]
+struct ActiveOctave {
+    noise: ImprovedNoise,
+    amp: f64,
+    in_factor: f64,
+    val_factor: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct PerlinNoise {
-    noise_levels: Vec<Option<ImprovedNoise>>,
-    amplitudes: Vec<f64>,
-    lowest_freq_input_factor: f64,
-    lowest_freq_value_factor: f64,
+    active_octaves: Vec<ActiveOctave>,
     max_value: f64,
 }
 
@@ -189,11 +194,23 @@ impl PerlinNoise {
             2.0f64.powi((len as i32) - 1) / (2.0f64.powi(len as i32) - 1.0);
         let _ = lowest;
         let max_value = Self::edge_value(&levels, amplitudes, lowest_freq_value_factor, 2.0);
+        let mut in_factor = lowest_freq_input_factor;
+        let mut val_factor = lowest_freq_value_factor;
+        let mut active_octaves = Vec::with_capacity(len);
+        for (lvl_opt, &amp) in levels.into_iter().zip(amplitudes.iter()) {
+            if let Some(noise) = lvl_opt {
+                active_octaves.push(ActiveOctave {
+                    noise,
+                    amp,
+                    in_factor,
+                    val_factor,
+                });
+            }
+            in_factor *= 2.0;
+            val_factor /= 2.0;
+        }
         Self {
-            noise_levels: levels,
-            amplitudes: amplitudes.to_vec(),
-            lowest_freq_input_factor,
-            lowest_freq_value_factor,
+            active_octaves,
             max_value,
         }
     }
@@ -219,21 +236,27 @@ impl PerlinNoise {
         self.max_value
     }
 
+    #[inline]
     pub fn get_value(&self, x: f64, y: f64, z: f64) -> f64 {
         let mut sum = 0.0;
-        let mut in_factor = self.lowest_freq_input_factor;
-        let mut val_factor = self.lowest_freq_value_factor;
-        for (lvl_opt, &amp) in self.noise_levels.iter().zip(self.amplitudes.iter()) {
-            if let Some(lvl) = lvl_opt {
-                let sample = lvl.noise(
-                    Self::wrap(x * in_factor),
-                    Self::wrap(y * in_factor),
-                    Self::wrap(z * in_factor),
+        if y == 0.0 {
+            for oct in &self.active_octaves {
+                let sample = oct.noise.noise(
+                    Self::wrap(x * oct.in_factor),
+                    0.0,
+                    Self::wrap(z * oct.in_factor),
                 );
-                sum += amp * sample * val_factor;
+                sum += oct.amp * sample * oct.val_factor;
             }
-            in_factor *= 2.0;
-            val_factor /= 2.0;
+        } else {
+            for oct in &self.active_octaves {
+                let sample = oct.noise.noise(
+                    Self::wrap(x * oct.in_factor),
+                    Self::wrap(y * oct.in_factor),
+                    Self::wrap(z * oct.in_factor),
+                );
+                sum += oct.amp * sample * oct.val_factor;
+            }
         }
         sum
     }
@@ -300,8 +323,10 @@ pub struct BlendedNoise {
     min_limit_noise: PerlinNoise,
     max_limit_noise: PerlinNoise,
     main_noise: PerlinNoise,
-    xz_factor: f64,
-    y_factor: f64,
+    xz_multiplier: f64,
+    y_multiplier: f64,
+    inv_xz_factor: f64,
+    inv_y_factor: f64,
     smear_scale_multiplier: f64,
 }
 
@@ -319,25 +344,26 @@ impl BlendedNoise {
         let min_limit_noise = PerlinNoise::create(rng, -15, &ones16);
         let max_limit_noise = PerlinNoise::create(rng, -15, &ones16);
         let main_noise = PerlinNoise::create(rng, -7, &ones8);
-        let _ = (xz_scale, y_scale);
         Self {
             min_limit_noise,
             max_limit_noise,
             main_noise,
-            xz_factor: 684.412 * xz_factor.max(0.001) / 80.0 * 80.0 / xz_factor.max(0.001),
-            y_factor: 684.412 * y_factor.max(0.001) / 160.0 * 160.0 / y_factor.max(0.001),
+            xz_multiplier: 684.412 * xz_scale,
+            y_multiplier: 684.412 * y_scale,
+            inv_xz_factor: 1.0 / xz_factor.max(0.001),
+            inv_y_factor: 1.0 / y_factor.max(0.001),
             smear_scale_multiplier,
         }
     }
 
     pub fn compute(&self, x: f64, y: f64, z: f64) -> f64 {
-        let sx = x * self.xz_factor / 684.412;
-        let sy = y * self.y_factor / 684.412;
-        let sz = z * self.xz_factor / 684.412;
+        let sx = x * self.xz_multiplier;
+        let sy = y * self.y_multiplier;
+        let sz = z * self.xz_multiplier;
         let main = self.main_noise.get_value(
-            sx * 0.0125,
-            sy * 0.00625 * self.smear_scale_multiplier,
-            sz * 0.0125,
+            sx * self.inv_xz_factor,
+            sy * self.inv_y_factor * self.smear_scale_multiplier,
+            sz * self.inv_xz_factor,
         ) * 12.8
             + 0.5;
         let clamped = main.clamp(0.0, 1.0);

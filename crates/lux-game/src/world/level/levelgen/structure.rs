@@ -3,6 +3,8 @@
 //! Deterministic structure placement (`RandomSpread` grid + `ConcentricRings` for Strongholds),
 //! chunk-piece block generation with loot chests, and `/locate` query helpers.
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use lux_core::{BlockPos, ChunkPos};
 use lux_jcompat::mth;
 use lux_jcompat::random::{LegacyRandomSource, RandomSource};
@@ -166,6 +168,22 @@ pub fn locate_nearest_structure(
     best.map(|(_, p)| p)
 }
 
+fn cached_worldgen(seed: i64, dim: DimensionKind) -> Arc<NoiseWorldGenerator> {
+    type Entry = (i64, DimensionKind, Arc<NoiseWorldGenerator>);
+    static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = lock.lock().expect("worldgen cache poisoned");
+    if let Some((_, _, g)) = guard.iter().find(|(s, d, _)| *s == seed && *d == dim) {
+        return Arc::clone(g);
+    }
+    let worldgen = Arc::new(NoiseWorldGenerator::new(seed, dim));
+    if guard.len() >= 8 {
+        guard.remove(0);
+    }
+    guard.push((seed, dim, Arc::clone(&worldgen)));
+    worldgen
+}
+
 pub fn locate_nearest_biome(
     seed: i64,
     dim: DimensionKind,
@@ -173,7 +191,7 @@ pub fn locate_nearest_biome(
     origin: BlockPos,
     radius: i32,
 ) -> Option<BlockPos> {
-    let worldgen = NoiseWorldGenerator::new(seed, dim);
+    let worldgen = cached_worldgen(seed, dim);
     let step = 32;
     let mut best: Option<(i64, BlockPos)> = None;
     let max_steps = (radius / step).clamp(1, 100);

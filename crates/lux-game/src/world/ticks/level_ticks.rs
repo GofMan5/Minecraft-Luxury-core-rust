@@ -6,8 +6,9 @@
 //! `BlockEventData` for pistons, note blocks, and block-event ordering without global locks.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 
+use indexmap::IndexSet;
 use lux_core::BlockPos;
 
 pub const MAX_TICK_DRAIN: usize = 65_536;
@@ -86,9 +87,9 @@ pub struct BlockEventData {
 #[derive(Debug, Default)]
 pub struct RegionTickAccess {
     heap: BinaryHeap<Reverse<ScheduledTick>>,
-    unique_scheduled: HashSet<(TickKind, BlockPos, i32)>,
+    unique_scheduled: IndexSet<(TickKind, BlockPos, i32)>,
     next_sub_tick: u64,
-    to_run_this_tick: Vec<(TickKind, BlockPos, i32)>,
+    to_run_this_tick: IndexSet<(TickKind, BlockPos, i32)>,
     pub block_events: VecDeque<BlockEventData>,
 }
 
@@ -150,9 +151,9 @@ impl RegionTickAccess {
             }
             self.heap.pop();
             self.unique_scheduled
-                .remove(&(top.kind, top.pos, top.target_id));
+                .swap_remove(&(top.kind, top.pos, top.target_id));
             self.to_run_this_tick
-                .push((top.kind, top.pos, top.target_id));
+                .insert((top.kind, top.pos, top.target_id));
             due.push(top);
         }
         due

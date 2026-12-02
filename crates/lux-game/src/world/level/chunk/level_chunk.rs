@@ -1,5 +1,7 @@
 //! port: net.minecraft.world.level.chunk.LevelChunk @26.3
 
+use std::sync::Arc;
+
 use bytes::{Bytes, BytesMut};
 use lux_core::BlockPos;
 use lux_data::builtin_registries::BLOCK_ENTITY_TYPE;
@@ -9,8 +11,28 @@ use lux_protocol::packets::play::LevelChunkWithLight;
 use lux_protocol::types::{BlockEntityInfo, ChunkData, HeightmapType};
 
 use super::level_chunk_section::{LevelChunkSection, is_air_state};
+use crate::world::level::block_state_props::{
+    block_name, collision_boxes, is_leaves_state, is_liquid_state,
+};
 use crate::world::level::levelgen::heightmap::Heightmap;
 use crate::world::level::lighting::chunk_light::ChunkLightData;
+
+#[inline]
+fn heightmap_blocks(kind: HeightmapType, state: u16) -> bool {
+    if is_air_state(state) {
+        return false;
+    }
+    match kind {
+        HeightmapType::WorldSurface | HeightmapType::WorldSurfaceWg => true,
+        HeightmapType::MotionBlocking | HeightmapType::OceanFloor | HeightmapType::OceanFloorWg => {
+            !collision_boxes(state).is_empty() || is_liquid_state(state)
+        }
+        HeightmapType::MotionBlockingNoLeaves => {
+            !is_leaves_state(state)
+                && (!collision_boxes(state).is_empty() || is_liquid_state(state))
+        }
+    }
+}
 
 /// Overworld 26.3 constants (docs/protocol/04 §6.2).
 pub const OVERWORLD_MIN_Y: i32 = -64;
@@ -18,18 +40,20 @@ pub const OVERWORLD_HEIGHT: i32 = 384;
 pub const OVERWORLD_SECTIONS: usize = 24;
 pub const OVERWORLD_LIGHT_SECTIONS: usize = OVERWORLD_SECTIONS + 2;
 
-/// A loaded chunk column backed by computed `ChunkLightData` and Anvil `.mca` persistence.
+/// A loaded chunk column backed by CoW `Arc<LevelChunkSection>` sections and Anvil persistence.
 #[derive(Debug, Clone)]
 pub struct LevelChunk {
     pub x: i32,
     pub z: i32,
     pub min_y: i32,
     pub height: i32,
-    pub sections: Vec<LevelChunkSection>,
+    pub has_skylight: bool,
+    pub sections: Vec<Arc<LevelChunkSection>>,
     pub heightmaps: [Heightmap; 3],
     pub light: ChunkLightData,
     pub inhabited_time: i64,
     pub block_entities: Vec<CompoundTag>,
+    pub has_sculk_listener: bool,
     pub dirty: bool,
 }
 
@@ -45,37 +69,57 @@ impl LevelChunk {
     }
 
     pub fn with_biome_count(x: i32, z: i32, default_biome_id: i32, biome_count: i32) -> Self {
-        let sections = (0..OVERWORLD_SECTIONS)
-            .map(|_| LevelChunkSection::new(default_biome_id, biome_count))
-            .collect();
+        Self::with_bounds(
+            x,
+            z,
+            OVERWORLD_MIN_Y,
+            OVERWORLD_HEIGHT,
+            true,
+            default_biome_id,
+            biome_count,
+        )
+    }
+
+    pub fn with_bounds(
+        x: i32,
+        z: i32,
+        min_y: i32,
+        height: i32,
+        has_skylight: bool,
+        default_biome_id: i32,
+        biome_count: i32,
+    ) -> Self {
+        let section_count = (height / 16).max(1) as usize;
+        let base_sec = Arc::new(LevelChunkSection::new(default_biome_id, biome_count));
+        let sections = vec![base_sec; section_count];
         Self {
             x,
             z,
-            min_y: OVERWORLD_MIN_Y,
-            height: OVERWORLD_HEIGHT,
+            min_y,
+            height,
+            has_skylight,
             sections,
             heightmaps: [
-                Heightmap::new(
-                    HeightmapType::WorldSurface,
-                    OVERWORLD_MIN_Y,
-                    OVERWORLD_HEIGHT,
-                ),
-                Heightmap::new(
-                    HeightmapType::MotionBlocking,
-                    OVERWORLD_MIN_Y,
-                    OVERWORLD_HEIGHT,
-                ),
-                Heightmap::new(
-                    HeightmapType::MotionBlockingNoLeaves,
-                    OVERWORLD_MIN_Y,
-                    OVERWORLD_HEIGHT,
-                ),
+                Heightmap::new(HeightmapType::WorldSurface, min_y, height),
+                Heightmap::new(HeightmapType::MotionBlocking, min_y, height),
+                Heightmap::new(HeightmapType::MotionBlockingNoLeaves, min_y, height),
             ],
-            light: ChunkLightData::new(OVERWORLD_LIGHT_SECTIONS),
+            light: ChunkLightData::with_bounds(min_y, height, has_skylight),
             inhabited_time: 0,
             block_entities: Vec::new(),
+            has_sculk_listener: false,
             dirty: false,
         }
+    }
+
+    #[inline]
+    pub fn section(&self, sec_idx: usize) -> &LevelChunkSection {
+        &self.sections[sec_idx]
+    }
+
+    #[inline]
+    pub fn section_mut(&mut self, sec_idx: usize) -> &mut LevelChunkSection {
+        Arc::make_mut(&mut self.sections[sec_idx])
     }
 
     pub fn get_block_state(&self, x: usize, y: i32, z: usize) -> u16 {
@@ -97,8 +141,21 @@ impl LevelChunk {
         }
         let sec_idx = (rel_y >> 4) as usize;
         let local_y = (rel_y & 15) as u32;
-        let old = self.sections[sec_idx].set_block_state(x as u32, local_y, z as u32, state);
+        let cur = self.sections[sec_idx].get_block_state(x as u32, local_y, z as u32);
+        if cur == state {
+            return cur;
+        }
+        let old = Arc::make_mut(&mut self.sections[sec_idx])
+            .set_block_state(x as u32, local_y, z as u32, state);
         if old != state {
+            if !self.has_sculk_listener
+                && matches!(
+                    block_name(state),
+                    "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor"
+                )
+            {
+                self.has_sculk_listener = true;
+            }
             self.dirty = true;
         }
         old
@@ -111,53 +168,92 @@ impl LevelChunk {
         }
         let sec_idx = (rel_y >> 4) as usize;
         let local_y = (rel_y & 15) as u32;
-        let old = self.sections[sec_idx].set_block_state(x as u32, local_y, z as u32, state);
-        let non_air = !is_air_state(state);
-        for hm in &mut self.heightmaps {
-            hm.update(x, y, z, non_air);
+        let old = self.sections[sec_idx].get_block_state(x as u32, local_y, z as u32);
+        if old == state {
+            return old;
+        }
+        Arc::make_mut(&mut self.sections[sec_idx])
+            .set_block_state(x as u32, local_y, z as u32, state);
+        for hm_idx in 0..self.heightmaps.len() {
+            let kind = self.heightmaps[hm_idx].kind;
+            let blocks = heightmap_blocks(kind, state);
+            if self.heightmaps[hm_idx].update(x, y, z, blocks) {
+                let mut found = self.min_y;
+                'col_scan: for s_idx in (0..=sec_idx).rev() {
+                    let sec = &self.sections[s_idx];
+                    if sec.has_only_air() {
+                        continue;
+                    }
+                    let base_y = self.min_y + (s_idx as i32) * 16;
+                    let top_ly = if s_idx == sec_idx { local_y } else { 15 };
+                    for ly in (0..=top_ly).rev() {
+                        let st = sec.get_block_state(x as u32, ly, z as u32);
+                        if heightmap_blocks(kind, st) {
+                            found = base_y + ly as i32 + 1;
+                            break 'col_scan;
+                        }
+                    }
+                }
+                self.heightmaps[hm_idx].set_height(x, z, found);
+            }
         }
         if old != state {
+            if !self.has_sculk_listener
+                && matches!(
+                    block_name(state),
+                    "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor"
+                )
+            {
+                self.has_sculk_listener = true;
+            }
             self.dirty = true;
         }
         old
     }
 
     pub fn recompute_heightmaps(&mut self) {
-        let mut heights = [self.min_y; 256];
-        let mut resolved = [false; 256];
-        let mut remaining = 256usize;
-        for (sec_idx, sec) in self.sections.iter().enumerate().rev() {
-            if sec.has_only_air() {
+        self.recompute_heightmaps_mask([true, true, true]);
+    }
+
+    pub fn recompute_heightmaps_mask(&mut self, mask: [bool; 3]) {
+        for (hm_idx, hm) in self.heightmaps.iter_mut().enumerate() {
+            if !mask[hm_idx] {
                 continue;
             }
-            let sec_base_y = self.min_y + (sec_idx as i32) * 16;
-            for z in 0..16 {
-                let row_off = z * 16;
-                for x in 0..16 {
-                    let col = row_off + x;
-                    if resolved[col] {
-                        continue;
-                    }
-                    for ly in (0..16u32).rev() {
-                        if !is_air_state(sec.get_block_state(x as u32, ly, z as u32)) {
-                            heights[col] = sec_base_y + ly as i32 + 1;
-                            resolved[col] = true;
-                            remaining -= 1;
-                            break;
+            let kind = hm.kind;
+            let mut heights = [self.min_y; 256];
+            let mut resolved = [false; 256];
+            let mut remaining = 256usize;
+            for (sec_idx, sec) in self.sections.iter().enumerate().rev() {
+                if sec.has_only_air() {
+                    continue;
+                }
+                let sec_base_y = self.min_y + (sec_idx as i32) * 16;
+                for z in 0..16 {
+                    let row_off = z * 16;
+                    for x in 0..16 {
+                        let col = row_off + x;
+                        if resolved[col] {
+                            continue;
+                        }
+                        for ly in (0..16u32).rev() {
+                            if heightmap_blocks(kind, sec.get_block_state(x as u32, ly, z as u32)) {
+                                heights[col] = sec_base_y + ly as i32 + 1;
+                                resolved[col] = true;
+                                remaining -= 1;
+                                break;
+                            }
                         }
                     }
                 }
+                if remaining == 0 {
+                    break;
+                }
             }
-            if remaining == 0 {
-                break;
-            }
-        }
-        for z in 0..16 {
-            let row_off = z * 16;
-            for x in 0..16 {
-                let found_y = heights[row_off + x];
-                for hm in &mut self.heightmaps {
-                    hm.set_height(x, z, found_y);
+            for z in 0..16 {
+                let row_off = z * 16;
+                for x in 0..16 {
+                    hm.set_height(x, z, heights[row_off + x]);
                 }
             }
         }

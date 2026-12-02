@@ -5,7 +5,13 @@ pub mod connection;
 pub mod world;
 
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+fn shared_bot_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new)
+}
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -193,7 +199,7 @@ impl Bot {
                             } => {
                                 let hash =
                                     server_hash(&hello.server_id, &secret, &hello.public_key);
-                                let client = reqwest::Client::new();
+                                let client = shared_bot_http_client();
                                 let body_json = serde_json::json!({
                                     "accessToken": access_token,
                                     "selectedProfile": uuid.simple().to_string(),
@@ -319,6 +325,14 @@ impl Bot {
     }
 
     pub async fn pump_once(&mut self, timeout: Duration) -> Result<Option<play::Clientbound>> {
+        self.pump_once_inner(timeout, true).await
+    }
+
+    async fn pump_once_inner(
+        &mut self,
+        timeout: Duration,
+        return_pkt: bool,
+    ) -> Result<Option<play::Clientbound>> {
         let Some((id, body)) = self.stream.next_frame(timeout).await? else {
             return Ok(None);
         };
@@ -332,39 +346,61 @@ impl Bot {
             }
             Err(e) => return Err(e.into()),
         };
-        self.world.apply_play(&pkt);
 
-        match &pkt {
+        enum AckAction {
+            None,
+            KeepAlive(i64),
+            Teleport(i32, [f64; 3], f32, f32),
+            Loaded,
+            ChunkBatch,
+            Ping(i32),
+        }
+        let ack = match &pkt {
             play::Clientbound::KeepAlive(ka) if self.config.behaviour.auto_keep_alive => {
-                self.send_keep_alive(ka.id).await?;
+                AckAction::KeepAlive(ka.id)
             }
             play::Clientbound::PlayerPosition(pp) if self.config.behaviour.auto_ack_teleport => {
-                self.confirm_teleport(pp.id, pp.change.position, pp.change.y_rot, pp.change.x_rot)
-                    .await?;
+                AckAction::Teleport(pp.id, pp.change.position, pp.change.y_rot, pp.change.x_rot)
             }
             play::Clientbound::GameEvent(ge)
                 if ge.event == 13
                     && self.config.behaviour.auto_send_player_loaded
                     && !self.world.player_loaded_sent =>
             {
-                self.send_player_loaded().await?;
+                AckAction::Loaded
             }
             play::Clientbound::ChunkBatchFinished(_)
                 if self.config.behaviour.auto_chunk_batch_ack =>
             {
+                AckAction::ChunkBatch
+            }
+            play::Clientbound::Ping(p) => AckAction::Ping(p.id),
+            _ => AckAction::None,
+        };
+        let ret = if return_pkt {
+            self.world.apply_play(&pkt);
+            Some(pkt)
+        } else {
+            self.world.apply_play_owned(pkt);
+            Some(play::Clientbound::ChunkBatchStart(play::ChunkBatchStart))
+        };
+
+        match ack {
+            AckAction::KeepAlive(id) => self.send_keep_alive(id).await?,
+            AckAction::Teleport(id, pos, yr, xr) => self.confirm_teleport(id, pos, yr, xr).await?,
+            AckAction::Loaded => self.send_player_loaded().await?,
+            AckAction::ChunkBatch => {
                 self.stream
                     .send_packet(&ChunkBatchReceived {
                         desired_chunks_per_tick: self.config.behaviour.desired_chunks_per_tick,
                     })
                     .await?;
             }
-            play::Clientbound::Ping(p) => {
-                self.stream.send_packet(&play::Pong { id: p.id }).await?;
-            }
-            _ => {}
+            AckAction::Ping(id) => self.stream.send_packet(&play::Pong { id }).await?,
+            AckAction::None => {}
         }
 
-        Ok(Some(pkt))
+        Ok(ret)
     }
 
     pub async fn pump_until<F>(&mut self, timeout: Duration, mut pred: F) -> Result<()>
@@ -378,14 +414,13 @@ impl Bot {
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
             let step = rem.min(Duration::from_millis(50));
-            if let Some(pkt) = self.pump_once(step).await? {
+            if self.pump_once_inner(step, false).await?.is_some() {
                 if let Some(reason) = &self.world.disconnected {
                     bail!("Disconnected while waiting: {reason:?}");
                 }
                 if pred(&self.world) {
                     return Ok(());
                 }
-                let _ = pkt;
             } else if pred(&self.world) {
                 return Ok(());
             } else if let Some(reason) = &self.world.disconnected {
@@ -399,7 +434,9 @@ impl Bot {
         let deadline = Instant::now() + duration;
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
-            let _ = self.pump_once(rem.min(Duration::from_millis(25))).await?;
+            let _ = self
+                .pump_once_inner(rem.min(Duration::from_millis(25)), false)
+                .await?;
         }
         Ok(())
     }

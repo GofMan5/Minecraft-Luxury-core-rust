@@ -18,10 +18,10 @@ use crate::runtime::entity_dir::{EntitySnapshot, ShardedEntityDirectory};
 use crate::world::entity::ai::{AiBreedCandidate, AiTargetCandidate};
 use crate::world::entity::entity::Entity;
 use crate::world::entity::mob::{MobState, lookup_mob_species};
-use crate::world::level::block_state_props::{collision_shape, is_air};
+use crate::world::level::block_state_props::{collision_boxes, is_air, is_water_state};
 use crate::world::level::poi::PoiManager;
 use crate::world::phys::transformation::Transformation;
-use crate::world::phys::voxel_shape::raycast_blocks;
+use crate::world::phys::voxel_shape::raycast_boxes;
 
 #[derive(Debug, Clone)]
 pub struct SimHitTarget {
@@ -95,7 +95,10 @@ pub enum SimEntityKind {
 pub struct SimEntity {
     pub entity: Entity,
     pub kind: SimEntityKind,
+    pub dim_id: u16,
     pub cached_snapshot: Option<Arc<EntitySnapshot>>,
+    pub cached_sim_data: Arc<[EntityDataEntry]>,
+    pub sim_data_version: u64,
     pub last_pub_sig: u64,
 }
 
@@ -120,31 +123,66 @@ pub struct SimTickEffects {
     pub explosions: Vec<(Option<i32>, Vec3, f32)>,
     pub mob_melee_hits: Vec<(i32, Option<u64>, f32, Vec3, i32)>,
     pub mob_shoot_arrows: Vec<(i32, Vec3, Vec3, f64)>,
+    pub self_damages: Vec<(i32, crate::world::entity::damage_source::DamageKind, f32)>,
     pub spawn_mobs: Vec<MobState>,
     pub consume_love: Vec<i32>,
+}
+
+impl SimTickEffects {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pickups_item.is_empty()
+            && self.pickups_xp.is_empty()
+            && self.projectile_hits.is_empty()
+            && self.pearl_teleports.is_empty()
+            && self.place_blocks.is_empty()
+            && self.drop_items.is_empty()
+            && self.explosions.is_empty()
+            && self.mob_melee_hits.is_empty()
+            && self.mob_shoot_arrows.is_empty()
+            && self.self_damages.is_empty()
+            && self.spawn_mobs.is_empty()
+            && self.consume_love.is_empty()
+    }
 }
 
 impl SimEntity {
     pub fn new(id: i32, pos: Vec3, delta: Vec3, kind: SimEntityKind) -> Self {
         let mut entity = Entity::new(id, Uuid::new_v4(), pos);
         entity.delta_movement = delta;
-        Self {
+        let mut s = Self {
             entity,
             kind,
+            dim_id: 0,
             cached_snapshot: None,
+            cached_sim_data: Arc::from([]),
+            sim_data_version: 1,
             last_pub_sig: u64::MAX,
+        };
+        let init_data = s.metadata_entries();
+        if !init_data.is_empty() {
+            s.cached_sim_data = Arc::from(init_data);
         }
+        s
     }
 
     pub fn from_mob(mob: MobState) -> Self {
         let mut entity = mob.living.entity.clone();
         entity.delta_movement = mob.living.entity.delta_movement;
-        Self {
+        let mut s = Self {
             entity,
             kind: SimEntityKind::Mob(Box::new(mob)),
+            dim_id: 0,
             cached_snapshot: None,
+            cached_sim_data: Arc::from([]),
+            sim_data_version: 1,
             last_pub_sig: u64::MAX,
+        };
+        let init_data = s.metadata_entries();
+        if !init_data.is_empty() {
+            s.cached_sim_data = Arc::from(init_data);
         }
+        s
     }
 
     pub fn spawn_by_name(id: i32, raw_type: &str, pos: Vec3) -> Option<Self> {
@@ -393,7 +431,7 @@ impl SimEntity {
 
     pub fn tick(
         &mut self,
-        chunks: &ShardedChunkStore,
+        reader: &mut ChunkBlockReader<'_>,
         players: &[SimHitTarget],
         effects: &mut SimTickEffects,
     ) {
@@ -414,9 +452,13 @@ impl SimEntity {
                 }
                 *age += 1;
                 self.entity.delta_movement.y -= 0.04;
-                let moved =
-                    self.entity
-                        .move_colliding(self.entity.delta_movement, w, h, 0.0, chunks);
+                let moved = self.entity.move_colliding_with_reader(
+                    self.entity.delta_movement,
+                    w,
+                    h,
+                    0.0,
+                    reader,
+                );
                 self.entity.delta_movement = Vec3::new(
                     moved.x * if self.entity.on_ground { 0.588 } else { 0.98 },
                     moved.y * 0.98,
@@ -449,9 +491,13 @@ impl SimEntity {
             SimEntityKind::ExperienceOrb { value, age } => {
                 *age += 1;
                 self.entity.delta_movement.y -= 0.03;
-                let moved =
-                    self.entity
-                        .move_colliding(self.entity.delta_movement, w, h, 0.0, chunks);
+                let moved = self.entity.move_colliding_with_reader(
+                    self.entity.delta_movement,
+                    w,
+                    h,
+                    0.0,
+                    reader,
+                );
                 self.entity.delta_movement =
                     Vec3::new(moved.x * 0.98, moved.y * 0.98, moved.z * 0.98);
                 if self.entity.on_ground {
@@ -488,7 +534,7 @@ impl SimEntity {
                         mth::floor(self.entity.pos.y - 0.05),
                         mth::floor(self.entity.pos.z),
                     );
-                    if is_air(chunks.get_block_state_at(bp)) {
+                    if is_air(reader.get_block_state_at(bp)) {
                         *in_ground = false;
                         self.entity.delta_movement = Vec3::new(0.0, -0.05, 0.0);
                     } else if *in_ground_ticks > 2 && !pickup_stack.is_empty() {
@@ -516,9 +562,17 @@ impl SimEntity {
                     from.y + self.entity.delta_movement.y,
                     from.z + self.entity.delta_movement.z,
                 );
-                // Entity ray check first
+                let hit_block = raycast_boxes(
+                    |bp| collision_boxes(reader.get_block_state_at(bp)),
+                    from,
+                    to,
+                );
+                let seg_end = hit_block.as_ref().map_or(to, |(_, _, hp, _)| *hp);
+                let seg_delta =
+                    Vec3::new(seg_end.x - from.x, seg_end.y - from.y, seg_end.z - from.z);
+                // Entity ray check clipped at block hit so arrows cannot hit targets behind walls.
                 let mut swept = AABB::new(from.x, from.y, from.z, from.x, from.y, from.z)
-                    .expand_towards_vec(&self.entity.delta_movement)
+                    .expand_towards_vec(&seg_delta)
                     .inflate(0.35);
                 if let Some(hit_p) = players.iter().find(|p| {
                     p.entity_id != self.entity.id
@@ -542,11 +596,7 @@ impl SimEntity {
                     self.entity.removed = true;
                     return;
                 }
-                if let Some((_, _, hp, _)) = raycast_blocks(
-                    |bp| collision_shape(chunks.get_block_state_at(bp)),
-                    from,
-                    to,
-                ) {
+                if let Some((_, _, hp, _)) = hit_block {
                     self.entity.pos = hp;
                     self.entity.delta_movement = Vec3::ZERO;
                     *in_ground = true;
@@ -566,8 +616,16 @@ impl SimEntity {
                     from.y + self.entity.delta_movement.y,
                     from.z + self.entity.delta_movement.z,
                 );
+                let hit_block = raycast_boxes(
+                    |bp| collision_boxes(reader.get_block_state_at(bp)),
+                    from,
+                    to,
+                );
+                let seg_end = hit_block.as_ref().map_or(to, |(_, _, hp, _)| *hp);
+                let seg_delta =
+                    Vec3::new(seg_end.x - from.x, seg_end.y - from.y, seg_end.z - from.z);
                 let swept = AABB::new(from.x, from.y, from.z, from.x, from.y, from.z)
-                    .expand_towards_vec(&self.entity.delta_movement)
+                    .expand_towards_vec(&seg_delta)
                     .inflate(0.25);
                 if let Some(hit_p) = players.iter().find(|p| {
                     p.entity_id != self.entity.id
@@ -585,13 +643,7 @@ impl SimEntity {
                     self.entity.removed = true;
                     return;
                 }
-                if raycast_blocks(
-                    |bp| collision_shape(chunks.get_block_state_at(bp)),
-                    from,
-                    to,
-                )
-                .is_some()
-                {
+                if hit_block.is_some() {
                     self.entity.removed = true;
                 } else {
                     self.entity.pos = to;
@@ -612,21 +664,24 @@ impl SimEntity {
                     from.y + self.entity.delta_movement.y,
                     from.z + self.entity.delta_movement.z,
                 );
+                let hit_block = raycast_boxes(
+                    |bp| collision_boxes(reader.get_block_state_at(bp)),
+                    from,
+                    to,
+                );
+                let seg_end = hit_block.as_ref().map_or(to, |(_, _, hp, _)| *hp);
+                let seg_delta =
+                    Vec3::new(seg_end.x - from.x, seg_end.y - from.y, seg_end.z - from.z);
                 let swept = AABB::new(from.x, from.y, from.z, from.x, from.y, from.z)
-                    .expand_towards_vec(&self.entity.delta_movement)
+                    .expand_towards_vec(&seg_delta)
                     .inflate(0.25);
                 let hit_entity = players.iter().find(|p| {
                     p.entity_id != self.entity.id
                         && Some(p.entity_id) != *owner_id
                         && swept.intersects(&p.aabb)
                 });
-                let hit_block = raycast_blocks(
-                    |bp| collision_shape(chunks.get_block_state_at(bp)),
-                    from,
-                    to,
-                );
                 if hit_entity.is_some() || hit_block.is_some() {
-                    let land_pos = hit_block.map_or(to, |(_, _, hp, _)| hp);
+                    let land_pos = seg_end;
                     if let Some(uuid) = *owner_uuid {
                         effects.pearl_teleports.push((uuid, *owner_id, land_pos));
                     }
@@ -647,9 +702,13 @@ impl SimEntity {
             } => {
                 *time += 1;
                 self.entity.delta_movement.y -= 0.04;
-                let moved =
-                    self.entity
-                        .move_colliding(self.entity.delta_movement, w, h, 0.0, chunks);
+                let moved = self.entity.move_colliding_with_reader(
+                    self.entity.delta_movement,
+                    w,
+                    h,
+                    0.0,
+                    reader,
+                );
                 self.entity.delta_movement =
                     Vec3::new(moved.x * 0.98, moved.y * 0.98, moved.z * 0.98);
                 if self.entity.on_ground {
@@ -658,7 +717,7 @@ impl SimEntity {
                         mth::floor(self.entity.pos.y + 0.05),
                         mth::floor(self.entity.pos.z),
                     );
-                    if is_air(chunks.get_block_state_at(bp)) {
+                    if is_air(reader.get_block_state_at(bp)) {
                         effects.place_blocks.push((bp, *block_state));
                     } else if *drop_item {
                         let name = crate::world::level::block_state_props::block_name(*block_state);
@@ -678,9 +737,13 @@ impl SimEntity {
                 ..
             } => {
                 self.entity.delta_movement.y -= 0.04;
-                let moved =
-                    self.entity
-                        .move_colliding(self.entity.delta_movement, w, h, 0.0, chunks);
+                let moved = self.entity.move_colliding_with_reader(
+                    self.entity.delta_movement,
+                    w,
+                    h,
+                    0.0,
+                    reader,
+                );
                 self.entity.delta_movement = Vec3::new(
                     moved.x * if self.entity.on_ground { 0.7 } else { 0.98 },
                     if self.entity.on_ground {
@@ -704,23 +767,37 @@ impl SimEntity {
                     self.entity.removed = true;
                 }
             }
-            SimEntityKind::Boat { .. } | SimEntityKind::Minecart { .. } => {
+            SimEntityKind::Boat { .. } => {
                 let bp = BlockPos::new(
                     mth::floor(self.entity.pos.x),
                     mth::floor(self.entity.pos.y + 0.2),
                     mth::floor(self.entity.pos.z),
                 );
-                let in_water = crate::world::level::block_state_props::block_name(
-                    chunks.get_block_state_at(bp),
-                ) == "minecraft:water";
+                let in_water = is_water_state(reader.get_block_state_at(bp));
                 if in_water {
                     self.entity.delta_movement.y += 0.04;
                 } else {
                     self.entity.delta_movement.y -= 0.04;
                 }
-                let moved =
-                    self.entity
-                        .move_colliding(self.entity.delta_movement, w, h, 0.5, chunks);
+                let moved = self.entity.move_colliding_with_reader(
+                    self.entity.delta_movement,
+                    w,
+                    h,
+                    0.5,
+                    reader,
+                );
+                self.entity.delta_movement =
+                    Vec3::new(moved.x * 0.9, moved.y * 0.95, moved.z * 0.9);
+            }
+            SimEntityKind::Minecart { .. } => {
+                self.entity.delta_movement.y -= 0.04;
+                let moved = self.entity.move_colliding_with_reader(
+                    self.entity.delta_movement,
+                    w,
+                    h,
+                    0.5,
+                    reader,
+                );
                 self.entity.delta_movement =
                     Vec3::new(moved.x * 0.9, moved.y * 0.95, moved.z * 0.9);
             }
@@ -779,6 +856,9 @@ impl SimEntity {
         if m.living.dead {
             self.entity.removed = true;
         }
+        if let Some((kind, amt)) = out.self_damage {
+            effects.self_damages.push((self.entity.id, kind, amt));
+        }
         if out.creeper_explode {
             effects
                 .explosions
@@ -829,7 +909,9 @@ impl SimEntity {
             ),
             _ => (self.entity.y_rot, 1.0, None),
         };
+        let mut fresh_data: Option<Vec<EntityDataEntry>> = None;
         if let Some(prev) = &self.cached_snapshot
+            && prev.dim_id == self.dim_id
             && prev.pos == self.entity.pos
             && prev.delta_movement == self.entity.delta_movement
             && prev.y_rot == self.entity.y_rot
@@ -846,9 +928,18 @@ impl SimEntity {
                 if sig == self.last_pub_sig {
                     return;
                 }
-            } else if prev.sim_data == self.metadata_entries() {
-                return;
+            } else {
+                let md = self.metadata_entries();
+                if *self.cached_sim_data == *md {
+                    return;
+                }
+                fresh_data = Some(md);
             }
+        }
+        let next_entries = fresh_data.unwrap_or_else(|| self.metadata_entries());
+        if *self.cached_sim_data != *next_entries {
+            self.cached_sim_data = Arc::from(next_entries);
+            self.sim_data_version = self.sim_data_version.wrapping_add(1);
         }
         let arc = Arc::new(self.to_snapshot());
         dir.upsert_arc(Arc::clone(&arc));
@@ -866,10 +957,11 @@ impl SimEntity {
         EntitySnapshot {
             entity_id: self.entity.id,
             uuid: self.entity.uuid,
-            name: self.entity_type_name().to_string(),
+            name: std::borrow::Cow::Borrowed(self.entity_type_name()),
             is_player: false,
             entity_type_id: self.entity_type_id(),
             extra_data: 0,
+            dim_id: self.dim_id,
             pos: self.entity.pos,
             delta_movement: self.entity.delta_movement,
             y_rot: self.entity.y_rot,
@@ -885,10 +977,12 @@ impl SimEntity {
             experience_level: 0,
             tags: self.entity.tags.clone(),
             custom_name: self.entity.custom_name.clone(),
-            sim_data: self.metadata_entries(),
+            sim_data: Arc::clone(&self.cached_sim_data),
+            sim_data_version: self.sim_data_version,
             chunk: self.entity.chunk_pos(),
             conn_id: 0,
             conn: None,
+            pairing_packets: std::sync::OnceLock::new(),
         }
     }
 }

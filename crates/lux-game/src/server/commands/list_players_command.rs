@@ -31,7 +31,7 @@ fn format_list(
             if show_uuids {
                 format!("{} ({})", p.name, p.uuid)
             } else {
-                p.name.clone()
+                p.name.to_string()
             }
         })
         .collect();

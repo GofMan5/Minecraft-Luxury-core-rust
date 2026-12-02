@@ -4,9 +4,9 @@
 //! port: net.minecraft.world.level.block.ObserverBlock @26.3
 //! port: net.minecraft.world.level.block.RedstoneLampBlock @26.3
 
-use lux_core::{Axis, BlockPos, Direction};
+use lux_core::{Axis, BlockPos, Direction, ItemStack};
 
-use crate::world::level::block::block_entities::BlockEntityDataModel;
+use crate::world::level::block::block_entities::{BlockEntityDataModel, transfer_one_to_be};
 use crate::world::level::block::placement::should_pop_on_neighbor_change;
 use crate::world::level::block_state_props::{
     block_name, block_registry_id, default_state_by_name, get_state_property, is_air, is_diode,
@@ -222,6 +222,8 @@ fn comparator_analog_at(world: &dyn RedstoneWorld, pos: BlockPos, state: u16) ->
             BlockEntityDataModel::Chest { .. }
                 | BlockEntityDataModel::Furnace { .. }
                 | BlockEntityDataModel::Dispenser { .. }
+                | BlockEntityDataModel::BrewingStand { .. }
+                | BlockEntityDataModel::Hopper { .. }
         ) {
             return Some(val);
         }
@@ -338,8 +340,9 @@ pub fn tick_comparator(
         Some(BlockEntityDataModel::Comparator { output_signal, .. }) => output_signal,
         _ => 0,
     };
-    if cur_out != next_out || get_state_property(state, "mode") == Some("subtract") {
-        let should_on = next_out > 0;
+    let was_on = get_state_property(state, "powered") == Some("true");
+    let should_on = next_out > 0;
+    if cur_out != next_out || should_on != was_on {
         let next_st =
             with_state_property(state, "powered", if should_on { "true" } else { "false" })
                 .unwrap_or(state);
@@ -494,6 +497,84 @@ pub fn on_dispenser_neighbor_changed(world: &mut dyn RedstoneWorld, pos: BlockPo
         let next = with_state_property(state, "triggered", "false").unwrap_or(state);
         world.set_block_state(pos, next, None);
     }
+}
+
+// port: net.minecraft.world.level.block.DispenserBlock#tick
+// port: net.minecraft.world.level.block.DropperBlock#dispenseFrom
+pub fn tick_dispenser(
+    world: &mut dyn RedstoneWorld,
+    updater: &mut CollectingNeighborUpdater,
+    pos: BlockPos,
+    state: u16,
+) {
+    let Some(mut model) = world.get_block_entity(pos) else {
+        world.emit_level_event(1001, pos, 0);
+        return;
+    };
+    let BlockEntityDataModel::Dispenser {
+        dropper,
+        ref mut items,
+        ..
+    } = model
+    else {
+        return;
+    };
+    let mut non_empty = [0usize; 9];
+    let mut count = 0usize;
+    for (idx, s) in items.iter().enumerate() {
+        if !s.is_empty() {
+            non_empty[count] = idx;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        world.emit_level_event(1001, pos, 0);
+        return;
+    }
+    let pick_seed = (world.game_time() as usize)
+        ^ (pos.x as usize).wrapping_mul(31)
+        ^ (pos.z as usize).wrapping_mul(17);
+    let slot_idx = non_empty[pick_seed % count];
+    let facing = facing_dir(state);
+    let front_pos = pos.relative(facing);
+
+    if dropper && let Some(mut dst_be) = world.get_block_entity(front_pos) {
+        let mut single = items[slot_idx].clone();
+        single.set_count(1);
+        if transfer_one_to_be(&mut dst_be, &mut single, facing) {
+            items[slot_idx].shrink(1);
+            if items[slot_idx].is_empty() {
+                items[slot_idx] = ItemStack::empty();
+            }
+            world.set_block_entity(dst_be);
+            world.set_block_entity(model);
+            world.emit_level_event(1000, pos, 0);
+            updater.update_neighbors_at(world, pos, state, None);
+            return;
+        }
+    }
+
+    let mut ejected = items[slot_idx].split(1);
+    if items[slot_idx].is_empty() {
+        items[slot_idx] = ItemStack::empty();
+    }
+    if !dropper
+        && ejected.id.to_string() == "minecraft:tnt"
+        && is_air(world.get_block_state(front_pos))
+    {
+        world.ignite_tnt(front_pos);
+        world.set_block_entity(model);
+        world.emit_level_event(1000, pos, 0);
+        updater.update_neighbors_at(world, pos, state, None);
+        return;
+    }
+
+    let is_arrow = !dropper && ejected.id.to_string() == "minecraft:arrow";
+    ejected.set_count(1);
+    world.dispense_item(pos, facing, ejected, is_arrow);
+    world.set_block_entity(model);
+    world.emit_level_event(if is_arrow { 1002 } else { 1000 }, pos, 0);
+    updater.update_neighbors_at(world, pos, state, None);
 }
 
 pub fn check_pop_neighbor(

@@ -133,18 +133,43 @@ impl VanillaPack {
         ))
     }
 
-    /// Loads from `dir` if installed, or falls back to `LUX_VANILLA_DIR/generated`, else minimal
-    /// built-in synced registries (for jar-free integration tests).
+    /// Finds an external vanilla data-pack root (`LUX_VANILLA_DIR`, binary directory, or working
+    /// directory) when `dir` itself does not yet contain `vanilla/<version>/data/minecraft`.
+    pub fn find_external_vanilla_root() -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(env_dir) = std::env::var_os("LUX_VANILLA_DIR") {
+            let base = PathBuf::from(env_dir);
+            candidates.push(base.join("generated"));
+            candidates.push(base);
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            candidates.push(exe_dir.to_path_buf());
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd);
+        }
+        candidates
+            .into_iter()
+            .find(|c| resolve_minecraft_data_dir(c).is_some())
+    }
+
+    /// Returns `true` when vanilla datapacks are discoverable for `dir` without falling back to
+    /// jar-free `builtin_minimal()`.
+    pub fn has_installed_vanilla(dir: &Path) -> bool {
+        resolve_minecraft_data_dir(dir).is_some() || Self::find_external_vanilla_root().is_some()
+    }
+
+    /// Loads from `dir` if installed, or falls back to `LUX_VANILLA_DIR`/binary/working-dir packs,
+    /// else minimal built-in synced registries (for jar-free integration tests).
     pub fn load_or_builtin(dir: &Path) -> Result<VanillaPack, PackError> {
         if resolve_minecraft_data_dir(dir).is_some() {
             return Self::load(dir);
         }
         let world_dp = resolve_world_datapacks_dir(dir);
-        if let Some(env_dir) = std::env::var_os("LUX_VANILLA_DIR") {
-            let p = PathBuf::from(env_dir).join("generated");
-            if resolve_minecraft_data_dir(&p).is_some() {
-                return Self::load_with_datapacks(&p, world_dp.as_deref());
-            }
+        if let Some(ext_root) = Self::find_external_vanilla_root() {
+            return Self::load_with_datapacks(&ext_root, world_dp.as_deref());
         }
         let mut pack = Self::builtin_minimal();
         pack.pack_dir = Some(dir.to_path_buf());

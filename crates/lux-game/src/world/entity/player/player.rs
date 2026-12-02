@@ -121,12 +121,23 @@ impl Player {
     }
 
     pub fn tick_player(&mut self) -> (Vec<i32>, bool, bool) {
-        self.living.recompute_attributes(&self.inventory);
+        if !self.living.effects.is_empty()
+            || !self.inventory.get_selected().is_empty()
+            || self.inventory.armor.iter().any(|s| !s.is_empty())
+            || self
+                .living
+                .attributes
+                .instances
+                .values()
+                .any(|a| a.dirty || !a.modifiers.is_empty())
+        {
+            self.living.recompute_attributes(&self.inventory);
+        }
         self.absorption = self.living.absorption;
         if !self.exhaustion.is_finite() {
             self.exhaustion = 0.0;
         }
-        self.living.tick_living()
+        self.living.tick_living_sim()
     }
 
     /// Vanilla `FoodData#tick` hunger regeneration & starvation (`(sync_health, apply_starve_damage)`).

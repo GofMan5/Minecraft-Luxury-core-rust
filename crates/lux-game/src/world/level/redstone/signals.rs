@@ -125,8 +125,7 @@ pub fn block_signal(
             if direction == Direction::Up {
                 return power;
             }
-            let conn = wire::get_connection_state(world, state, pos);
-            if wire::side_is_connected(conn, direction.get_opposite()) {
+            if wire::side_is_connected(state, direction.get_opposite()) {
                 power
             } else {
                 0

@@ -142,7 +142,7 @@ impl Entity {
         }
 
         // Fast-path for resting ground gravity checks (horizontal delta == 0, small negative dy):
-        // scan only the 1..4 columns directly underfoot instead of building a full 3D sweep box.
+        // scan only the 1..4 columns directly underfoot, grouped by chunk and skipping air sections.
         if on_ground && delta.x == 0.0 && delta.z == 0.0 && delta.y < 0.0 && delta.y >= -0.25 {
             let min_fx = lux_jcompat::mth::floor(start_aabb.min_x + 1.0e-7);
             let max_fx = lux_jcompat::mth::floor(start_aabb.max_x - 1.0e-7);
@@ -150,33 +150,60 @@ impl Entity {
             let max_fz = lux_jcompat::mth::floor(start_aabb.max_z - 1.0e-7);
             let fy_bot = lux_jcompat::mth::floor(start_aabb.min_y + delta.y - 0.5) - 1;
             let fy_top = lux_jcompat::mth::floor(start_aabb.min_y + 1.0e-7);
+            let min_cx = min_fx >> 4;
+            let max_cx = max_fx >> 4;
+            let min_cz = min_fz >> 4;
+            let max_cz = max_fz >> 4;
             let mut rem_y = delta.y;
-            'ground_scan: for bx in min_fx..=max_fx {
-                let cx = bx >> 4;
-                let lx = (bx & 15) as usize;
-                for bz in min_fz..=max_fz {
-                    let cp = ChunkPos::new(cx, bz >> 4);
-                    let lz = (bz & 15) as usize;
-                    let chunk = &reader.get_chunk(cp).chunk;
-                    for by in (fy_bot..=fy_top).rev() {
-                        let boxes = collision_boxes(chunk.get_block_state(lx, by, lz));
-                        if !boxes.is_empty() {
-                            rem_y = VoxelShape::collide_boxes_axis(
-                                boxes,
-                                Axis::Y,
-                                BlockPos::new(bx, by, bz),
-                                &start_aabb,
-                                rem_y,
-                            );
-                            if rem_y.abs() < 1.0e-7 {
-                                return Vec3::ZERO;
+            for cx in min_cx..=max_cx {
+                let x_lo = (cx << 4).max(min_fx);
+                let x_hi = ((cx << 4) + 15).min(max_fx);
+                for cz in min_cz..=max_cz {
+                    let z_lo = (cz << 4).max(min_fz);
+                    let z_hi = ((cz << 4) + 15).min(max_fz);
+                    let chunk = &reader.get_chunk(ChunkPos::new(cx, cz)).chunk;
+                    let c_bot = fy_bot.max(chunk.min_y);
+                    let c_top = fy_top.min(chunk.min_y + chunk.height - 1);
+                    if c_bot > c_top {
+                        continue;
+                    }
+                    let min_sec = ((c_bot - chunk.min_y) >> 4) as usize;
+                    let max_sec = ((c_top - chunk.min_y) >> 4) as usize;
+                    for s_idx in (min_sec..=max_sec).rev() {
+                        let sec = chunk.section(s_idx);
+                        if sec.has_only_air() {
+                            continue;
+                        }
+                        let sec_base_y = chunk.min_y + (s_idx as i32) * 16;
+                        let sy_lo = c_bot.max(sec_base_y);
+                        let sy_hi = c_top.min(sec_base_y + 15);
+                        for bx in x_lo..=x_hi {
+                            let lx = (bx & 15) as u32;
+                            for bz in z_lo..=z_hi {
+                                let lz = (bz & 15) as u32;
+                                for by in (sy_lo..=sy_hi).rev() {
+                                    let ly = (by - sec_base_y) as u32;
+                                    let boxes = collision_boxes(sec.get_block_state(lx, ly, lz));
+                                    if !boxes.is_empty() {
+                                        rem_y = VoxelShape::collide_boxes_axis(
+                                            boxes,
+                                            Axis::Y,
+                                            BlockPos::new(bx, by, bz),
+                                            &start_aabb,
+                                            rem_y,
+                                        );
+                                        if rem_y.abs() < 1.0e-7 {
+                                            return Vec3::ZERO;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    if rem_y == 0.0 {
-                        break 'ground_scan;
-                    }
                 }
+            }
+            if rem_y == 0.0 {
+                return Vec3::ZERO;
             }
         }
 
@@ -184,7 +211,7 @@ impl Entity {
         let min_bx = lux_jcompat::mth::floor(sweep.min_x);
         let max_bx = lux_jcompat::mth::floor(sweep.max_x);
         let min_by = lux_jcompat::mth::floor(sweep.min_y) - 1;
-        let max_by = lux_jcompat::mth::floor(sweep.max_y);
+        let max_by = lux_jcompat::mth::floor(sweep.max_y + step_height.max(0.0));
         let min_bz = lux_jcompat::mth::floor(sweep.min_z);
         let max_bz = lux_jcompat::mth::floor(sweep.max_z);
 
@@ -192,25 +219,52 @@ impl Entity {
         let mut inline_len = 0usize;
         let mut extra_shapes: Vec<(BlockPos, &'static [[f64; 6]])> = Vec::new();
 
-        for bx in min_bx..=max_bx {
-            let cx = bx >> 4;
-            let lx = (bx & 15) as usize;
-            for bz in min_bz..=max_bz {
-                let cp = ChunkPos::new(cx, bz >> 4);
-                let lz = (bz & 15) as usize;
-                let chunk = &reader.get_chunk(cp).chunk;
-                for by in min_by..=max_by {
-                    let boxes = collision_boxes(chunk.get_block_state(lx, by, lz));
-                    if !boxes.is_empty() {
-                        let bp = BlockPos::new(bx, by, bz);
-                        if inline_len < inline_buf.len() {
-                            inline_buf[inline_len] = (bp, boxes);
-                            inline_len += 1;
-                        } else {
-                            if extra_shapes.is_empty() {
-                                extra_shapes.extend_from_slice(&inline_buf);
+        let min_cx = min_bx >> 4;
+        let max_cx = max_bx >> 4;
+        let min_cz = min_bz >> 4;
+        let max_cz = max_bz >> 4;
+        for cx in min_cx..=max_cx {
+            let x_lo = (cx << 4).max(min_bx);
+            let x_hi = ((cx << 4) + 15).min(max_bx);
+            for cz in min_cz..=max_cz {
+                let z_lo = (cz << 4).max(min_bz);
+                let z_hi = ((cz << 4) + 15).min(max_bz);
+                let chunk = &reader.get_chunk(ChunkPos::new(cx, cz)).chunk;
+                let c_bot = min_by.max(chunk.min_y);
+                let c_top = max_by.min(chunk.min_y + chunk.height - 1);
+                if c_bot > c_top {
+                    continue;
+                }
+                let min_sec = ((c_bot - chunk.min_y) >> 4) as usize;
+                let max_sec = ((c_top - chunk.min_y) >> 4) as usize;
+                for s_idx in min_sec..=max_sec {
+                    let sec = chunk.section(s_idx);
+                    if sec.has_only_air() {
+                        continue;
+                    }
+                    let sec_base_y = chunk.min_y + (s_idx as i32) * 16;
+                    let sy_lo = c_bot.max(sec_base_y);
+                    let sy_hi = c_top.min(sec_base_y + 15);
+                    for bx in x_lo..=x_hi {
+                        let lx = (bx & 15) as u32;
+                        for bz in z_lo..=z_hi {
+                            let lz = (bz & 15) as u32;
+                            for by in sy_lo..=sy_hi {
+                                let ly = (by - sec_base_y) as u32;
+                                let boxes = collision_boxes(sec.get_block_state(lx, ly, lz));
+                                if !boxes.is_empty() {
+                                    let bp = BlockPos::new(bx, by, bz);
+                                    if inline_len < inline_buf.len() {
+                                        inline_buf[inline_len] = (bp, boxes);
+                                        inline_len += 1;
+                                    } else {
+                                        if extra_shapes.is_empty() {
+                                            extra_shapes.extend_from_slice(&inline_buf);
+                                        }
+                                        extra_shapes.push((bp, boxes));
+                                    }
+                                }
                             }
-                            extra_shapes.push((bp, boxes));
                         }
                     }
                 }
@@ -233,6 +287,7 @@ impl Entity {
             d
         };
 
+        let orig_aabb = start_aabb;
         let dx_first = delta.x.abs() < delta.z.abs();
         let dy = if delta.y != 0.0 {
             let y_out = collide_axis_all(Axis::Y, &start_aabb, delta.y);
@@ -258,14 +313,23 @@ impl Entity {
         let touched_ground = on_ground || (dy != delta.y && delta.y < 0.0);
 
         if step_height > 0.0 && touched_ground && horiz_collided {
-            // Try stepping up by `step_height` from original `min_y`
-            let mut step_box = start_aabb.move_xyz(-dx, -dy, -dz);
+            // Try stepping up by `step_height` from original `min_y`, preserving diagonal axis priority
+            let mut step_box = orig_aabb;
             let step_up = collide_axis_all(Axis::Y, &step_box, step_height);
             step_box = step_box.move_xyz(0.0, step_up, 0.0);
-            let s_dx = collide_axis_all(Axis::X, &step_box, delta.x);
-            step_box = step_box.move_xyz(s_dx, 0.0, 0.0);
-            let s_dz = collide_axis_all(Axis::Z, &step_box, delta.z);
-            step_box = step_box.move_xyz(0.0, 0.0, s_dz);
+            let (s_dx, s_dz) = if dx_first {
+                let sz = collide_axis_all(Axis::Z, &step_box, delta.z);
+                step_box = step_box.move_xyz(0.0, 0.0, sz);
+                let sx = collide_axis_all(Axis::X, &step_box, delta.x);
+                step_box = step_box.move_xyz(sx, 0.0, 0.0);
+                (sx, sz)
+            } else {
+                let sx = collide_axis_all(Axis::X, &step_box, delta.x);
+                step_box = step_box.move_xyz(sx, 0.0, 0.0);
+                let sz = collide_axis_all(Axis::Z, &step_box, delta.z);
+                step_box = step_box.move_xyz(0.0, 0.0, sz);
+                (sx, sz)
+            };
             let s_dy = collide_axis_all(Axis::Y, &step_box, -step_up + delta.y.min(0.0));
             let total_y = step_up + s_dy;
             let step_horiz = s_dx * s_dx + s_dz * s_dz;
@@ -285,8 +349,21 @@ impl Entity {
         step_height: f64,
         chunks: &ShardedChunkStore,
     ) -> Vec3 {
+        let mut reader = ChunkBlockReader::new(chunks);
+        self.move_colliding_with_reader(delta, width, height, step_height, &mut reader)
+    }
+
+    pub fn move_colliding_with_reader(
+        &mut self,
+        delta: Vec3,
+        width: f64,
+        height: f64,
+        step_height: f64,
+        reader: &mut ChunkBlockReader<'_>,
+    ) -> Vec3 {
         let aabb = self.bounding_box_with_size(width, height);
-        let resolved = Self::collide_movement(aabb, delta, step_height, self.on_ground, chunks);
+        let resolved =
+            Self::collide_movement_with_reader(aabb, delta, step_height, self.on_ground, reader);
         self.pos = Vec3::new(
             self.pos.x + resolved.x,
             self.pos.y + resolved.y,

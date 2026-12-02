@@ -114,6 +114,7 @@ pub trait CommandRuntime: Send + Sync {
     fn world_border_center(&self, x: f64, z: f64);
     fn teleport_dimension(&self, target_uuid: Uuid, dim: Identifier, pos: Vec3);
     fn player_dimension(&self, target_uuid: Uuid) -> Identifier;
+    fn set_player_dimension(&self, _target_uuid: Uuid, _dim: Identifier) {}
     fn emit_game_event(&self, pos: Vec3, kind: crate::world::level::gameevent::GameEventKind);
     fn admin(&self) -> Option<crate::server::players::admin_lists::SharedAdminState> {
         None
@@ -211,7 +212,7 @@ impl CommandSourceStack {
             uuid: Some(snap.uuid),
             conn_id: Some(snap.conn_id),
             conn: Some(conn),
-            name: snap.name.clone(),
+            name: snap.name.to_string(),
             pos: snap.pos,
             dimension,
             y_rot: snap.y_rot,
@@ -275,7 +276,7 @@ impl CommandSourceStack {
             None
         };
         self.conn = snap.conn.clone();
-        self.name = snap.name.clone();
+        self.name = snap.name.to_string();
         self
     }
 

@@ -83,11 +83,11 @@ async fn m1_cross_region_border_visibility() {
     // Confirm East is in RegionCoord(1, 0) while West stays in RegionCoord(0, 0)
     assert_eq!(
         RegionCoord::from_chunk(ChunkPos::new(15, 0), 4),
-        RegionCoord { rx: 0, rz: 0 }
+        RegionCoord::overworld(0, 0)
     );
     assert_eq!(
         RegionCoord::from_chunk(ChunkPos::new(16, 0), 4),
-        RegionCoord { rx: 1, rz: 0 }
+        RegionCoord::overworld(1, 0)
     );
 
     // Wait for East handoff + cross-region entity tracking to show East in West's world and vice-versa!

@@ -1,7 +1,12 @@
 //! port: net.minecraft.world.level.block.RedstoneWireBlock @26.3
 //! port: net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator @26.3
 
+use std::cell::RefCell;
+use std::collections::{BinaryHeap, VecDeque};
+
+use indexmap::IndexSet;
 use lux_core::{BlockPos, Direction};
+use lux_jcompat::LongOpenHashMap;
 
 use crate::world::level::block_state_props::{
     block_name, default_state_by_name, get_state_property, is_diode, is_redstone_conductor,
@@ -142,50 +147,167 @@ fn wire_power(state: u16) -> i32 {
     }
 }
 
-fn get_incoming_wire_signal(world: &dyn RedstoneWorld, pos: BlockPos) -> i32 {
-    let mut best = 0;
+fn collect_wire_neighbors(world: &dyn RedstoneWorld, pos: BlockPos, out: &mut Vec<BlockPos>) {
+    out.clear();
     let above_conductor = is_redstone_conductor(world.get_block_state(pos.above()));
     for dir in HORIZONTAL {
         let nb = pos.relative(dir);
         let nb_st = world.get_block_state(nb);
-        best = best.max(wire_power(nb_st));
+        if block_name(nb_st) == "minecraft:redstone_wire" {
+            out.push(nb);
+        }
         if is_redstone_conductor(nb_st) && !above_conductor {
-            best = best.max(wire_power(world.get_block_state(nb.above())));
+            let up = nb.above();
+            if block_name(world.get_block_state(up)) == "minecraft:redstone_wire" {
+                out.push(up);
+            }
         } else if !is_redstone_conductor(nb_st) {
-            best = best.max(wire_power(world.get_block_state(nb.below())));
+            let down = nb.below();
+            if block_name(world.get_block_state(down)) == "minecraft:redstone_wire" {
+                out.push(down);
+            }
         }
     }
-    (best - 1).max(0)
 }
 
+#[derive(Default)]
+struct WireEvalScratch {
+    nodes: Vec<(BlockPos, u16, i32, i32)>,
+    idx_by_pos: LongOpenHashMap<usize>,
+    bfs_queue: VecDeque<usize>,
+    heap: BinaryHeap<(i32, usize)>,
+    nbs: Vec<BlockPos>,
+    to_update: IndexSet<BlockPos>,
+}
+
+thread_local! {
+    static WIRE_SCRATCH: RefCell<WireEvalScratch> = RefCell::new(WireEvalScratch::default());
+}
+
+// port: net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator#updatePowerStrength
 pub fn update_power_strength(
     world: &mut dyn RedstoneWorld,
     updater: &mut CollectingNeighborUpdater,
     pos: BlockPos,
     state: u16,
 ) {
-    let block_signal = get_best_neighbor_signal(world, pos, false);
-    let target = if block_signal == 15 {
-        15
-    } else {
-        block_signal.max(get_incoming_wire_signal(world, pos))
-    };
-    let current = wire_power(state);
-    if current != target {
-        let p_str = target.to_string();
-        if world.get_block_state(pos) == state
-            && let Some(next) = with_state_property(state, "power", &p_str)
-        {
-            world.set_block_state(pos, next, None);
+    if block_name(state) != "minecraft:redstone_wire" {
+        return;
+    }
+    const MAX_COMPONENT_WIRES: usize = 1024;
+    let updates: Vec<BlockPos> = WIRE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let WireEvalScratch {
+            nodes,
+            idx_by_pos,
+            bfs_queue,
+            heap,
+            nbs,
+            to_update,
+        } = &mut *sc;
+        nodes.clear();
+        idx_by_pos.clear();
+        bfs_queue.clear();
+        heap.clear();
+        to_update.clear();
+
+        let root_old = wire_power(state);
+        nodes.push((pos, state, root_old, 0));
+        idx_by_pos.insert(pos.as_long(), 0);
+        bfs_queue.push_back(0);
+
+        while let Some(u) = bfs_queue.pop_front() {
+            let u_pos = nodes[u].0;
+            let u_old = nodes[u].2;
+            collect_wire_neighbors(world, u_pos, nbs);
+            for &nb in nbs.iter() {
+                if nodes.len() >= MAX_COMPONENT_WIRES {
+                    break;
+                }
+                let key = nb.as_long();
+                if idx_by_pos.contains_key(&key) {
+                    continue;
+                }
+                let nb_st = world.get_block_state(nb);
+                if block_name(nb_st) != "minecraft:redstone_wire" {
+                    continue;
+                }
+                let nb_old = wire_power(nb_st);
+                if nb_old > 0 || u_old > 0 || u == 0 {
+                    let next_idx = nodes.len();
+                    nodes.push((nb, nb_st, nb_old, 0));
+                    idx_by_pos.insert(key, next_idx);
+                    if nb_old > 0 {
+                        bfs_queue.push_back(next_idx);
+                    }
+                }
+            }
         }
-        let mut to_update = vec![pos];
-        for dir in UPDATE_ORDER {
-            to_update.push(pos.relative(dir));
+
+        for (idx, node) in nodes.iter_mut().enumerate() {
+            let npos = node.0;
+            let bsig = get_best_neighbor_signal(world, npos, false);
+            if bsig > 0 {
+                node.3 = bsig;
+                heap.push((bsig, idx));
+            }
         }
-        for upos in to_update {
-            let st = world.get_block_state(upos);
-            updater.update_neighbors_at(world, upos, st, None);
+
+        while let Some((pwr, u)) = heap.pop() {
+            if pwr < nodes[u].3 || pwr <= 1 {
+                continue;
+            }
+            let next_pwr = pwr - 1;
+            let u_pos = nodes[u].0;
+            collect_wire_neighbors(world, u_pos, nbs);
+            for &nb in nbs.iter() {
+                let key = nb.as_long();
+                let v_idx = if let Some(&idx) = idx_by_pos.get(&key) {
+                    idx
+                } else {
+                    if nodes.len() >= MAX_COMPONENT_WIRES {
+                        continue;
+                    }
+                    let nb_st = world.get_block_state(nb);
+                    if block_name(nb_st) != "minecraft:redstone_wire" {
+                        continue;
+                    }
+                    let nb_old = wire_power(nb_st);
+                    let idx = nodes.len();
+                    nodes.push((nb, nb_st, nb_old, 0));
+                    idx_by_pos.insert(key, idx);
+                    idx
+                };
+                if next_pwr > nodes[v_idx].3 {
+                    nodes[v_idx].3 = next_pwr;
+                    heap.push((next_pwr, v_idx));
+                }
+            }
         }
+
+        const POWER_STRS: [&str; 16] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+        ];
+        for &(wpos, orig_st, old_pwr, new_pwr) in nodes.iter() {
+            if old_pwr != new_pwr {
+                let p_str = POWER_STRS[new_pwr.clamp(0, 15) as usize];
+                if world.get_block_state(wpos) == orig_st
+                    && let Some(next_st) = with_state_property(orig_st, "power", p_str)
+                {
+                    world.set_block_state(wpos, next_st, None);
+                }
+                to_update.insert(wpos);
+                for dir in UPDATE_ORDER {
+                    to_update.insert(wpos.relative(dir));
+                }
+            }
+        }
+        to_update.iter().copied().collect()
+    });
+
+    for upos in updates {
+        let st = world.get_block_state(upos);
+        updater.update_neighbors_at(world, upos, st, None);
     }
 }
 

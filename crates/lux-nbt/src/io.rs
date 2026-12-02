@@ -30,6 +30,18 @@ pub fn write_network(tag: &Tag, out: &mut Vec<u8>) -> Result<(), NbtError> {
     r
 }
 
+/// Zero-clone `NbtIo.writeAnyTag` directly from a `&CompoundTag` reference.
+pub fn write_network_compound(tag: &CompoundTag, out: &mut Vec<u8>) -> Result<(), NbtError> {
+    let start = out.len();
+    let mut w = Writer { out, file: false };
+    w.out.push(10);
+    let r = w.compound(tag);
+    if r.is_err() {
+        out.truncate(start);
+    }
+    r
+}
+
 /// `NbtIo.readAnyTag`: a `00` type byte yields `Tag::End` without touching the accounter.
 // port: net.minecraft.nbt.NbtIo#readAnyTag h=a27c521e
 pub fn read_network(r: &mut &[u8], acc: &mut NbtAccounter) -> Result<Tag, NbtError> {

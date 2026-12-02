@@ -593,11 +593,14 @@ impl NoiseRouter {
         let nx = 16 / cw + 1;
         let nz = 16 / cw + 1;
         let ny = (settings.height as usize) / ch + 1;
-        if !Arc::ptr_eq(&self.final_density, &fast.expected_final) || cw != 4 || nx < 4 || nz < 4 {
+        if !Arc::ptr_eq(&self.final_density, &fast.expected_final) || cw != 4 || nx != 5 || nz != 5
+        {
             return None;
         }
         let min_y = settings.min_y;
+        let sea_level = settings.sea_level;
         let climate_depth = mth::clamped_map(64.0, -64.0, 320.0, 1.5, -1.5);
+        let detail_bound = fast.detail_n.max_value * 0.18;
         let mut climates = [crate::biome::ClimatePoint {
             temperature: 0.0,
             humidity: 0.0,
@@ -607,6 +610,8 @@ impl NoiseRouter {
             weirdness: 0.0,
         }; 16];
 
+        let mut col_terms = [0.0f64; 25];
+        let mut max_col_term = f64::NEG_INFINITY;
         for cx in 0..nx {
             let wx = chunk_x * 16 + (cx * cw) as i32;
             let qx = f64::from(wx) * 0.25;
@@ -623,6 +628,10 @@ impl NoiseRouter {
                 let offset = eval_spline_points(&fast.offset_points, cont);
                 let ridge = fast.ridge_n.get_value(qx, 0.0, qz);
                 let col_term = offset + (ridge.abs() * 0.18);
+                col_terms[cx * nz + cz] = col_term;
+                if col_term > max_col_term {
+                    max_col_term = col_term;
+                }
 
                 if cx < 4 && cz < 4 {
                     let temp = fast.temp_n.get_value(sx_coord, 0.0, sz_coord);
@@ -637,19 +646,37 @@ impl NoiseRouter {
                         weirdness: ridge,
                     };
                 }
+            }
+        }
 
-                let col_off = (cx * nz + cz) * ny;
-                let wxf = f64::from(wx);
+        for cx in 0..nx {
+            let wx = chunk_x * 16 + (cx * cw) as i32;
+            let wxf = f64::from(wx);
+            for cz in 0..nz {
+                let wz = chunk_z * 16 + (cz * cw) as i32;
                 let wzf = f64::from(wz);
+                let col_term = col_terms[cx * nz + cz];
+                let col_off = (cx * nz + cz) * ny;
                 for cy in 0..ny {
                     let wy = min_y + (cy * ch) as i32;
                     let wyf = f64::from(wy);
                     let depth = mth::clamped_map(wyf, -64.0, 320.0, 1.5, -1.5);
                     let base_height = depth + col_term;
-                    let jagged = fast.detail_n.get_value(wxf, wyf * 0.5, wzf) * 0.18;
-                    let initial_density = base_height + jagged;
+                    let wy_prev = wy - ch as i32;
+                    let sky_guaranteed_air = wy_prev > sea_level
+                        && (mth::clamped_map(f64::from(wy_prev), -64.0, 320.0, 1.5, -1.5)
+                            + max_col_term
+                            + detail_bound)
+                            <= -1.0e-6;
+                    let initial_density = if sky_guaranteed_air {
+                        base_height
+                    } else {
+                        base_height + fast.detail_n.get_value(wxf, wyf * 0.5, wzf) * 0.18
+                    };
                     let rc_in = mth::clamped_map(wyf, -64.0, 60.0, 0.0, 1.0);
-                    let d = if (0.05..0.95).contains(&rc_in) {
+                    // Exact identity: `cave_val = ((c_n * c_n) - 0.08) * 2.0 >= -0.16` always,
+                    // so `initial_density <= -0.16` guarantees `initial_density.min(cave_val) == initial_density`.
+                    let d = if initial_density > -0.16 && (0.05..0.95).contains(&rc_in) {
                         let c_n = fast.cave_n.get_value(wxf, wyf * 1.5, wzf);
                         let cave_val = ((c_n * c_n) + -0.08) * 2.0;
                         initial_density.min(cave_val)

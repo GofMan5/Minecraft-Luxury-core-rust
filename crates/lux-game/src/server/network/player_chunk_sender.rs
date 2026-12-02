@@ -1,6 +1,6 @@
 //! port: net.minecraft.server.network.PlayerChunkSender @26.3
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use lux_core::ChunkPos;
 use lux_jcompat::{LongOpenHashSet, mth};
@@ -15,6 +15,33 @@ const MIN_CHUNKS_PER_TICK: f32 = 0.01;
 const MAX_CHUNKS_PER_TICK: f32 = 64.0;
 const START_CHUNKS_PER_TICK: f32 = 9.0;
 const MAX_UNACKED_BATCHES: i32 = 10;
+
+#[inline]
+fn batch_start_frame() -> Option<&'static PreparedFrame> {
+    static START: OnceLock<Option<PreparedFrame>> = OnceLock::new();
+    START
+        .get_or_init(|| PreparedFrame::new(&ChunkBatchStart).ok())
+        .as_ref()
+}
+
+#[inline]
+fn batch_finished_frame(count: i32) -> Option<PreparedFrame> {
+    static FINISHED: OnceLock<Box<[OnceLock<PreparedFrame>]>> = OnceLock::new();
+    if !(0..=64).contains(&count) {
+        return PreparedFrame::new(&ChunkBatchFinished { batch_size: count }).ok();
+    }
+    let table = FINISHED.get_or_init(|| {
+        (0..=64)
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let frame = table[count as usize].get_or_init(|| {
+        PreparedFrame::new(&ChunkBatchFinished { batch_size: count })
+            .expect("ChunkBatchFinished encode")
+    });
+    Some(frame.clone())
+}
 
 /// Flow-controlled per-player chunk batch sender (`04-chunks.md` §10.3).
 #[derive(Debug)]
@@ -73,6 +100,23 @@ impl PlayerChunkSender {
         self.sent.contains(&pos.as_long())
     }
 
+    pub fn mark_chunk_sent(&mut self, pos: ChunkPos) {
+        let key = pos.as_long();
+        self.pending.remove(&key);
+        self.scheduled.remove(&key);
+        self.sent.insert(key);
+    }
+
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.scheduled.clear();
+        self.sent.clear();
+        self.desired_chunks_per_tick = START_CHUNKS_PER_TICK;
+        self.batch_quota = 0.0;
+        self.unacknowledged_batches = 0;
+        self.max_unacknowledged_batches = 1;
+    }
+
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -109,9 +153,11 @@ impl PlayerChunkSender {
         }
 
         let can_send = self.unacknowledged_batches < self.max_unacknowledged_batches;
-        if !can_send
-            && (pool.worker_count() == 0 || self.pending.iter().all(|k| self.scheduled.contains(k)))
-        {
+        let max_cap = 1.0f32.max(self.desired_chunks_per_tick);
+        let limit_hint = mth::floor(f64::from(max_cap)) as usize;
+        let prefetch_cap = (limit_hint * 2).clamp(32, 64);
+
+        if !can_send && (pool.worker_count() == 0 || self.scheduled.len() >= prefetch_cap) {
             return;
         }
 
@@ -120,14 +166,20 @@ impl PlayerChunkSender {
         pending_positions
             .sort_unstable_by_key(|pos| (player_chunk.distance_squared(*pos), pos.x, pos.z));
 
-        // In Regional mode, schedule only previously-unscheduled chunks nearest-first onto ComputePool
-        // so nearby terrain always finishes before distant border chunks without redundant shard locks.
-        if pool.worker_count() > 0 {
+        // In Regional mode, schedule a bounded nearest-first window onto ComputePool so jumping
+        // across chunks doesn't flood off-tick workers with unused outer-ring generation jobs.
+        if pool.worker_count() > 0 && self.scheduled.len() < prefetch_cap {
+            let mut room = prefetch_cap - self.scheduled.len();
             let mut newly_scheduled = Vec::new();
             for &pos in &pending_positions {
                 let key = pos.as_long();
-                if self.scheduled.insert(key) {
+                if !self.scheduled.contains(&key) {
+                    self.scheduled.insert(key);
                     newly_scheduled.push(pos);
+                    room -= 1;
+                    if room == 0 {
+                        break;
+                    }
                 }
             }
             if !newly_scheduled.is_empty() {
@@ -139,7 +191,6 @@ impl PlayerChunkSender {
             return;
         }
 
-        let max_cap = 1.0f32.max(self.desired_chunks_per_tick);
         self.batch_quota = (self.batch_quota + self.desired_chunks_per_tick).min(max_cap);
         if self.batch_quota < 1.0 {
             return;
@@ -170,19 +221,24 @@ impl PlayerChunkSender {
         }
 
         let precompress = chunks.precompress_chunks();
+        let compression_threshold = chunks.compression_threshold();
         let count = ready.len() as i32;
         self.unacknowledged_batches += 1;
-        if let Ok(start) = PreparedFrame::new(&ChunkBatchStart) {
-            conn.send(start);
+        if let Some(start) = batch_start_frame() {
+            conn.send(start.clone());
         }
         for (pos, prepared) in ready {
             let key = pos.as_long();
             self.pending.remove(&key);
             self.scheduled.remove(&key);
             self.sent.insert(key);
-            conn.send(prepared.frame(precompress).clone());
+            conn.send(
+                prepared
+                    .frame_with_threshold(precompress, compression_threshold)
+                    .clone(),
+            );
         }
-        if let Ok(fin) = PreparedFrame::new(&ChunkBatchFinished { batch_size: count }) {
+        if let Some(fin) = batch_finished_frame(count) {
             conn.send(fin);
         }
         self.batch_quota -= count as f32;

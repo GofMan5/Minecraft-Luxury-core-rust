@@ -11,30 +11,55 @@ use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use indexmap::IndexMap;
+use lux_core::Identifier;
+
 use crate::commands::command_source_stack::CommandRuntime;
 use crate::commands::commands::Commands;
 use crate::runtime::chunk_store::ShardedChunkStore;
 use crate::runtime::compute_pool::ComputePool;
 use crate::runtime::entity_dir::ShardedEntityDirectory;
 use crate::runtime::region::{
-    GlobalEvent, RegionConfig, RegionCoord, RegionInbox, RegionMsg, RegionRouter, RegionWorld,
-    ServerMetrics, ThreadingMode,
+    GlobalEvent, RegionConfig, RegionCoord, RegionInbox, RegionMsg, RegionRouter,
+    RegionTickScratch, RegionWorld, ServerMetrics, ThreadingMode,
 };
 use crate::server::packs::vanilla_pack::VanillaPack;
 use crate::world::item::crafting::RecipeBook;
 use crate::world::level::saveddata::maps::SharedMapStorage;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
+const ROUTE_SHARDS: usize = 256;
+
+#[inline]
+fn route_shard_idx(coord: RegionCoord) -> usize {
+    let mut x = (u64::from(coord.dim_id) << 48)
+        ^ (u64::from(coord.rx as u32) << 24)
+        ^ u64::from(coord.rz as u32);
+    x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (x >> 56) as usize & (ROUTE_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct RouteSlot {
+    inbox: Arc<RegionInbox>,
+    parked: AtomicBool,
+}
+
+#[repr(align(64))]
+struct RouteShard(RwLock<IndexMap<RegionCoord, Arc<RouteSlot>>>);
 
 struct SlotEntry {
     coord: RegionCoord,
     inbox: Arc<RegionInbox>,
+    route: Arc<RouteSlot>,
     world: Option<Box<RegionWorld>>,
     parked: bool,
 }
 
 struct SchedulerState {
-    /// Regions keyed by coordinate for O(log R) deterministic lookup & route creation.
+    /// Regions keyed by coordinate for deterministic iteration & route creation.
     coords: BTreeMap<RegionCoord, usize>,
     slots: Vec<SlotEntry>,
     /// Min-heap of `(next_tick_deadline, slot_index)` for regions currently idle (not ticking).
@@ -42,6 +67,7 @@ struct SchedulerState {
 }
 
 struct SharedScheduler {
+    routes: Box<[RouteShard]>,
     state: Mutex<SchedulerState>,
     cv: Condvar,
     shutdown: AtomicBool,
@@ -52,6 +78,7 @@ struct SharedScheduler {
     server_view_distance: i32,
     entity_broadcast_pct: i32,
     chunks: Arc<ShardedChunkStore>,
+    dimensions: RwLock<Vec<(Identifier, Arc<ShardedChunkStore>)>>,
     entity_dir: Arc<ShardedEntityDirectory>,
     compute_pool: Arc<ComputePool>,
     commands: Arc<Commands>,
@@ -96,11 +123,46 @@ fn dispatch_to_region(
     msg: RegionMsg,
     create_if_missing: bool,
 ) {
+    // Lock-free / 256-sharded active region fast path: push directly to region inbox without
+    // touching any global lock whenever the target region is already running.
+    let shard_idx = route_shard_idx(coord);
+    {
+        let routes = shared.routes[shard_idx]
+            .0
+            .read()
+            .expect("scheduler routes poisoned");
+        if let Some(route) = routes.get(&coord) {
+            route.inbox.push(msg);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if !route.parked.load(Ordering::SeqCst) {
+                return;
+            }
+            drop(routes);
+            let mut guard = shared.state.lock().expect("scheduler state poisoned");
+            if let Some(&idx) = guard.coords.get(&coord)
+                && guard.slots[idx].parked
+            {
+                guard.slots[idx].parked = false;
+                guard.slots[idx]
+                    .route
+                    .parked
+                    .store(false, Ordering::Release);
+                guard.due.push(Reverse((Instant::now(), idx)));
+                shared.cv.notify_one();
+            }
+            return;
+        }
+    }
+
     let mut guard = shared.state.lock().expect("scheduler state poisoned");
     if let Some(&idx) = guard.coords.get(&coord) {
         guard.slots[idx].inbox.push(msg);
         if guard.slots[idx].parked {
             guard.slots[idx].parked = false;
+            guard.slots[idx]
+                .route
+                .parked
+                .store(false, Ordering::Release);
             guard.due.push(Reverse((Instant::now(), idx)));
             shared.cv.notify_one();
         }
@@ -115,6 +177,16 @@ fn dispatch_to_region(
 }
 
 fn ensure_region_inner(shared: &Arc<SharedScheduler>, coord: RegionCoord) -> Arc<RegionInbox> {
+    let shard_idx = route_shard_idx(coord);
+    {
+        let routes = shared.routes[shard_idx]
+            .0
+            .read()
+            .expect("scheduler routes poisoned");
+        if let Some(route) = routes.get(&coord) {
+            return Arc::clone(&route.inbox);
+        }
+    }
     let mut guard = shared.state.lock().expect("scheduler state poisoned");
     if let Some(&idx) = guard.coords.get(&coord) {
         return Arc::clone(&guard.slots[idx].inbox);
@@ -134,8 +206,17 @@ fn insert_region_slot_locked(
         sched: Arc::downgrade(shared),
         global_tx: shared.global_tx.clone(),
     });
+    let (dimension, chunks) = {
+        let dims = shared.dimensions.read().expect("scheduler dims poisoned");
+        if let Some((dim_name, store)) = dims.get(usize::from(coord.dim_id)) {
+            (dim_name.clone(), Arc::clone(store))
+        } else {
+            (Identifier::vanilla("overworld"), Arc::clone(&shared.chunks))
+        }
+    };
     let world = Box::new(RegionWorld {
         coord,
+        dimension,
         inbox: Arc::clone(&inbox),
         players: indexmap::IndexMap::new(),
         entities: indexmap::IndexMap::new(),
@@ -151,11 +232,14 @@ fn insert_region_slot_locked(
         active_moving_pistons: indexmap::IndexSet::new(),
         poi: crate::world::level::poi::PoiManager::default(),
         spawner: crate::world::level::natural_spawner::NaturalSpawner::new(
-            shared.world_seed ^ (i64::from(coord.rx) << 32) ^ i64::from(coord.rz),
+            shared.world_seed
+                ^ (i64::from(coord.dim_id) << 48)
+                ^ (i64::from(coord.rx) << 32)
+                ^ i64::from(coord.rz),
         ),
         raids: Vec::new(),
         next_raid_id: 1,
-        chunks: Arc::clone(&shared.chunks),
+        chunks,
         entity_dir: Arc::clone(&shared.entity_dir),
         compute_pool: Arc::clone(&shared.compute_pool),
         commands: Arc::clone(&shared.commands),
@@ -166,6 +250,11 @@ fn insert_region_slot_locked(
         cached_pack_epoch: 0,
         cached_pack: None,
         cached_recipes: None,
+        cached_rules_epoch: 0,
+        cached_natural_regen: true,
+        cached_spawn_mobs: true,
+        routed_this_tick: 0,
+        scratch: RegionTickScratch::default(),
         maps: Arc::clone(&shared.maps),
         router,
         metrics: Arc::clone(&shared.metrics),
@@ -173,15 +262,38 @@ fn insert_region_slot_locked(
     });
 
     let idx = guard.slots.len();
+    let route = Arc::new(RouteSlot {
+        inbox: Arc::clone(&inbox),
+        parked: AtomicBool::new(false),
+    });
     guard.coords.insert(coord, idx);
     guard.slots.push(SlotEntry {
         coord,
         inbox,
+        route: Arc::clone(&route),
         world: Some(world),
         parked: false,
     });
+    shared.routes[route_shard_idx(coord)]
+        .0
+        .write()
+        .expect("scheduler routes poisoned")
+        .insert(coord, route);
     guard.due.push(Reverse((Instant::now(), idx)));
     idx
+}
+
+/// Lightweight telemetry summary of one spatial region slot (read off-tick by UI/status observers).
+#[derive(Debug, Clone)]
+pub struct RegionSummary {
+    pub coord: RegionCoord,
+    pub dimension: String,
+    pub parked: bool,
+    pub ticking_now: bool,
+    pub tick_count: u64,
+    pub player_count: usize,
+    pub entity_count: usize,
+    pub idle_ticks: u64,
 }
 
 /// Multi-core region scheduler managing all spatial `RegionWorld` instances.
@@ -216,7 +328,12 @@ impl RegionScheduler {
         } else {
             0
         };
+        let init_dims = vec![(Identifier::vanilla("overworld"), Arc::clone(&chunks))];
         let shared = Arc::new(SharedScheduler {
+            routes: (0..ROUTE_SHARDS)
+                .map(|_| RouteShard(RwLock::new(IndexMap::new())))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             state: Mutex::new(SchedulerState {
                 coords: BTreeMap::new(),
                 slots: Vec::new(),
@@ -231,6 +348,7 @@ impl RegionScheduler {
             server_view_distance,
             entity_broadcast_pct,
             chunks,
+            dimensions: RwLock::new(init_dims),
             entity_dir,
             compute_pool,
             commands,
@@ -259,10 +377,36 @@ impl RegionScheduler {
             }
         }
 
-        // Pre-seed origin region (0, 0)
-        let _ = ensure_region_inner(&shared, RegionCoord { rx: 0, rz: 0 });
+        // Pre-seed origin region (overworld: 0, 0)
+        let _ = ensure_region_inner(&shared, RegionCoord::overworld(0, 0));
 
         Self { shared, workers }
+    }
+
+    /// Registers (or resolves an existing) dimension id (`0..=32767`) for `RegionWorld` chunk routing.
+    pub fn register_dimension(&self, dim: Identifier, store: Arc<ShardedChunkStore>) -> u16 {
+        let mut dims = self
+            .shared
+            .dimensions
+            .write()
+            .expect("scheduler dims poisoned");
+        if let Some(pos) = dims.iter().position(|(id, _)| id == &dim) {
+            return pos as u16;
+        }
+        let idx = dims.len();
+        assert!(idx <= 0x7FFF, "too many registered dimensions");
+        dims.push((dim, store));
+        idx as u16
+    }
+
+    pub fn dimension_id(&self, dim: &Identifier) -> Option<u16> {
+        self.shared
+            .dimensions
+            .read()
+            .expect("scheduler dims poisoned")
+            .iter()
+            .position(|(id, _)| id == dim)
+            .map(|idx| idx as u16)
     }
 
     pub fn worker_count(&self) -> usize {
@@ -343,8 +487,54 @@ impl RegionScheduler {
             .collect()
     }
 
+    /// Snapshot of per-region telemetry for admin dashboards (non-blocking relative to tick math;
+    /// skips inspecting the `RegionWorld` body if a worker currently owns it for this tick).
+    pub fn region_summaries(&self) -> Vec<RegionSummary> {
+        let guard = self.shared.state.lock().expect("scheduler state poisoned");
+        guard
+            .coords
+            .values()
+            .map(|&idx| {
+                let slot = &guard.slots[idx];
+                if let Some(world) = slot.world.as_deref() {
+                    RegionSummary {
+                        coord: slot.coord,
+                        dimension: world.dimension.to_string(),
+                        parked: slot.parked,
+                        ticking_now: false,
+                        tick_count: world.tick_count,
+                        player_count: world.players.len(),
+                        entity_count: world.entities.len(),
+                        idle_ticks: world.idle_ticks,
+                    }
+                } else {
+                    let dim = match slot.coord.dim_id {
+                        0 => "minecraft:overworld".to_string(),
+                        1 => "minecraft:the_nether".to_string(),
+                        2 => "minecraft:the_end".to_string(),
+                        id => format!("dim:{id}"),
+                    };
+                    RegionSummary {
+                        coord: slot.coord,
+                        dimension: dim,
+                        parked: false,
+                        ticking_now: true,
+                        tick_count: 0,
+                        player_count: 0,
+                        entity_count: 0,
+                        idle_ticks: 0,
+                    }
+                }
+            })
+            .collect()
+    }
+
     pub fn send_to_region(&self, coord: RegionCoord, msg: RegionMsg) {
         dispatch_to_region(&self.shared, coord, msg, true);
+    }
+
+    pub fn send_if_exists(&self, coord: RegionCoord, msg: RegionMsg) {
+        dispatch_to_region(&self.shared, coord, msg, false);
     }
 
     /// Runs one tick across all regions synchronously on the caller's thread (`ThreadingMode::Sequential`
@@ -479,6 +669,10 @@ fn tick_worker_loop(shared: &SharedScheduler) {
             .metrics
             .last_tick_nanos
             .store(elapsed_ns, Ordering::Relaxed);
+        shared
+            .metrics
+            .region_tick_nanos_total
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
 
         let now = Instant::now();
         let next_deadline = if shared.sprint_mode.load(Ordering::Acquire) {
@@ -493,8 +687,25 @@ fn tick_worker_loop(shared: &SharedScheduler) {
             && guard.slots[idx].inbox.is_empty();
         guard.slots[idx].world = Some(world);
         if idle_for_park {
-            guard.slots[idx].parked = true;
+            guard.slots[idx].route.parked.store(true, Ordering::SeqCst);
+            if !guard.slots[idx].inbox.is_empty() {
+                guard.slots[idx]
+                    .route
+                    .parked
+                    .store(false, Ordering::Release);
+                guard.slots[idx].parked = false;
+                guard.due.push(Reverse((now, idx)));
+                if guard.due.len() > 1 {
+                    shared.cv.notify_one();
+                }
+            } else {
+                guard.slots[idx].parked = true;
+            }
         } else {
+            guard.slots[idx]
+                .route
+                .parked
+                .store(false, Ordering::Release);
             guard.due.push(Reverse((next_deadline, idx)));
             if next_deadline <= now && guard.due.len() > 1 {
                 shared.cv.notify_one();

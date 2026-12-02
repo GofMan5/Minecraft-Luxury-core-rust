@@ -410,6 +410,7 @@ pub struct ContainerSlotStateChanged {
 #[derive(Debug, Clone, PartialEq, crate::Encode, crate::Decode, crate::Packet)]
 #[packet(id = lux_data::packets::play::serverbound::DEBUG_SUBSCRIPTION_REQUEST, name = "minecraft:debug_subscription_request", state = Play, flow = Serverbound)]
 pub struct DebugSubscriptionRequest {
+    #[max_len = 256]
     pub subscriptions: Vec<crate::codec::VarInt>,
 }
 

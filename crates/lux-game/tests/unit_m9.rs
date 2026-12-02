@@ -316,3 +316,83 @@ fn natural_spawner_respects_light_distance_and_gamerule() {
         &[Vec3::new(500.0, -60.0, 500.0)]
     ));
 }
+
+#[test]
+fn pathfinder_walks_bottom_slabs_carpets_and_blocks_wide_mob_in_1x_gap() {
+    use lux_game::runtime::chunk_store::ChunkBlockReader;
+    use lux_game::world::level::block_state_props::with_state_property;
+
+    let chunks = make_flat_chunks();
+    let stone = default_state_by_name("minecraft:stone").unwrap();
+    let bottom_slab = with_state_property(
+        default_state_by_name("minecraft:oak_slab").unwrap(),
+        "type",
+        "bottom",
+    )
+    .unwrap();
+    let carpet = default_state_by_name("minecraft:white_carpet").unwrap();
+
+    // Place bottom slabs along (x in 1..=3, y = -60, z = 0) and carpet on top of stone along (x in 1..=3, y = -60, z = 4)
+    for x in 1..=3 {
+        chunks.set_block_and_relight(BlockPos::new(x, -60, 0), bottom_slab);
+        chunks.set_block_and_relight(BlockPos::new(x, -60, 4), carpet);
+    }
+
+    let pf = PathFinder::default();
+    let mut reader = ChunkBlockReader::new(&chunks);
+    let slab_path = pf
+        .find_path_sized_with_reader(
+            &mut reader,
+            BlockPos::new(0, -60, 0),
+            BlockPos::new(4, -60, 0),
+            0.6,
+            1.95,
+            true,
+            true,
+            0,
+        )
+        .expect("path across bottom slabs");
+    assert!(slab_path.reaches_target, "must traverse bottom slabs");
+
+    let carpet_path = pf
+        .find_path_sized_with_reader(
+            &mut reader,
+            BlockPos::new(0, -60, 4),
+            BlockPos::new(4, -60, 4),
+            0.6,
+            1.95,
+            true,
+            true,
+            0,
+        )
+        .expect("path across carpet");
+    assert!(carpet_path.reaches_target, "must traverse carpets");
+
+    // 3-high wall along x = 8 spanning loaded chunks (z in -30..=30) with strictly a 1-block gap at z = 0:
+    // wide mob (width=1.4) cannot squeeze through the 1-block gap!
+    for z in -30..=30 {
+        if z == 0 {
+            continue;
+        }
+        for y in -60..=-58 {
+            chunks.set_block_and_relight(BlockPos::new(8, y, z), stone);
+        }
+    }
+    let mut reader = ChunkBlockReader::new(&chunks);
+    let wide_path = pf.find_path_sized_with_reader(
+        &mut reader,
+        BlockPos::new(6, -60, 0),
+        BlockPos::new(10, -60, 0),
+        1.4,
+        0.9,
+        true,
+        true,
+        0,
+    );
+    assert!(
+        wide_path
+            .as_ref()
+            .is_none_or(|p| !p.nodes.contains(&BlockPos::new(8, -60, 0)) && !p.reaches_target),
+        "1.4-wide mob must NOT squeeze through 1-block gap at (8,-60,0): {wide_path:?}"
+    );
+}

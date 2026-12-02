@@ -68,6 +68,10 @@ pub enum OpenMenuKind {
         pos: BlockPos,
         items: [ItemStack; 5],
     },
+    Hopper {
+        pos: BlockPos,
+        items: [ItemStack; 5],
+    },
     Stonecutter {
         pos: BlockPos,
         items: [ItemStack; 2],
@@ -143,7 +147,7 @@ impl ContainerState {
             craft_2x2_result: ItemStack::empty(),
             open_menu: None,
             quick_craft: QuickCraftState::default(),
-            last_sent_slots: vec![ItemStack::empty(); 46],
+            last_sent_slots: Vec::new(),
             last_sent_carried: ItemStack::empty(),
         }
     }
@@ -170,6 +174,7 @@ impl ContainerState {
             OpenMenuKind::EnchantingTable { .. } => ("minecraft:enchantment", "Enchant"),
             OpenMenuKind::Anvil { .. } => ("minecraft:anvil", "Repair & Name"),
             OpenMenuKind::BrewingStand { .. } => ("minecraft:brewing_stand", "Brewing Stand"),
+            OpenMenuKind::Hopper { .. } => ("minecraft:hopper", "Item Hopper"),
             OpenMenuKind::Stonecutter { .. } => ("minecraft:stonecutter", "Stonecutter"),
             OpenMenuKind::SmithingTable { .. } => ("minecraft:smithing", "Upgrade Gear"),
             OpenMenuKind::Merchant { .. } => ("minecraft:merchant", "Villager"),
@@ -223,7 +228,8 @@ impl ContainerState {
                 OpenMenuKind::Chest { .. }
                 | OpenMenuKind::Furnace { .. }
                 | OpenMenuKind::Dispenser { .. }
-                | OpenMenuKind::BrewingStand { .. } => {}
+                | OpenMenuKind::BrewingStand { .. }
+                | OpenMenuKind::Hopper { .. } => {}
             }
         }
         if !self.carried.is_empty() {
@@ -235,6 +241,9 @@ impl ContainerState {
         }
         self.container_id = 0;
         self.quick_craft = QuickCraftState::default();
+        if self.last_sent_slots.iter().all(ItemStack::is_empty) {
+            self.last_sent_slots = Vec::new();
+        }
         drops
     }
 
@@ -248,6 +257,7 @@ impl ContainerState {
             Some(OpenMenuKind::EnchantingTable { .. }) => 38, // 0 item, 1 lapis, 2..38 player
             Some(OpenMenuKind::Anvil { .. }) => 39,         // 0..3 anvil, 3..39 player
             Some(OpenMenuKind::BrewingStand { .. }) => 41,  // 0..5 brewing, 5..41 player
+            Some(OpenMenuKind::Hopper { .. }) => 41,        // 0..5 hopper, 5..41 player
             Some(OpenMenuKind::Stonecutter { .. }) => 38,   // 0 input, 1 result, 2..38 player
             Some(OpenMenuKind::SmithingTable { .. }) => 40, // 0..4 smithing, 4..40 player
             Some(OpenMenuKind::Merchant { .. }) => 39,      // 0..3 merchant, 3..39 player
@@ -322,6 +332,13 @@ impl ContainerState {
                 }
             }
             Some(OpenMenuKind::BrewingStand { items, .. }) => {
+                if slot < 5 {
+                    items[slot].clone()
+                } else {
+                    Self::read_player_tail(inv, slot, 5)
+                }
+            }
+            Some(OpenMenuKind::Hopper { items, .. }) => {
                 if slot < 5 {
                     items[slot].clone()
                 } else {
@@ -405,6 +422,13 @@ impl ContainerState {
                 }
             }
             Some(OpenMenuKind::BrewingStand { items, .. }) => {
+                if slot < 5 {
+                    items[slot] = stack;
+                } else {
+                    Self::write_player_tail(inv, slot, 5, stack);
+                }
+            }
+            Some(OpenMenuKind::Hopper { items, .. }) => {
                 if slot < 5 {
                     items[slot] = stack;
                 } else {
@@ -570,7 +594,8 @@ impl ContainerState {
                 OpenMenuKind::Chest { .. }
                 | OpenMenuKind::Furnace { .. }
                 | OpenMenuKind::Dispenser { .. }
-                | OpenMenuKind::BrewingStand { .. },
+                | OpenMenuKind::BrewingStand { .. }
+                | OpenMenuKind::Hopper { .. },
             ) => {}
         }
     }
@@ -687,7 +712,11 @@ impl ContainerState {
         self.state_id = (self.state_id % 32767) + 1;
         let items = self.snapshot_slots(inv);
         let carried = self.carried.clone();
-        self.last_sent_slots = items.clone();
+        if self.container_id == 0 && items.iter().all(ItemStack::is_empty) {
+            self.last_sent_slots = Vec::new();
+        } else {
+            self.last_sent_slots = items.clone();
+        }
         self.last_sent_carried = carried.clone();
         if let Ok(f) = PreparedFrame::new(&ContainerSetContent {
             container_id: self.container_id,
@@ -701,9 +730,21 @@ impl ContainerState {
 
     pub fn broadcast_changes(&mut self, inv: &PlayerInventory, conn: &ConnRef) {
         let cur = self.snapshot_slots(inv);
-        if self.last_sent_slots.len() != cur.len() {
-            self.send_full_state(inv, conn);
+        if self.last_sent_slots.is_empty()
+            && self.container_id == 0
+            && cur.iter().all(ItemStack::is_empty)
+            && self.carried.is_empty()
+            && self.last_sent_carried.is_empty()
+        {
             return;
+        }
+        if self.last_sent_slots.len() != cur.len() {
+            if self.last_sent_slots.is_empty() && self.container_id == 0 {
+                self.last_sent_slots = vec![ItemStack::empty(); cur.len()];
+            } else {
+                self.send_full_state(inv, conn);
+                return;
+            }
         }
         let mut changed_any = false;
         for (idx, item) in cur.iter().enumerate() {
@@ -1003,6 +1044,13 @@ impl ContainerState {
                     *items = bitems;
                 }
             }
+            Some(OpenMenuKind::Hopper { pos, items }) => {
+                if let Some(BlockEntityDataModel::Hopper { items: hitems, .. }) =
+                    chunks.get_block_entity_model(*pos)
+                {
+                    *items = hitems;
+                }
+            }
             _ => {}
         }
     }
@@ -1045,6 +1093,16 @@ impl ContainerState {
             OpenMenuKind::BrewingStand { pos, items } => {
                 if let Some(mut model) = chunks.get_block_entity_model(*pos)
                     && let BlockEntityDataModel::BrewingStand {
+                        items: ref mut dst, ..
+                    } = model
+                {
+                    *dst = items.clone();
+                    chunks.put_block_entity_model(&model);
+                }
+            }
+            OpenMenuKind::Hopper { pos, items } => {
+                if let Some(mut model) = chunks.get_block_entity_model(*pos)
+                    && let BlockEntityDataModel::Hopper {
                         items: ref mut dst, ..
                     } = model
                 {
@@ -1202,7 +1260,7 @@ impl ContainerState {
                 }
             } else if self.quick_craft.status == 1 && slot_index >= 0 {
                 let s = usize::from(slot_index.cast_unsigned());
-                if !self.is_result_slot(s) {
+                if s < self.slot_count() && !self.is_result_slot(s) {
                     let cur = self.get_slot(inv, s);
                     if (cur.is_empty()
                         || ItemStack::is_same_item_same_components(&cur, &self.carried))
@@ -1238,20 +1296,27 @@ impl ContainerState {
                     };
                     for s in slots {
                         let s_usize = usize::from(s.cast_unsigned());
-                        if self.is_result_slot(s_usize) || remaining <= 0 {
+                        if s < 0
+                            || s_usize >= self.slot_count()
+                            || self.is_result_slot(s_usize)
+                            || remaining <= 0
+                        {
                             continue;
                         }
                         let cur = self.get_slot(inv, s_usize);
                         if cur.is_empty() || ItemStack::is_same_item_same_components(&cur, &source)
                         {
-                            let carry = cur.count();
+                            let carry = cur.count().max(0);
                             let max_sz = max_stack_size(&source);
-                            let new_count = (carry + per_slot).min(max_sz).min(carry + remaining);
-                            remaining -= new_count - carry;
+                            let new_count = (carry + per_slot)
+                                .min(max_sz)
+                                .min(carry + remaining)
+                                .max(carry);
+                            remaining = remaining.saturating_sub(new_count - carry);
                             self.set_slot(inv, s_usize, source.copy_with_count(new_count));
                         }
                     }
-                    if self.quick_craft.mode != 2 {
+                    if self.quick_craft.mode != 2 || !creative {
                         self.carried.set_count(remaining);
                         if self.carried.is_empty() {
                             self.carried = ItemStack::empty();
@@ -1533,6 +1598,13 @@ impl ContainerState {
                     (3, 4)
                 } else if is_potion_item(&stack) {
                     (0, 3)
+                } else {
+                    (0, 5)
+                }
+            }
+            Some(OpenMenuKind::Hopper { .. }) => {
+                if slot < 5 {
+                    (5, 41)
                 } else {
                     (0, 5)
                 }

@@ -6,9 +6,7 @@ use lux_core::{BlockPos, Vec3};
 use lux_jcompat::mth;
 
 use crate::runtime::chunk_store::ShardedChunkStore;
-use crate::world::level::block_state_props::{
-    block_name, default_state_by_name, with_state_property,
-};
+use crate::world::level::block_state_props::{block_name, with_state_property};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GameEventKind {
@@ -82,10 +80,13 @@ pub fn dispatch_game_event(
     let oy = mth::floor(origin.y);
     let oz = mth::floor(origin.z);
     let radius = 8i32;
-    let sculk_def = default_state_by_name("minecraft:sculk_sensor");
-    let cal_def = default_state_by_name("minecraft:calibrated_sculk_sensor");
-    let _ = (sculk_def, cal_def);
-
+    let min_cx = (ox - radius) >> 4;
+    let max_cx = (ox + radius) >> 4;
+    let min_cz = (oz - radius) >> 4;
+    let max_cz = (oz + radius) >> 4;
+    if !chunks.has_sculk_in_chunk_box(min_cx, max_cx, min_cz, max_cz) {
+        return Vec::new();
+    }
     let mut triggered = Vec::new();
     for dx in -radius..=radius {
         for dy in -radius..=radius {

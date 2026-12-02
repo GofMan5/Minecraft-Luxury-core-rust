@@ -1,8 +1,8 @@
 //! port: net.minecraft.network.Connection @26.3
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -29,12 +29,24 @@ use crate::authlib::yggdrasil::Yggdrasil;
 use crate::network::packet_processor::{Inbound, PacketProcessor};
 use crate::network::server_connection_listener::LoginThrottle;
 use crate::network::server_handshake_packet_listener_impl::{HandshakeOutcome, handle_intention};
-use crate::network::server_login_packet_listener_impl::{LoginContext, LoginHandler, LoginStep};
+use crate::network::server_login_packet_listener_impl::{
+    LoginContext, LoginHandler, LoginStep, fail_login_protocol_error,
+};
 use crate::network::server_status_packet_listener_impl::StatusHandler;
 
 /// 64 MiB outbound cap per connection (ARCHITECTURE §5.4 / D26).
 pub const MAX_OUTBOUND_BYTES: usize = 64 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const PROTO_PAUSED: u8 = 255;
+
+#[inline]
+fn opt_proto_from_u8(v: u8) -> Option<ConnectionProtocol> {
+    if v == PROTO_PAUSED {
+        None
+    } else {
+        Some(proto_from_u8(v))
+    }
+}
 
 #[inline]
 fn proto_to_u8(p: ConnectionProtocol) -> u8 {
@@ -78,13 +90,15 @@ pub struct ConnHandle {
     common: CommonShared,
     out_tx: mpsc::UnboundedSender<OutMsg>,
     outbound_protocol: AtomicU8,
+    inbound_proto: AtomicU8,
     inbound_tx: watch::Sender<Option<ConnectionProtocol>>,
     pending_bytes: AtomicUsize,
     flush_suspended: AtomicBool,
     inbound_count_window: AtomicUsize,
-    rate_avg: Mutex<f64>,
+    rate_avg_bits: AtomicU64,
+    last_rate_ms: AtomicI64,
     disconnect_sent: AtomicBool,
-    reader_frame: Mutex<FrameReader>,
+    pending_reader_compression: AtomicI64,
     last_packet_ms: AtomicI64,
 }
 
@@ -102,15 +116,28 @@ impl ConnHandle {
             common: CommonShared::new(0, now),
             out_tx,
             outbound_protocol: AtomicU8::new(proto_to_u8(ConnectionProtocol::Handshaking)),
+            inbound_proto: AtomicU8::new(proto_to_u8(ConnectionProtocol::Handshaking)),
             inbound_tx,
             pending_bytes: AtomicUsize::new(0),
             flush_suspended: AtomicBool::new(false),
             inbound_count_window: AtomicUsize::new(0),
-            rate_avg: Mutex::new(0.0),
+            rate_avg_bits: AtomicU64::new(0.0f64.to_bits()),
+            last_rate_ms: AtomicI64::new(now),
             disconnect_sent: AtomicBool::new(false),
-            reader_frame: Mutex::new(FrameReader::new()),
+            pending_reader_compression: AtomicI64::new(-1),
             last_packet_ms: AtomicI64::new(now),
         })
+    }
+
+    #[inline]
+    pub fn pending_outbound_bytes(&self) -> usize {
+        self.pending_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn pause_inbound(&self) {
+        self.inbound_proto.store(PROTO_PAUSED, Ordering::Release);
+        let _ = self.inbound_tx.send(None);
     }
 
     pub fn send_frame(&self, frame: PreparedFrame) {
@@ -147,12 +174,12 @@ impl ConnHandle {
             .out_tx
             .send(OutMsg::Close(Box::new(Component::literal("closed"))));
         self.common.closed.store(true, Ordering::Release);
-        let _ = self.inbound_tx.send(None);
+        self.pause_inbound();
     }
 
     pub fn send_legacy_and_close(&self, bytes: Vec<u8>) {
         self.common.closed.store(true, Ordering::Release);
-        let _ = self.inbound_tx.send(None);
+        self.pause_inbound();
         let _ = self.out_tx.send(OutMsg::RawBytes(bytes));
         let _ = self.out_tx.send(OutMsg::Flush);
         let _ = self
@@ -162,29 +189,25 @@ impl ConnHandle {
 
     pub fn close_silent(&self) {
         self.common.closed.store(true, Ordering::Release);
-        let _ = self.inbound_tx.send(None);
+        self.pause_inbound();
         let _ = self
             .out_tx
             .send(OutMsg::Close(Box::new(Component::literal("closed"))));
     }
 
-    pub fn enable_encryption(&self, secret: [u8; 16]) {
-        self.reader_frame
-            .lock()
-            .expect("reader frame poisoned")
-            .enable_encryption(&secret);
+    pub fn enable_outbound_encryption(&self, secret: [u8; 16]) {
         let _ = self.out_tx.send(OutMsg::EnableEncryption(secret));
     }
 
     pub fn enable_compression(&self, threshold: u32) {
-        self.reader_frame
-            .lock()
-            .expect("reader frame poisoned")
-            .set_compression(Some(threshold));
+        self.pending_reader_compression
+            .store(i64::from(threshold), Ordering::Release);
         let _ = self.out_tx.send(OutMsg::EnableCompression(threshold));
     }
 
     pub fn setup_inbound_protocol(&self, protocol: ConnectionProtocol) {
+        self.inbound_proto
+            .store(proto_to_u8(protocol), Ordering::Release);
         let _ = self.inbound_tx.send(Some(protocol));
     }
 
@@ -199,11 +222,27 @@ impl ConnHandle {
         if rate_limit <= 0 || !self.is_connected() {
             return;
         }
-        let count = self.inbound_count_window.swap(0, Ordering::Relaxed) as f64;
-        let mut avg = self.rate_avg.lock().expect("rate_avg poisoned");
-        *avg = count + 0.75 * (*avg - count);
-        if *avg > f64::from(rate_limit) {
-            drop(avg);
+        let now = monotonic_millis();
+        let prev = self.last_rate_ms.load(Ordering::Relaxed);
+        let dt_ms = now.saturating_sub(prev);
+        if dt_ms < 950 {
+            return;
+        }
+        if self
+            .last_rate_ms
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let dt_secs = (dt_ms as f64 / 1000.0).max(0.95);
+        let count = self.inbound_count_window.swap(0, Ordering::Relaxed) as f64 / dt_secs;
+        let prev_avg = f64::from_bits(self.rate_avg_bits.load(Ordering::Relaxed));
+        let decay = if dt_secs >= 1.5 { 0.5625 } else { 0.75 };
+        let next_avg = count + decay * (prev_avg - count);
+        self.rate_avg_bits
+            .store(next_avg.to_bits(), Ordering::Relaxed);
+        if next_avg > f64::from(rate_limit) {
             self.disconnect(Component::translatable(
                 "disconnect.exceeded_packet_rate",
                 None,
@@ -217,7 +256,7 @@ impl ConnHandle {
             return;
         }
         self.common.closed.store(true, Ordering::Release);
-        let _ = self.inbound_tx.send(None);
+        self.pause_inbound();
         let proto = proto_from_u8(self.outbound_protocol.load(Ordering::Acquire));
         let pkt = match proto {
             ConnectionProtocol::Login => PreparedFrame::new(&login::LoginDisconnect {
@@ -268,6 +307,10 @@ impl Connection for ConnHandle {
         ConnHandle::setup_outbound_protocol(self, protocol);
     }
 
+    fn is_outbound_play(&self) -> bool {
+        proto_from_u8(self.outbound_protocol.load(Ordering::Acquire)) == ConnectionProtocol::Play
+    }
+
     fn disconnect(&self, reason: Component) {
         self.disconnect_with_protocol(reason);
     }
@@ -291,9 +334,7 @@ impl Connection for ConnHandle {
     }
 }
 
-pub struct IoSpawnParams {
-    pub conn_id: ConnId,
-    pub addr: SocketAddr,
+pub struct AcceptShared {
     pub processor: Arc<PacketProcessor>,
     pub scheduler: Arc<RegionScheduler>,
     pub region_shift: u8,
@@ -313,6 +354,12 @@ pub struct IoSpawnParams {
     pub max_players: i32,
 }
 
+pub struct IoSpawnParams {
+    pub conn_id: ConnId,
+    pub addr: SocketAddr,
+    pub shared: Arc<AcceptShared>,
+}
+
 pub fn spawn_io_tasks(stream: TcpStream, params: IoSpawnParams) -> Arc<ConnHandle> {
     let _ = stream.set_nodelay(true);
     let (read_half, write_half) = stream.into_split();
@@ -324,7 +371,7 @@ pub fn spawn_io_tasks(stream: TcpStream, params: IoSpawnParams) -> Arc<ConnHandl
     tokio::spawn(writer_loop(write_half, out_rx, w_conn));
 
     let r_conn = Arc::clone(&conn);
-    tokio::spawn(reader_loop(read_half, r_conn, inbound_rx, params));
+    tokio::spawn(reader_loop(read_half, r_conn, inbound_rx, params.shared));
 
     conn
 }
@@ -335,7 +382,7 @@ async fn writer_loop(
     conn: Arc<ConnHandle>,
 ) {
     let mut writer = FrameWriter::new();
-    let mut buf = BytesMut::with_capacity(8192);
+    let mut buf = BytesMut::new();
     let mut raw_buf: Vec<u8> = Vec::new();
 
     'writer: while let Some(first) = out_rx.recv().await {
@@ -351,11 +398,7 @@ async fn writer_loop(
                     approx_len,
                     flush,
                 } => {
-                    let _ = conn.pending_bytes.try_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |cur| Some(cur.saturating_sub(approx_len)),
-                    );
+                    conn.pending_bytes.fetch_sub(approx_len, Ordering::Relaxed);
                     if let Err(e) = writer.write_prepared(&frame, &mut buf) {
                         tracing::debug!(
                             conn_id = conn.id(),
@@ -364,10 +407,11 @@ async fn writer_loop(
                         );
                         break 'writer;
                     }
-                    want_flush |= flush;
+                    want_flush |= flush || buf.len() >= 16_384;
                 }
                 OutMsg::RawBytes(bytes) => {
                     raw_buf.extend_from_slice(&bytes);
+                    want_flush |= raw_buf.len() >= 16_384;
                 }
                 OutMsg::Flush => {
                     want_flush = true;
@@ -386,7 +430,7 @@ async fn writer_loop(
                 }
             }
             batch += 1;
-            if batch >= 64 {
+            if batch >= 128 || buf.len() >= 262_144 {
                 break;
             }
             match out_rx.try_recv() {
@@ -401,7 +445,7 @@ async fn writer_loop(
                     break;
                 }
                 raw_buf.clear();
-                if raw_buf.capacity() > 65_536 {
+                if raw_buf.capacity() > 4_096 {
                     raw_buf = Vec::new();
                 }
             }
@@ -410,8 +454,8 @@ async fn writer_loop(
                     break;
                 }
                 buf.clear();
-                if buf.capacity() > 65_536 {
-                    buf = BytesMut::with_capacity(8192);
+                if buf.capacity() > 4_096 {
+                    buf = BytesMut::new();
                 }
             }
         }
@@ -420,73 +464,124 @@ async fn writer_loop(
             break;
         }
     }
+    let _ = write_half.shutdown().await;
     conn.common.closed.store(true, Ordering::Release);
+    conn.pause_inbound();
 }
 
-enum ConnPhase {
+enum PrePlayPhase {
     Handshake,
     Status(StatusHandler),
     Login(LoginHandler),
-    Game,
 }
 
 async fn reader_loop(
     mut read_half: OwnedReadHalf,
     conn: Arc<ConnHandle>,
     mut inbound_rx: watch::Receiver<Option<ConnectionProtocol>>,
-    params: IoSpawnParams,
+    shared: Arc<AcceptShared>,
 ) {
-    let mut phase = ConnPhase::Handshake;
-    let mut first_read = true;
-    let mut tmp = [0u8; 8192];
+    let mut reader_frame = FrameReader::new();
+    let entered_game = Box::pin(drive_pre_play(
+        &mut read_half,
+        &conn,
+        &mut inbound_rx,
+        &shared,
+        &mut reader_frame,
+    ))
+    .await;
 
+    if entered_game {
+        drive_game_reader(read_half, &conn, inbound_rx, &shared, reader_frame).await;
+    }
+
+    let cref: ConnRef = conn.clone();
+    shared.processor.push(
+        cref.id(),
+        Inbound::Disconnected(Box::new(Component::translatable(
+            "disconnect.endOfStream",
+            None,
+            vec![],
+        ))),
+    );
+}
+
+async fn wait_inbound_unpaused(
+    conn: &ConnHandle,
+    inbound_rx: &mut watch::Receiver<Option<ConnectionProtocol>>,
+) -> bool {
+    loop {
+        if !conn.is_connected() {
+            return false;
+        }
+        if opt_proto_from_u8(conn.inbound_proto.load(Ordering::Acquire)).is_some()
+            || inbound_rx.borrow().is_some()
+        {
+            return true;
+        }
+        if inbound_rx.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
+async fn read_next_chunk(
+    read_half: &mut OwnedReadHalf,
+    conn: &ConnHandle,
+    tmp: &mut [u8],
+) -> Option<usize> {
+    match tokio::time::timeout(READ_TIMEOUT, read_half.read(tmp)).await {
+        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+            conn.close_silent();
+            None
+        }
+        Ok(Ok(n)) => Some(n),
+    }
+}
+
+async fn drive_pre_play(
+    read_half: &mut OwnedReadHalf,
+    conn: &Arc<ConnHandle>,
+    inbound_rx: &mut watch::Receiver<Option<ConnectionProtocol>>,
+    shared: &Arc<AcceptShared>,
+    reader_frame: &mut FrameReader,
+) -> bool {
+    let mut phase = PrePlayPhase::Handshake;
+    let mut first_read = true;
+    let mut tmp = [0u8; 512];
     let login_ctx = LoginContext {
-        online_mode: params.online_mode,
-        prevent_proxy_connections: params.prevent_proxy_connections,
-        compression_threshold: params.compression_threshold,
-        key_pair: params.key_pair,
-        session_id: params.session_id,
-        yggdrasil: params.yggdrasil,
-        throttle: params.login_throttle,
-        processor: Arc::clone(&params.processor),
-        tasks: params.tasks,
+        online_mode: shared.online_mode,
+        prevent_proxy_connections: shared.prevent_proxy_connections,
+        compression_threshold: shared.compression_threshold,
+        key_pair: Arc::clone(&shared.key_pair),
+        session_id: shared.session_id,
+        yggdrasil: shared.yggdrasil.clone(),
+        throttle: Arc::clone(&shared.login_throttle),
+        processor: Arc::clone(&shared.processor),
+        tasks: shared.tasks.clone(),
     };
 
-    'outer: loop {
-        if !conn.is_connected() {
-            break;
+    loop {
+        if !wait_inbound_unpaused(conn, inbound_rx).await {
+            return false;
         }
 
-        // Wait if terminal packet cleared the inbound protocol until the listener installs the next one
-        // or the connection closes.
-        loop {
-            if !conn.is_connected() {
-                break 'outer;
+        while let Some(proto) = opt_proto_from_u8(conn.inbound_proto.load(Ordering::Acquire)) {
+            let thr = conn.pending_reader_compression.load(Ordering::Acquire);
+            if thr >= 0
+                && conn
+                    .pending_reader_compression
+                    .compare_exchange(thr, -1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                reader_frame.set_compression(Some(thr as u32));
             }
-            if inbound_rx.borrow().is_some() {
-                break;
-            }
-            if inbound_rx.changed().await.is_err() {
-                break 'outer;
-            }
-        }
-
-        // Drain any buffered complete frames before waiting for more socket bytes.
-        loop {
-            let Some(proto) = *inbound_rx.borrow() else {
-                break;
-            };
-            let next_res = conn
-                .reader_frame
-                .lock()
-                .expect("reader frame poisoned")
-                .next_frame();
-            let body = match next_res {
+            let body = match reader_frame.next_frame() {
                 Ok(Some(b)) => b,
                 Ok(None) => break,
                 Err(e) => {
                     conn.disconnect(Component::literal(format!("Internal Exception: {e}")));
-                    break 'outer;
+                    return false;
                 }
             };
 
@@ -499,7 +594,7 @@ async fn reader_loop(
                 Ok(id) => id,
                 Err(e) => {
                     conn.disconnect(Component::literal(format!("Internal Exception: {e}")));
-                    break 'outer;
+                    return false;
                 }
             };
 
@@ -508,141 +603,104 @@ async fn reader_loop(
                     let pkt = match handshake::Serverbound::decode(id, slice) {
                         Ok(p) => p,
                         Err(e) => {
-                            disconnect_decode(&conn, e);
-                            break 'outer;
+                            disconnect_decode(conn, e);
+                            return false;
                         }
                     };
                     if pkt.is_terminal() {
-                        params.processor.clear_inbound_pause(&conn);
-                        let _ = conn.inbound_tx.send(None);
+                        shared.processor.clear_inbound_pause(conn);
+                        conn.pause_inbound();
                     }
                     match handle_intention(
                         pkt,
-                        &conn,
-                        params.enable_status,
-                        params.accepts_transfers,
-                        params.online_mode,
-                        params.prevent_proxy_connections,
-                        params.compression_threshold,
+                        conn,
+                        shared.enable_status,
+                        shared.accepts_transfers,
+                        shared.online_mode,
+                        shared.prevent_proxy_connections,
+                        shared.compression_threshold,
                     ) {
-                        HandshakeOutcome::Status(s) => phase = ConnPhase::Status(s),
-                        HandshakeOutcome::Login(l) => phase = ConnPhase::Login(l),
-                        HandshakeOutcome::Close => break 'outer,
+                        HandshakeOutcome::Status(s) => phase = PrePlayPhase::Status(s),
+                        HandshakeOutcome::Login(l) => phase = PrePlayPhase::Login(l),
+                        HandshakeOutcome::Close => return false,
                     }
                 }
                 ConnectionProtocol::Status => {
                     let pkt = match status::Serverbound::decode(id, slice) {
                         Ok(p) => p,
                         Err(e) => {
-                            disconnect_decode(&conn, e);
-                            break 'outer;
+                            disconnect_decode(conn, e);
+                            return false;
                         }
                     };
-                    if let ConnPhase::Status(ref mut h) = phase
-                        && !h.handle(pkt, &conn, &params.status_cache)
+                    if let PrePlayPhase::Status(ref mut h) = phase
+                        && !h.handle(pkt, conn, &shared.status_cache)
                     {
-                        break 'outer;
+                        return false;
                     }
                 }
                 ConnectionProtocol::Login => {
                     let pkt = match login::Serverbound::decode(id, slice) {
                         Ok(p) => p,
                         Err(e) => {
-                            disconnect_decode(&conn, e);
-                            break 'outer;
+                            disconnect_decode(conn, e);
+                            return false;
                         }
                     };
                     if pkt.is_terminal() {
-                        let _ = conn.inbound_tx.send(None);
+                        conn.pause_inbound();
                     }
-                    if let ConnPhase::Login(ref mut h) = phase {
-                        match h.handle(pkt, &conn, &login_ctx) {
-                            LoginStep::EnterConfig => phase = ConnPhase::Game,
+                    if let PrePlayPhase::Login(ref mut h) = phase {
+                        match h.handle(pkt, conn, &login_ctx) {
+                            LoginStep::DecryptAndAuth {
+                                key_bytes,
+                                encrypted_challenge,
+                                challenge,
+                                name,
+                            } => {
+                                let kp = Arc::clone(&login_ctx.key_pair);
+                                let res = tokio::task::spawn_blocking(move || {
+                                    let chal = kp.decrypt(&encrypted_challenge).ok()?;
+                                    if chal.as_slice() != challenge {
+                                        return None;
+                                    }
+                                    let sec = kp.decrypt(&key_bytes).ok()?;
+                                    let arr: [u8; 16] = sec.try_into().ok()?;
+                                    Some(arr)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Some(secret)) => {
+                                        reader_frame.enable_encryption(&secret);
+                                        conn.enable_outbound_encryption(secret);
+                                        h.start_online_auth(conn, &login_ctx, name, secret);
+                                    }
+                                    _ => {
+                                        fail_login_protocol_error(conn);
+                                        return false;
+                                    }
+                                }
+                            }
+                            LoginStep::EnterConfig => return true,
                             LoginStep::Continue => {}
-                            LoginStep::Failed => break 'outer,
+                            LoginStep::Failed => return false,
                         }
                     }
                 }
-                ConnectionProtocol::Configuration => {
-                    let pkt = match configuration::Serverbound::decode(id, slice) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            disconnect_decode(&conn, e);
-                            break 'outer;
-                        }
-                    };
-                    if pkt.is_terminal() {
-                        let _ = conn.inbound_tx.send(None);
-                    }
-                    params.processor.push(
-                        conn.id(),
-                        Inbound::Packet(ServerboundPacket::Configuration(pkt)),
-                    );
-                }
-                ConnectionProtocol::Play => {
-                    let pkt = match play::Serverbound::decode(id, slice) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            disconnect_decode(&conn, e);
-                            break 'outer;
-                        }
-                    };
-                    if pkt.is_terminal() {
-                        let _ = conn.inbound_tx.send(None);
-                    }
-                    // Assign a strict per-connection Play sequence so cross-region packet
-                    // forwarding can never overtake directly routed packets out of order.
-                    let seq = conn.common().next_play_seq();
-                    if params.threading_mode == ThreadingMode::Regional
-                        && let Some((rx, rz)) = conn.common().region()
-                    {
-                        params.scheduler.send_to_region(
-                            RegionCoord { rx, rz },
-                            RegionMsg::Packet {
-                                conn_id: conn.id(),
-                                seq,
-                                packet: ServerboundPacket::Play(Box::new(pkt)),
-                            },
-                        );
-                        continue;
-                    }
-                    params.processor.push(
-                        conn.id(),
-                        Inbound::PlayPacket {
-                            seq,
-                            packet: Box::new(pkt),
-                        },
-                    );
-                }
+                ConnectionProtocol::Configuration | ConnectionProtocol::Play => return true,
             }
         }
 
-        // Read from TCP socket with 30s idle timeout.
-        let read_res = tokio::time::timeout(READ_TIMEOUT, read_half.read(&mut tmp)).await;
-        let n = match read_res {
-            Ok(Ok(0)) => {
-                // EOF
-                conn.close_silent();
-                break;
-            }
-            Ok(Ok(n)) => n,
-            Ok(Err(_)) => {
-                conn.close_silent();
-                break;
-            }
-            Err(_) => {
-                // 30s timeout closes directly without disconnect packet (`01` §9.4)
-                conn.close_silent();
-                break;
-            }
+        let Some(n) = read_next_chunk(read_half, conn, &mut tmp).await else {
+            return false;
         };
 
         if first_read {
             first_read = false;
-            if params.enable_status
+            if shared.enable_status
                 && let Some(ping) = legacy_ping::decode(&tmp[..n])
             {
-                let snap = params.status_cache.read().expect("status lock").clone();
+                let snap = shared.status_cache.read().expect("status lock").clone();
                 let resp = legacy_ping::encode_response(
                     &ping,
                     version::NAME,
@@ -651,25 +709,123 @@ async fn reader_loop(
                     snap.max_players,
                 );
                 conn.send_legacy_and_close(resp);
-                break;
+                return false;
             }
         }
 
-        conn.reader_frame
-            .lock()
-            .expect("reader frame poisoned")
-            .push(&tmp[..n]);
+        reader_frame.push(&tmp[..n]);
     }
+}
 
-    let cref: ConnRef = conn.clone();
-    params.processor.push(
-        cref.id(),
-        Inbound::Disconnected(Box::new(Component::translatable(
-            "disconnect.endOfStream",
-            None,
-            vec![],
-        ))),
-    );
+async fn drive_game_reader(
+    mut read_half: OwnedReadHalf,
+    conn: &Arc<ConnHandle>,
+    mut inbound_rx: watch::Receiver<Option<ConnectionProtocol>>,
+    shared: &Arc<AcceptShared>,
+    mut reader_frame: FrameReader,
+) {
+    let mut tmp = [0u8; 512];
+
+    loop {
+        if !wait_inbound_unpaused(conn, &mut inbound_rx).await {
+            return;
+        }
+
+        while let Some(proto) = opt_proto_from_u8(conn.inbound_proto.load(Ordering::Acquire)) {
+            let thr = conn.pending_reader_compression.load(Ordering::Acquire);
+            if thr >= 0
+                && conn
+                    .pending_reader_compression
+                    .compare_exchange(thr, -1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                reader_frame.set_compression(Some(thr as u32));
+            }
+            let body = match reader_frame.next_frame() {
+                Ok(Some(b)) => b,
+                Ok(None) => break,
+                Err(e) => {
+                    conn.disconnect(Component::literal(format!("Internal Exception: {e}")));
+                    return;
+                }
+            };
+
+            conn.inbound_count_window.fetch_add(1, Ordering::Relaxed);
+            conn.last_packet_ms
+                .store(monotonic_millis(), Ordering::Relaxed);
+
+            let mut slice = &body[..];
+            let id = match read_varint(&mut slice) {
+                Ok(id) => id,
+                Err(e) => {
+                    conn.disconnect(Component::literal(format!("Internal Exception: {e}")));
+                    return;
+                }
+            };
+
+            match proto {
+                ConnectionProtocol::Configuration => {
+                    let pkt = match configuration::Serverbound::decode(id, slice) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            disconnect_decode(conn, e);
+                            return;
+                        }
+                    };
+                    if pkt.is_terminal() {
+                        conn.pause_inbound();
+                    }
+                    shared.processor.push(
+                        conn.id(),
+                        Inbound::Packet(ServerboundPacket::Configuration(pkt)),
+                    );
+                }
+                ConnectionProtocol::Play => {
+                    let pkt = match play::Serverbound::decode(id, slice) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            disconnect_decode(conn, e);
+                            return;
+                        }
+                    };
+                    if pkt.is_terminal() {
+                        conn.pause_inbound();
+                    }
+                    // Assign a strict per-connection Play sequence so cross-region packet
+                    // forwarding can never overtake directly routed packets out of order.
+                    let seq = conn.common().next_play_seq();
+                    if shared.threading_mode == ThreadingMode::Regional
+                        && let Some((dim_id, rx, rz)) = conn.common().region_dim()
+                    {
+                        shared.scheduler.send_to_region(
+                            RegionCoord::new(dim_id, rx, rz),
+                            RegionMsg::Packet {
+                                conn_id: conn.id(),
+                                seq,
+                                packet: ServerboundPacket::Play(Box::new(pkt)),
+                            },
+                        );
+                        continue;
+                    }
+                    shared.processor.push(
+                        conn.id(),
+                        Inbound::PlayPacket {
+                            seq,
+                            packet: Box::new(pkt),
+                        },
+                    );
+                }
+                ConnectionProtocol::Handshaking
+                | ConnectionProtocol::Status
+                | ConnectionProtocol::Login => return,
+            }
+        }
+
+        let Some(n) = read_next_chunk(&mut read_half, conn, &mut tmp).await else {
+            return;
+        };
+        reader_frame.push(&tmp[..n]);
+    }
 }
 
 fn disconnect_decode(conn: &ConnHandle, err: DecodeError) {

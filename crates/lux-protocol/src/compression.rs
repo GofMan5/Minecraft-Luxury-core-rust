@@ -1,10 +1,9 @@
 //! Compressed-packet envelope (docs/protocol/01-connection-login.md §3).
 
 use std::cell::RefCell;
-use std::io::Read;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use flate2::{Compression, FlushCompress, Status};
+use flate2::{Compression, FlushCompress, FlushDecompress, Status};
 
 struct DeflateScratch {
     comp: flate2::Compress,
@@ -16,6 +15,12 @@ thread_local! {
         comp: flate2::Compress::new(Compression::default(), true),
         out: Vec::with_capacity(16_384),
     });
+    static ZLIB_COMPRESS_FAST: RefCell<DeflateScratch> = RefCell::new(DeflateScratch {
+        comp: flate2::Compress::new(Compression::new(2), true),
+        out: Vec::with_capacity(16_384),
+    });
+    static ZLIB_DECOMPRESS: RefCell<flate2::Decompress> =
+        RefCell::new(flate2::Decompress::new(true));
 }
 
 use crate::codec::{read_varint, write_varint};
@@ -45,10 +50,11 @@ pub fn compress_into(
     Ok(())
 }
 
-/// zlib stream (RFC 1950) at the default level, reusing a per-thread compressor and returning an
-/// exact-sized `Bytes` without slack heap capacity.
-pub fn deflate(raw: &[u8]) -> Bytes {
-    ZLIB_COMPRESS.with(|cell| {
+fn deflate_with(
+    cell: &'static std::thread::LocalKey<RefCell<DeflateScratch>>,
+    raw: &[u8],
+) -> Bytes {
+    cell.with(|cell| {
         let mut sc = cell.borrow_mut();
         let DeflateScratch { comp, out } = &mut *sc;
         comp.reset();
@@ -88,15 +94,61 @@ pub fn deflate(raw: &[u8]) -> Bytes {
     })
 }
 
+/// zlib stream (RFC 1950) at the default level, reusing a per-thread compressor and returning an
+/// exact-sized `Bytes` without slack heap capacity.
+pub fn deflate(raw: &[u8]) -> Bytes {
+    deflate_with(&ZLIB_COMPRESS, raw)
+}
+
+/// Fast zlib compression (level 2) for high-volume bulk chunk streaming & Anvil persistence,
+/// cutting CPU cost on high-entropy terrain while preserving standard RFC 1950 decoding.
+pub fn deflate_fast(raw: &[u8]) -> Bytes {
+    deflate_with(&ZLIB_COMPRESS_FAST, raw)
+}
+
 // port: net.minecraft.network.CompressionDecoder#decode h=7499926d
 /// Unwraps one envelope with `validateDecompressed = true` (the server side).
 pub fn decompress(body: Bytes, threshold: u32) -> Result<Bytes, FrameError> {
+    let mut dec = flate2::Decompress::new(true);
+    decompress_with(&mut dec, body, threshold)
+}
+
+/// Unwraps one envelope with `validateDecompressed = true` (the server side), reusing a
+/// per-thread inflater so idle connections retain zero decompression window state.
+pub fn decompress_tls(body: Bytes, threshold: u32) -> Result<Bytes, FrameError> {
+    let mut r = &body[..];
+    let declared = read_varint(&mut r)?;
+    let payload = body.slice(body.len() - r.len()..);
+    if declared == 0 {
+        return Ok(payload);
+    }
+    ZLIB_DECOMPRESS.with(|cell| {
+        let mut dec = cell.borrow_mut();
+        decompress_payload(&mut dec, payload, declared, threshold)
+    })
+}
+
+/// Reusable-inflater variant of [`decompress`].
+pub fn decompress_with(
+    dec: &mut flate2::Decompress,
+    body: Bytes,
+    threshold: u32,
+) -> Result<Bytes, FrameError> {
     let mut r = &body[..];
     let declared = read_varint(&mut r)?;
     let payload = body.slice(body.len() - r.len()..);
     if declared == 0 {
         return Ok(payload); // no "should have been compressed" check, as vanilla
     }
+    decompress_payload(dec, payload, declared, threshold)
+}
+
+fn decompress_payload(
+    dec: &mut flate2::Decompress,
+    payload: Bytes,
+    declared: i32,
+    threshold: u32,
+) -> Result<Bytes, FrameError> {
     if (declared as i64) < threshold as i64 {
         return Err(FrameError::BelowThreshold {
             size: declared,
@@ -108,14 +160,26 @@ pub fn decompress(body: Bytes, threshold: u32) -> Result<Bytes, FrameError> {
         return Err(FrameError::TooLarge(declared));
     }
     let mut out = Vec::with_capacity(declared);
-    // Like vanilla's fixed-size output buffer: inflate at most `declared` bytes and silently drop
-    // the rest of an over-long stream.
-    // ponytail: fresh inflate state per frame (vanilla reuses one Inflater); keep a
-    // `flate2::Decompress` per connection if allocation churn shows up in profiles
-    flate2::bufread::ZlibDecoder::new(&payload[..])
-        .take(declared as u64)
-        .read_to_end(&mut out)
-        .map_err(FrameError::Inflate)?;
+    dec.reset(true);
+    loop {
+        let prev_in = dec.total_in() as usize;
+        let status = dec
+            .decompress_vec(&payload[prev_in..], &mut out, FlushDecompress::Finish)
+            .map_err(|e| {
+                FrameError::Inflate(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
+        if out.len() >= declared {
+            break;
+        }
+        match status {
+            Status::StreamEnd => break,
+            Status::Ok => continue,
+            Status::BufError => {
+                // Corrupt or truncated stream with no further progress possible before `declared`
+                break;
+            }
+        }
+    }
     if out.len() != declared {
         return Err(FrameError::SizeMismatch {
             actual: out.len(),

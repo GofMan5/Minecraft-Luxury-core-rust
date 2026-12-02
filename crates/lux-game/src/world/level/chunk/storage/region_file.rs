@@ -8,8 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::read::{MultiGzDecoder, ZlibDecoder};
-use flate2::write::{GzEncoder, ZlibEncoder};
-use indexmap::IndexMap;
+use flate2::write::GzEncoder;
 use lux_core::ChunkPos;
 use lux_jcompat::LongOpenHashMap;
 use lux_nbt::io::{read as read_nbt, write as write_nbt};
@@ -60,13 +59,16 @@ impl CompressionMode {
                 enc.write_all(raw)?;
                 enc.finish()
             }
-            Self::Zlib => {
-                let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-                enc.write_all(raw)?;
-                enc.finish()
-            }
+            Self::Zlib => Ok(lux_protocol::compression::deflate_fast(raw).to_vec()),
             Self::None => Ok(raw.to_vec()),
             Self::Lz4 => Ok(encode_lz4_block_stream(raw)),
+        }
+    }
+
+    pub fn compress_bytes(self, raw: &[u8]) -> io::Result<bytes::Bytes> {
+        match self {
+            Self::Zlib => Ok(lux_protocol::compression::deflate_fast(raw)),
+            _ => self.compress(raw).map(bytes::Bytes::from),
         }
     }
 
@@ -90,27 +92,35 @@ impl CompressionMode {
     }
 }
 
-/// Dynamic free-sector allocation bitmap for Anvil `.mca` 4 KiB sectors.
+/// Bitword free-sector allocation bitmap for Anvil `.mca` 4 KiB sectors (`u64` words = 64x denser).
 #[derive(Debug, Default)]
 pub struct RegionBitmap {
-    used: Vec<bool>,
+    words: Vec<u64>,
+    bit_len: usize,
 }
 
 impl RegionBitmap {
     pub fn force(&mut self, from: usize, len: usize) {
-        let end = from + len;
-        if end > self.used.len() {
-            self.used.resize(end, false);
+        if len == 0 {
+            return;
         }
-        for slot in &mut self.used[from..end] {
-            *slot = true;
+        let end = from + len;
+        if end > self.bit_len {
+            self.bit_len = end;
+        }
+        let need_words = end.div_ceil(64);
+        if need_words > self.words.len() {
+            self.words.resize(need_words, 0);
+        }
+        for i in from..end {
+            self.words[i >> 6] |= 1u64 << (i & 63);
         }
     }
 
     pub fn free(&mut self, from: usize, len: usize) {
-        let end = (from + len).min(self.used.len());
-        for slot in &mut self.used[from.min(end)..end] {
-            *slot = false;
+        let end = (from + len).min(self.bit_len);
+        for i in from.min(end)..end {
+            self.words[i >> 6] &= !(1u64 << (i & 63));
         }
     }
 
@@ -120,8 +130,29 @@ impl RegionBitmap {
         }
         let mut run = 0usize;
         let mut start = HEADER_SECTORS;
-        for i in HEADER_SECTORS..self.used.len() {
-            if !self.used[i] {
+        let mut i = HEADER_SECTORS;
+        while i < self.bit_len {
+            let word = self.words[i >> 6];
+            if (i & 63) == 0 && word == u64::MAX {
+                run = 0;
+                i += 64;
+                continue;
+            }
+            if (i & 63) == 0 && word == 0 && (self.bit_len - i) >= 64 {
+                if run == 0 {
+                    start = i;
+                }
+                let take = 64.min(len - run);
+                run += take;
+                if run == len {
+                    self.force(start, len);
+                    return start;
+                }
+                i += 64;
+                continue;
+            }
+            let used = (word & (1u64 << (i & 63))) != 0;
+            if !used {
                 if run == 0 {
                     start = i;
                 }
@@ -133,18 +164,33 @@ impl RegionBitmap {
             } else {
                 run = 0;
             }
+            i += 1;
         }
-        let alloc_start = if run > 0 && start + run == self.used.len() {
+        let alloc_start = if run > 0 && start + run == self.bit_len {
             start
         } else {
-            self.used.len().max(HEADER_SECTORS)
+            self.bit_len.max(HEADER_SECTORS)
         };
         self.force(alloc_start, len);
         alloc_start
     }
 
     pub fn is_used(&self, sector: usize) -> bool {
-        self.used.get(sector).copied().unwrap_or(false)
+        if sector >= self.bit_len {
+            return false;
+        }
+        let w = self.words.get(sector >> 6).copied().unwrap_or(0);
+        (w & (1u64 << (sector & 63))) != 0
+    }
+
+    pub fn highest_used_sector(&self) -> usize {
+        for (w_idx, &w) in self.words.iter().enumerate().rev() {
+            if w != 0 {
+                let top_bit = 63 - w.leading_zeros() as usize;
+                return w_idx * 64 + top_bit;
+            }
+        }
+        HEADER_SECTORS - 1
     }
 }
 
@@ -156,7 +202,9 @@ pub struct RegionFile {
     file: File,
     offsets: [u32; 1024],
     timestamps: [u32; 1024],
+    maybe_external: [u64; 16],
     pub used_sectors: RegionBitmap,
+    file_sectors: usize,
 }
 
 impl RegionFile {
@@ -180,8 +228,10 @@ impl RegionFile {
         let size = file.metadata()?.len() as usize;
         let mut offsets = [0u32; 1024];
         let mut timestamps = [0u32; 1024];
+        let mut maybe_external = [0u64; 16];
         let mut used_sectors = RegionBitmap::default();
         used_sectors.force(0, HEADER_SECTORS);
+        let file_sectors = size.div_ceil(SECTOR_BYTES).max(HEADER_SECTORS);
 
         if size == 0 {
             let zero_header = [0u8; HEADER_BYTES];
@@ -205,9 +255,15 @@ impl RegionFile {
                 if raw_off != 0 {
                     let sec = (raw_off >> 8) as usize;
                     let cnt = (raw_off & 0xFF) as usize;
-                    if sec >= HEADER_SECTORS && cnt > 0 && sec * SECTOR_BYTES <= size {
+                    if sec >= HEADER_SECTORS
+                        && cnt > 0
+                        && sec.saturating_add(cnt).saturating_mul(SECTOR_BYTES) <= size
+                    {
                         offsets[i] = raw_off;
                         used_sectors.force(sec, cnt);
+                        if cnt == 1 {
+                            maybe_external[i >> 6] |= 1u64 << (i & 63);
+                        }
                     }
                 }
             }
@@ -220,7 +276,9 @@ impl RegionFile {
             file,
             offsets,
             timestamps,
+            maybe_external,
             used_sectors,
+            file_sectors,
         })
     }
 
@@ -247,7 +305,15 @@ impl RegionFile {
         let mut buf = vec![0u8; cnt * SECTOR_BYTES];
         self.file
             .seek(SeekFrom::Start((sec * SECTOR_BYTES) as u64))?;
-        let n = self.file.read(&mut buf)?;
+        let mut n = 0usize;
+        while n < buf.len() {
+            match self.file.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
         if n < 5 {
             return Ok(None);
         }
@@ -307,12 +373,13 @@ impl RegionFile {
             let ext_dst = self.external_path(pos);
             fs::write(&ext_tmp, compressed)?;
             fs::rename(ext_tmp, ext_dst)?;
+            self.maybe_external[idx >> 6] |= 1u64 << (idx & 63);
 
             if old_sec >= HEADER_SECTORS && old_cnt > 0 {
                 self.used_sectors.free(old_sec, old_cnt);
             }
             let alloc_sec = self.used_sectors.allocate(1);
-            let mut sector_buf = vec![0u8; SECTOR_BYTES];
+            let mut sector_buf = [0u8; SECTOR_BYTES];
             sector_buf[0..4].copy_from_slice(&1u32.to_be_bytes());
             sector_buf[4] = (self.compression as u8) | EXTERNAL_FLAG;
             self.file
@@ -320,6 +387,11 @@ impl RegionFile {
             self.file.write_all(&sector_buf)?;
             (alloc_sec, 1)
         } else {
+            if (self.maybe_external[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                let ext_dst = self.external_path(pos);
+                let _ = fs::remove_file(ext_dst);
+                self.maybe_external[idx >> 6] &= !(1u64 << (idx & 63));
+            }
             let alloc_sec = if old_sec >= HEADER_SECTORS && old_cnt == needed_sectors {
                 old_sec
             } else {
@@ -329,17 +401,33 @@ impl RegionFile {
                 self.used_sectors.allocate(needed_sectors)
             };
 
-            let mut padded = vec![0u8; needed_sectors * SECTOR_BYTES];
-            let stream_len = (1 + compressed.len()) as u32;
-            padded[0..4].copy_from_slice(&stream_len.to_be_bytes());
-            padded[4] = self.compression as u8;
-            padded[5..5 + compressed.len()].copy_from_slice(compressed);
+            std::thread_local! {
+                static SECTOR_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                    std::cell::RefCell::new(Vec::with_capacity(64 * 1024));
+            }
+            SECTOR_SCRATCH.with(|cell| -> io::Result<()> {
+                let mut padded = cell.borrow_mut();
+                let target_len = needed_sectors * SECTOR_BYTES;
+                padded.clear();
+                padded.resize(target_len, 0);
+                let stream_len = (1 + compressed.len()) as u32;
+                padded[0..4].copy_from_slice(&stream_len.to_be_bytes());
+                padded[4] = self.compression as u8;
+                padded[5..5 + compressed.len()].copy_from_slice(compressed);
 
-            self.file
-                .seek(SeekFrom::Start((alloc_sec * SECTOR_BYTES) as u64))?;
-            self.file.write_all(&padded)?;
+                self.file
+                    .seek(SeekFrom::Start((alloc_sec * SECTOR_BYTES) as u64))?;
+                self.file.write_all(&padded)?;
+                if padded.capacity() > 512 * 1024 {
+                    *padded = Vec::with_capacity(64 * 1024);
+                }
+                Ok(())
+            })?;
             (alloc_sec, needed_sectors)
         };
+        if new_sec + new_cnt > self.file_sectors {
+            self.file_sectors = new_sec + new_cnt;
+        }
 
         let packed_off = ((new_sec as u32) << 8) | (new_cnt as u32);
         self.offsets[idx] = packed_off;
@@ -353,23 +441,31 @@ impl RegionFile {
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
+        let need_sectors = (self.used_sectors.highest_used_sector() + 1).max(HEADER_SECTORS);
+        if self.file_sectors > need_sectors + 16 {
+            self.file.set_len((need_sectors * SECTOR_BYTES) as u64)?;
+            self.file_sectors = need_sectors;
+        }
         self.file.flush()
     }
 }
 
-const MAX_OPEN_REGION_FILES: usize = 64;
+const STORAGE_SHARDS: usize = 64;
+const MAX_OPEN_PER_SHARD: usize = 4;
 
 struct CachedRegionFile {
     file: Arc<Mutex<RegionFile>>,
     last_used: u64,
 }
 
-/// Thread-safe multi-file Anvil storage cache (`r.<rx>.<rz>.mca`) allowing concurrent reads/writes
-/// across distinct `.mca` files while bounding open file descriptors with LRU eviction.
+type RegionShardCache = Mutex<(u64, LongOpenHashMap<CachedRegionFile>)>;
+
+/// 64-shard thread-safe multi-file Anvil storage cache (`r.<rx>.<rz>.mca`) allowing concurrent
+/// reads/writes/opens across `.mca` files while bounding open file descriptors per shard.
 pub struct RegionFileStorage {
     pub region_dir: PathBuf,
     pub compression: CompressionMode,
-    files: Mutex<(u64, LongOpenHashMap<CachedRegionFile>)>,
+    shards: Box<[RegionShardCache]>,
 }
 
 impl RegionFileStorage {
@@ -377,7 +473,10 @@ impl RegionFileStorage {
         Self {
             region_dir,
             compression,
-            files: Mutex::new((0, LongOpenHashMap::new())),
+            shards: (0..STORAGE_SHARDS)
+                .map(|_| Mutex::new((0, LongOpenHashMap::new())))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         }
     }
 
@@ -388,8 +487,15 @@ impl RegionFileStorage {
         ChunkPos::new(rx, rz).as_long()
     }
 
+    #[inline]
+    fn shard_idx(key: i64) -> usize {
+        ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize & (STORAGE_SHARDS - 1)
+    }
+
     fn try_get_cached(&self, key: i64) -> Option<Arc<Mutex<RegionFile>>> {
-        let mut guard = self.files.lock().expect("region storage lock");
+        let mut guard = self.shards[Self::shard_idx(key)]
+            .lock()
+            .expect("region storage lock");
         guard.0 = guard.0.wrapping_add(1);
         let seq = guard.0;
         let entry = guard.1.get_mut(&key)?;
@@ -399,24 +505,23 @@ impl RegionFileStorage {
 
     fn get_or_open(&self, pos: ChunkPos) -> io::Result<Arc<Mutex<RegionFile>>> {
         let key = Self::region_key(pos);
+        let s_idx = Self::shard_idx(key);
         let mut evicted: Option<Arc<Mutex<RegionFile>>> = None;
         let out = {
-            let mut guard = self.files.lock().expect("region storage lock");
+            let mut guard = self.shards[s_idx].lock().expect("region storage lock");
             guard.0 = guard.0.wrapping_add(1);
             let seq = guard.0;
             if let Some(existing) = guard.1.get_mut(&key) {
                 existing.last_used = seq;
                 return Ok(Arc::clone(&existing.file));
             }
-            // Open inside the storage mutex so concurrent writers never race to zero-init
-            // a brand-new `.mca` file's 8 KiB header.
             let rx = pos.x >> 5;
             let rz = pos.z >> 5;
             let path = self.region_dir.join(format!("r.{rx}.{rz}.mca"));
             let rf = RegionFile::open(&path, &self.region_dir, self.compression)?;
             let arc = Arc::new(Mutex::new(rf));
 
-            if guard.1.len() >= MAX_OPEN_REGION_FILES {
+            if guard.1.len() >= MAX_OPEN_PER_SHARD {
                 let mut oldest: Option<(i64, u64)> = None;
                 for (&k, entry) in guard.1.iter() {
                     if Arc::strong_count(&entry.file) == 1
@@ -466,30 +571,33 @@ impl RegionFileStorage {
     }
 
     pub fn write_chunk(&self, pos: ChunkPos, tag: &CompoundTag) -> io::Result<()> {
-        // Encode NBT and compress outside `RegionFile` mutex so multiple threads writing
-        // to the same `.mca` run compression in parallel across all cores.
-        let mut raw_nbt = Vec::new();
-        write_nbt(tag, &mut raw_nbt)?;
-        let compressed = self.compression.compress(&raw_nbt)?;
+        std::thread_local! {
+            static NBT_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                std::cell::RefCell::new(Vec::with_capacity(32_768));
+        }
+        let compressed = NBT_SCRATCH.with(|cell| -> io::Result<bytes::Bytes> {
+            let mut raw_nbt = cell.borrow_mut();
+            raw_nbt.clear();
+            write_nbt(tag, &mut *raw_nbt)?;
+            let out = self.compression.compress_bytes(&raw_nbt)?;
+            if raw_nbt.capacity() > 262_144 {
+                *raw_nbt = Vec::with_capacity(32_768);
+            }
+            Ok(out)
+        })?;
         let rf = self.get_or_open(pos)?;
         let mut guard = rf.lock().expect("region file lock");
         guard.write_compressed_chunk(pos, &compressed)
     }
 
     pub fn flush_all(&self) -> io::Result<()> {
-        let handles: Vec<Arc<Mutex<RegionFile>>> = {
-            let guard = self.files.lock().expect("region storage lock");
-            let mut list = Vec::with_capacity(guard.1.len());
-            let mut idx_map: IndexMap<usize, Arc<Mutex<RegionFile>>> = IndexMap::new();
+        let mut handles: Vec<Arc<Mutex<RegionFile>>> = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.lock().expect("region storage lock");
             for (_, entry) in guard.1.iter() {
-                let ptr = Arc::as_ptr(&entry.file) as usize;
-                idx_map.insert(ptr, Arc::clone(&entry.file));
+                handles.push(Arc::clone(&entry.file));
             }
-            for (_, rf) in idx_map {
-                list.push(rf);
-            }
-            list
-        };
+        }
         for rf in handles {
             let mut guard = rf.lock().expect("region file lock");
             guard.flush()?;
@@ -499,8 +607,10 @@ impl RegionFileStorage {
 
     pub fn close_all(&self) -> io::Result<()> {
         self.flush_all()?;
-        let mut guard = self.files.lock().expect("region storage lock");
-        guard.1 = LongOpenHashMap::new();
+        for shard in &self.shards {
+            let mut guard = shard.lock().expect("region storage lock");
+            guard.1 = LongOpenHashMap::new();
+        }
         Ok(())
     }
 }

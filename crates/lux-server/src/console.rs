@@ -47,7 +47,10 @@ pub fn spawn_console_reader(tasks: TaskQueue, stop_flag: Arc<AtomicBool>) {
                         tasks.execute(move |srv| {
                             let msgs = srv.execute_console_command(&cmd);
                             for m in msgs {
-                                tracing::info!(target: "console", "{m:?}");
+                                let text = crate::ui_bridge::component_plain_text(&m);
+                                if !text.is_empty() {
+                                    tracing::info!(target: "console", "{text}");
+                                }
                             }
                         });
                     }

@@ -3,6 +3,8 @@
 //! Attribute instances, modifiers (`AddValue`, `AddMultipliedBase`, `AddMultipliedTotal`),
 //! effect/equipment syncing, and wire `AttributeSnapshot` building.
 
+use std::borrow::Cow;
+
 use indexmap::IndexMap;
 use lux_core::Identifier;
 use lux_data::builtin_registries::ATTRIBUTE;
@@ -15,7 +17,7 @@ use crate::world::item::item_props::{armor_defense, attack_damage};
 #[derive(Debug, Clone)]
 pub struct AttributeInstance {
     pub id: i32,
-    pub name: String,
+    pub name: Cow<'static, str>,
     pub base_value: f64,
     pub modifiers: IndexMap<String, AttributeModifier>,
     pub dirty: bool,
@@ -25,7 +27,17 @@ impl AttributeInstance {
     pub fn new(name: &str, base_value: f64) -> Self {
         Self {
             id: ATTRIBUTE.id(name).unwrap_or(0),
-            name: name.to_string(),
+            name: Cow::Owned(name.to_string()),
+            base_value,
+            modifiers: IndexMap::new(),
+            dirty: false,
+        }
+    }
+
+    pub fn new_static(name: &'static str, base_value: f64) -> Self {
+        Self {
+            id: ATTRIBUTE.id(name).unwrap_or(0),
+            name: Cow::Borrowed(name),
             base_value,
             modifiers: IndexMap::new(),
             dirty: false,
@@ -99,7 +111,7 @@ impl AttributeInstance {
 
 #[derive(Debug, Clone)]
 pub struct AttributeMap {
-    pub instances: IndexMap<String, AttributeInstance>,
+    pub instances: IndexMap<Cow<'static, str>, AttributeInstance>,
 }
 
 impl Default for AttributeMap {
@@ -118,9 +130,12 @@ impl AttributeMap {
     }
 
     pub fn new_player_defaults() -> Self {
-        let mut instances = IndexMap::new();
+        let mut instances = IndexMap::with_capacity(PLAYER_DEFAULT_ATTRIBUTES.len());
         for (name, base) in PLAYER_DEFAULT_ATTRIBUTES {
-            instances.insert(name.to_string(), AttributeInstance::new(name, base));
+            instances.insert(
+                Cow::Borrowed(name),
+                AttributeInstance::new_static(name, base),
+            );
         }
         Self { instances }
     }
@@ -136,9 +151,17 @@ impl AttributeMap {
     pub fn get(&self, raw: &str) -> Option<&AttributeInstance> {
         if raw.contains(':') {
             self.instances.get(raw)
+        } else if raw.len() <= 118 {
+            let mut buf = [0u8; 128];
+            let prefix = b"minecraft:";
+            buf[..prefix.len()].copy_from_slice(prefix);
+            buf[prefix.len()..prefix.len() + raw.len()].copy_from_slice(raw.as_bytes());
+            std::str::from_utf8(&buf[..prefix.len() + raw.len()])
+                .ok()
+                .and_then(|k| self.instances.get(k))
         } else {
             let key = format!("minecraft:{raw}");
-            self.instances.get(&key)
+            self.instances.get(key.as_str())
         }
     }
 
@@ -146,18 +169,46 @@ impl AttributeMap {
         if raw.contains(':') {
             if !self.instances.contains_key(raw) {
                 let default_base = default_attr_base(raw);
-                self.instances
-                    .insert(raw.to_string(), AttributeInstance::new(raw, default_base));
+                self.instances.insert(
+                    Cow::Owned(raw.to_string()),
+                    AttributeInstance::new(raw, default_base),
+                );
             }
             self.instances.get_mut(raw).expect("inserted attribute")
+        } else if raw.len() <= 118 {
+            let mut buf = [0u8; 128];
+            let prefix = b"minecraft:";
+            buf[..prefix.len()].copy_from_slice(prefix);
+            buf[prefix.len()..prefix.len() + raw.len()].copy_from_slice(raw.as_bytes());
+            if let Ok(key) = std::str::from_utf8(&buf[..prefix.len() + raw.len()]) {
+                if !self.instances.contains_key(key) {
+                    let default_base = default_attr_base(key);
+                    self.instances.insert(
+                        Cow::Owned(key.to_string()),
+                        AttributeInstance::new(key, default_base),
+                    );
+                }
+                return self.instances.get_mut(key).expect("inserted attribute");
+            }
+            let key = format!("minecraft:{raw}");
+            if !self.instances.contains_key(key.as_str()) {
+                let default_base = default_attr_base(&key);
+                let inst = AttributeInstance::new(&key, default_base);
+                self.instances.insert(Cow::Owned(key.clone()), inst);
+            }
+            self.instances
+                .get_mut(key.as_str())
+                .expect("inserted attribute")
         } else {
             let key = format!("minecraft:{raw}");
-            if !self.instances.contains_key(&key) {
+            if !self.instances.contains_key(key.as_str()) {
                 let default_base = default_attr_base(&key);
-                self.instances
-                    .insert(key.clone(), AttributeInstance::new(&key, default_base));
+                let inst = AttributeInstance::new(&key, default_base);
+                self.instances.insert(Cow::Owned(key.clone()), inst);
             }
-            self.instances.get_mut(&key).expect("inserted attribute")
+            self.instances
+                .get_mut(key.as_str())
+                .expect("inserted attribute")
         }
     }
 
@@ -184,6 +235,16 @@ impl AttributeMap {
         effects: &[MobEffectInstance],
         inv: &PlayerInventory,
     ) -> bool {
+        if effects.is_empty()
+            && inv.get_selected().is_empty()
+            && inv.armor.iter().all(lux_core::ItemStack::is_empty)
+            && self
+                .instances
+                .values()
+                .all(|inst| !inst.dirty && inst.modifiers.is_empty())
+        {
+            return false;
+        }
         let mut desired: [Option<(&'static str, &'static str, f64, AttributeOperation)>; 9] =
             [None; 9];
         let mut desired_len = 0usize;
@@ -275,20 +336,20 @@ impl AttributeMap {
         // Remove stale transient `minecraft:lux_*` modifiers not present in `desired` without
         // disturbing active unchanged modifiers (eliminates 20 Hz `UpdateAttributes` flooding).
         for (attr_name, inst) in &mut self.instances {
-            let mut to_remove: Vec<String> = Vec::new();
+            let mut to_remove: Option<Vec<String>> = None;
             for key in inst.modifiers.keys() {
                 if key.starts_with("minecraft:lux_") {
                     let keep = desired[..desired_len]
                         .iter()
                         .flatten()
-                        .any(|&(a, m, _, _)| a == attr_name && m == key);
+                        .any(|&(a, m, _, _)| a == attr_name.as_ref() && m == key);
                     if !keep {
-                        to_remove.push(key.clone());
+                        to_remove.get_or_insert_with(Vec::new).push(key.clone());
                     }
                 }
             }
-            if !to_remove.is_empty() {
-                for key in to_remove {
+            if let Some(doomed) = to_remove {
+                for key in doomed {
                     inst.modifiers.shift_remove(&key);
                 }
                 inst.dirty = true;

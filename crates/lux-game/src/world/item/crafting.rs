@@ -93,7 +93,7 @@ pub struct ShapelessRecipe {
     pub result: ItemStack,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SmeltingKind {
     Smelting,
     Blasting,
@@ -143,6 +143,7 @@ pub struct RecipeBook {
     pub smelting: Vec<SmeltingRecipe>,
     pub stonecutting: Vec<StonecuttingRecipe>,
     pub smithing: Vec<SmithingRecipe>,
+    smelting_index: IndexMap<(SmeltingKind, Identifier), usize>,
 }
 
 impl RecipeBook {
@@ -183,6 +184,7 @@ impl RecipeBook {
         {
             return Self::builtin_minimal();
         }
+        book.rebuild_indexes();
         book
     }
 
@@ -348,7 +350,28 @@ impl RecipeBook {
             addition: Some(Ingredient::Item(Identifier::vanilla("netherite_ingot"))),
             result: ItemStack::new(Identifier::vanilla("netherite_chestplate"), 1),
         });
+        book.rebuild_indexes();
         book
+    }
+
+    pub fn rebuild_indexes(&mut self) {
+        self.smelting_index.clear();
+        for (idx, r) in self.smelting.iter().enumerate() {
+            match &r.ingredient {
+                Ingredient::Item(id) => {
+                    self.smelting_index
+                        .entry((r.kind, id.clone()))
+                        .or_insert(idx);
+                }
+                Ingredient::Items(list) => {
+                    for id in list {
+                        self.smelting_index
+                            .entry((r.kind, id.clone()))
+                            .or_insert(idx);
+                    }
+                }
+            }
+        }
     }
 
     pub fn match_crafting(
@@ -384,6 +407,12 @@ impl RecipeBook {
     pub fn match_smelting(&self, input: &ItemStack, kind: SmeltingKind) -> Option<&SmeltingRecipe> {
         if input.is_empty() {
             return None;
+        }
+        if !self.smelting_index.is_empty() {
+            return self
+                .smelting_index
+                .get(&(kind, input.id.clone()))
+                .map(|&idx| &self.smelting[idx]);
         }
         self.smelting
             .iter()

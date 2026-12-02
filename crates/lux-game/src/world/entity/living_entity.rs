@@ -68,6 +68,14 @@ impl LivingEntity {
     }
 
     pub fn tick_living(&mut self) -> (Vec<i32>, bool, bool) {
+        self.tick_living_inner(true)
+    }
+
+    pub fn tick_living_sim(&mut self) -> (Vec<i32>, bool, bool) {
+        self.tick_living_inner(false)
+    }
+
+    fn tick_living_inner(&mut self, kill_on_wither: bool) -> (Vec<i32>, bool, bool) {
         self.entity.tick_base();
         self.y_head_rot_o = self.y_head_rot;
         if self.swing_ticks > 0 {
@@ -75,6 +83,10 @@ impl LivingEntity {
         }
         if self.invulnerable_time > 0 {
             self.invulnerable_time -= 1;
+        }
+        if self.effects.is_empty() {
+            self.entity.set_shared_flag(flags::GLOWING, false);
+            return (Vec::new(), false, false);
         }
         let mut expired_effects = Vec::new();
         let mut poison_damage = 0.0f32;
@@ -106,11 +118,15 @@ impl LivingEntity {
             self.health = (self.health - poison_damage).max(1.0);
         }
         let fatal_wither = if wither_damage > 0.0 && !self.dead {
-            self.health = (self.health - wither_damage).max(0.0);
-            if self.health <= 0.0 {
-                self.dead = true;
+            let remaining = (self.health - wither_damage).max(0.0);
+            if remaining <= 0.0 {
+                if kill_on_wither {
+                    self.health = 0.0;
+                    self.dead = true;
+                }
                 true
             } else {
+                self.health = remaining;
                 false
             }
         } else {

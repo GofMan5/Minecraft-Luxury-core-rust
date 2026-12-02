@@ -317,41 +317,58 @@ fn is_water_hole(
 fn get_slope_distance(
     world: &dyn FluidWorld,
     kind: FluidKind,
-    pos: BlockPos,
-    state: u16,
-    pass: usize,
+    start_pos: BlockPos,
+    start_state: u16,
+    initial_pass: usize,
     from: Direction,
     max_dist: usize,
 ) -> usize {
-    let mut lowest = 1000usize;
-    for dir in HORIZONTAL {
-        if dir == from {
-            continue;
-        }
-        let test_pos = pos.relative(dir);
-        let test_state = world.get_block_state(test_pos);
-        let test_fluid = FluidState::from_block_state(test_state);
-        if can_maybe_pass_through(world, pos, state, test_pos, test_state, test_fluid, kind) {
-            let below_pos = test_pos.below();
-            let below_state = world.get_block_state(below_pos);
-            if is_water_hole(world, kind, test_pos, test_state, below_pos, below_state) {
-                return pass;
+    // Breadth-first horizontal distance search in a fixed 9x9 grid (max_dist <= 4),
+    // deduplicating shared diamond cells instead of O(4^d) recursive branching.
+    let mut visited = [0u64; 2];
+    let mark = |visited: &mut [u64; 2], dx: i32, dz: i32| -> bool {
+        let idx = ((dx + 4) + (dz + 4) * 9) as usize;
+        let word = &mut visited[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        let fresh = (*word & bit) == 0;
+        *word |= bit;
+        fresh
+    };
+    mark(&mut visited, 0, 0);
+
+    let mut queue = [(start_pos, start_state, initial_pass, Some(from)); 81];
+    let mut head = 0usize;
+    let mut tail = 1usize;
+
+    while head < tail {
+        let (pos, state, pass, blocked_dir) = queue[head];
+        head += 1;
+        for dir in HORIZONTAL {
+            if Some(dir) == blocked_dir {
+                continue;
             }
-            if pass < max_dist {
-                let d = get_slope_distance(
-                    world,
-                    kind,
-                    test_pos,
-                    test_state,
-                    pass + 1,
-                    dir.get_opposite(),
-                    max_dist,
-                );
-                lowest = lowest.min(d);
+            let test_pos = pos.relative(dir);
+            let dx = test_pos.x - start_pos.x;
+            let dz = test_pos.z - start_pos.z;
+            if dx.abs() <= 4 && dz.abs() <= 4 && !mark(&mut visited, dx, dz) {
+                continue;
+            }
+            let test_state = world.get_block_state(test_pos);
+            let test_fluid = FluidState::from_block_state(test_state);
+            if can_maybe_pass_through(world, pos, state, test_pos, test_state, test_fluid, kind) {
+                let below_pos = test_pos.below();
+                let below_state = world.get_block_state(below_pos);
+                if is_water_hole(world, kind, test_pos, test_state, below_pos, below_state) {
+                    return pass;
+                }
+                if pass < max_dist && tail < queue.len() {
+                    queue[tail] = (test_pos, test_state, pass + 1, Some(dir.get_opposite()));
+                    tail += 1;
+                }
             }
         }
     }
-    lowest
+    1000
 }
 
 fn spread_to(
@@ -455,6 +472,18 @@ pub fn tick_fluid(world: &mut dyn FluidWorld, pos: BlockPos, expected_kind: Flui
         if new_fluid.is_empty() {
             let air = default_state_by_name("minecraft:air").unwrap_or(0);
             world.set_fluid_block(pos, air, state);
+            for dir in HORIZONTAL {
+                let nb = pos.relative(dir);
+                let nst = FluidState::from_block_state(world.get_block_state(nb));
+                if nst.kind == kind && !nst.source {
+                    world.schedule_fluid_tick(nb, kind, delay);
+                }
+            }
+            let below = pos.below();
+            let bst = FluidState::from_block_state(world.get_block_state(below));
+            if bst.kind == kind && !bst.source {
+                world.schedule_fluid_tick(below, kind, delay);
+            }
             return;
         } else if new_fluid != fluid {
             fluid = new_fluid;

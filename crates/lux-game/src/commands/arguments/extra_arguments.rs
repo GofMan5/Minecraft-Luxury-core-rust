@@ -228,7 +228,7 @@ impl ScoreHolder {
                 .into_iter()
                 .map(|e| {
                     if e.is_player {
-                        e.name
+                        e.name.to_string()
                     } else {
                         e.uuid.to_string()
                     }

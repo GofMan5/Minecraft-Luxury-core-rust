@@ -14,7 +14,8 @@ use crate::world::item::alchemy::{brew_mix, can_brew_slot};
 use crate::world::item::crafting::{RecipeBook, SmeltingKind};
 use crate::world::item::item_props::{fuel_burn_time, max_stack_size};
 use crate::world::level::block_state_props::{
-    block_name, decode_state_nbt, default_state_by_name, encode_state_nbt, with_state_property,
+    block_name, decode_state_nbt, default_state_by_name, encode_state_nbt, get_state_property,
+    with_state_property,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,12 @@ pub enum BlockEntityDataModel {
         items: [ItemStack; 5],
         brew_time: i16,
         fuel: i8,
+    },
+    Hopper {
+        pos: BlockPos,
+        facing: Direction,
+        items: [ItemStack; 5],
+        transfer_cooldown: i32,
     },
     CommandBlock {
         pos: BlockPos,
@@ -210,6 +217,21 @@ impl BlockEntityDataModel {
                 brew_time: 0,
                 fuel: 0,
             }),
+            "hopper" => {
+                let facing = match get_state_property(state, "facing") {
+                    Some("north") => Direction::North,
+                    Some("south") => Direction::South,
+                    Some("west") => Direction::West,
+                    Some("east") => Direction::East,
+                    _ => Direction::Down,
+                };
+                Some(Self::Hopper {
+                    pos,
+                    facing,
+                    items: std::array::from_fn(|_| ItemStack::empty()),
+                    transfer_cooldown: 0,
+                })
+            }
             "beacon" => Some(Self::Beacon {
                 pos,
                 primary_effect: None,
@@ -270,6 +292,7 @@ impl BlockEntityDataModel {
             Self::Comparator { .. } => "minecraft:comparator",
             Self::MovingPiston { .. } => "minecraft:piston",
             Self::BrewingStand { .. } => "minecraft:brewing_stand",
+            Self::Hopper { .. } => "minecraft:hopper",
             Self::CommandBlock { .. } => "minecraft:command_block",
             Self::Beacon { .. } => "minecraft:beacon",
             Self::Jigsaw { .. } => "minecraft:jigsaw",
@@ -287,6 +310,7 @@ impl BlockEntityDataModel {
             | Self::Comparator { pos, .. }
             | Self::MovingPiston { pos, .. }
             | Self::BrewingStand { pos, .. }
+            | Self::Hopper { pos, .. }
             | Self::CommandBlock { pos, .. }
             | Self::Beacon { pos, .. }
             | Self::Jigsaw { pos, .. }
@@ -300,6 +324,7 @@ impl BlockEntityDataModel {
             Self::Furnace { items, .. } => items,
             Self::Dispenser { items, .. } => items,
             Self::BrewingStand { items, .. } => items,
+            Self::Hopper { items, .. } => items,
             Self::Sign { .. }
             | Self::Comparator { .. }
             | Self::MovingPiston { .. }
@@ -399,6 +424,15 @@ impl BlockEntityDataModel {
                 );
                 root.insert("BrewTime", Tag::Short(*brew_time));
                 root.insert("Fuel", Tag::Byte(*fuel));
+                root.insert("Items", Tag::List(encode_item_list(items)));
+            }
+            Self::Hopper {
+                items,
+                transfer_cooldown,
+                ..
+            } => {
+                root.insert("id", Tag::String(JavaString::from("minecraft:hopper")));
+                root.insert("TransferCooldown", Tag::Int(*transfer_cooldown));
                 root.insert("Items", Tag::List(encode_item_list(items)));
             }
             Self::CommandBlock {
@@ -559,6 +593,16 @@ impl BlockEntityDataModel {
                     fuel,
                 })
             }
+            "minecraft:hopper" => {
+                let mut items = std::array::from_fn(|_| ItemStack::empty());
+                decode_item_list(tag.get("Items"), &mut items);
+                Some(Self::Hopper {
+                    pos,
+                    facing: Direction::Down,
+                    items,
+                    transfer_cooldown: nbt_int(tag, "TransferCooldown").unwrap_or(0),
+                })
+            }
             "minecraft:command_block" => {
                 let command = match tag.get("Command") {
                     Some(Tag::String(s)) => s.as_str().unwrap_or("").to_string(),
@@ -616,6 +660,7 @@ impl BlockEntityDataModel {
             Self::Furnace { items, .. } => analog_from_slots(items),
             Self::Dispenser { items, .. } => analog_from_slots(items),
             Self::BrewingStand { items, .. } => analog_from_slots(items),
+            Self::Hopper { items, .. } => analog_from_slots(items),
             _ => 0,
         }
     }
@@ -761,6 +806,176 @@ impl BlockEntityDataModel {
     }
 }
 
+/// Inserts as much of `stack` as possible into `slots` (merging stacks first, then empty slots).
+/// Returns `true` if any quantity was inserted.
+pub fn insert_stack_into_slots(slots: &mut [ItemStack], stack: &mut ItemStack) -> bool {
+    if stack.is_empty() {
+        return false;
+    }
+    let before = stack.count();
+    let max = max_stack_size(stack).clamp(1, 64);
+    for slot in slots.iter_mut() {
+        if !slot.is_empty()
+            && slot.count() < max
+            && ItemStack::is_same_item_same_components(slot, stack)
+        {
+            let move_cnt = stack.count().min(max - slot.count());
+            if move_cnt > 0 {
+                slot.grow(move_cnt);
+                stack.shrink(move_cnt);
+                if stack.is_empty() {
+                    *stack = ItemStack::empty();
+                    return true;
+                }
+            }
+        }
+    }
+    for slot in slots.iter_mut() {
+        if slot.is_empty() {
+            let take = stack.count().min(max);
+            let mut placed = stack.clone();
+            placed.set_count(take);
+            *slot = placed;
+            stack.shrink(take);
+            if stack.is_empty() {
+                *stack = ItemStack::empty();
+                return true;
+            }
+        }
+    }
+    stack.count() != before
+}
+
+/// Inserts `incoming` into destination `BlockEntityDataModel` respecting Vanilla side rules
+/// (`Furnace` top/side -> slot 0, bottom/other sides -> fuel slot 1; `BrewingStand` fuel/ing/bottles).
+pub fn transfer_one_to_be(
+    dst: &mut BlockEntityDataModel,
+    incoming: &mut ItemStack,
+    from_dir: Direction,
+) -> bool {
+    if incoming.is_empty() {
+        return false;
+    }
+    match dst {
+        BlockEntityDataModel::Chest { items, .. } => insert_stack_into_slots(items, incoming),
+        BlockEntityDataModel::Dispenser { items, .. } => insert_stack_into_slots(items, incoming),
+        BlockEntityDataModel::Hopper { items, .. } => insert_stack_into_slots(items, incoming),
+        BlockEntityDataModel::Furnace { items, .. } => {
+            if from_dir == Direction::Down {
+                // Inserted from top of furnace into input slot 0
+                insert_stack_into_slots(&mut items[0..1], incoming)
+            } else {
+                // Sides insert fuel into slot 1 when valid fuel
+                if fuel_burn_time(incoming) > 0 {
+                    insert_stack_into_slots(&mut items[1..2], incoming)
+                } else {
+                    false
+                }
+            }
+        }
+        BlockEntityDataModel::BrewingStand { items, .. } => {
+            if incoming.id == Identifier::vanilla("blaze_powder") {
+                insert_stack_into_slots(&mut items[4..5], incoming)
+            } else if from_dir == Direction::Down {
+                insert_stack_into_slots(&mut items[3..4], incoming)
+            } else {
+                insert_stack_into_slots(&mut items[0..3], incoming)
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Fast zero-allocation check on serialized NBT to decide whether a Furnace or BrewingStand
+/// currently needs ticking this tick (skipping chunk clones for idle empty blocks).
+pub fn tag_needs_be_tick(tag: &CompoundTag) -> bool {
+    tag_needs_be_tick_at_state(tag, None)
+}
+
+/// Variant of [`tag_needs_be_tick`] that also checks current blockstate flags (e.g.
+/// `BrewingStand` `has_bottle_*` or stale furnace `lit=true`) when the chunk block state is known.
+pub fn tag_needs_be_tick_at_state(tag: &CompoundTag, cur_state: Option<u16>) -> bool {
+    let Some(Tag::String(id_s)) = tag.get("id") else {
+        return false;
+    };
+    match id_s.as_str() {
+        Some("minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker") => {
+            if nbt_short(tag, "lit_time_remaining").unwrap_or(0) > 0
+                || nbt_short(tag, "cooking_time_spent").unwrap_or(0) > 0
+            {
+                return true;
+            }
+            if let Some(st) = cur_state
+                && get_state_property(st, "lit") == Some("true")
+            {
+                return true;
+            }
+            let Some(Tag::List(list)) = tag.get("Items") else {
+                return false;
+            };
+            let mut has_input = false;
+            let mut has_fuel = false;
+            for raw in &list.0 {
+                if let Tag::Compound(c) = raw
+                    && let Some(Tag::Byte(slot)) = c.get("Slot")
+                {
+                    if *slot == 0 {
+                        has_input = true;
+                    } else if *slot == 1 {
+                        has_fuel = true;
+                    }
+                }
+            }
+            has_input && has_fuel
+        }
+        Some("minecraft:brewing_stand") => {
+            if nbt_short(tag, "BrewTime").unwrap_or(0) > 0 {
+                return true;
+            }
+            let mut has_bottles = [false; 3];
+            let mut has_ing = false;
+            let mut has_powder = false;
+            if let Some(Tag::List(list)) = tag.get("Items") {
+                for raw in &list.0 {
+                    if let Tag::Compound(c) = raw
+                        && let Some(Tag::Byte(slot)) = c.get("Slot")
+                    {
+                        match *slot {
+                            0..=2 => has_bottles[*slot as usize] = true,
+                            3 => has_ing = true,
+                            4 => has_powder = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some(st) = cur_state
+                && block_name(st) == "minecraft:brewing_stand"
+            {
+                for (i, present) in has_bottles.into_iter().enumerate() {
+                    let prop = match i {
+                        0 => "has_bottle_0",
+                        1 => "has_bottle_1",
+                        _ => "has_bottle_2",
+                    };
+                    if (get_state_property(st, prop) == Some("true")) != present {
+                        return true;
+                    }
+                }
+            }
+            let fuel = match tag.get("Fuel") {
+                Some(Tag::Byte(b)) => i32::from(*b),
+                _ => nbt_int(tag, "Fuel").unwrap_or(0),
+            };
+            if fuel <= 0 && has_powder {
+                return true;
+            }
+            (has_bottles[0] || has_bottles[1] || has_bottles[2]) && has_ing && fuel > 0
+        }
+        _ => false,
+    }
+}
+
 pub fn encode_item_stack_nbt(slot: i8, stack: &ItemStack) -> CompoundTag {
     let mut item_tag = CompoundTag::new();
     item_tag.insert("Slot", Tag::Byte(slot));
@@ -887,8 +1102,18 @@ pub fn decode_item_stack_nbt(tag: &CompoundTag) -> Option<(i8, ItemStack)> {
                         } {
                             let eid = if let Some(rest) = k.strip_prefix("id:") {
                                 rest.parse::<i32>().unwrap_or(0)
+                            } else if let Some(id) = lux_data::synced_registries::ENCHANTMENT.id(k)
+                            {
+                                id
                             } else {
-                                0
+                                let norm = if k.contains(':') {
+                                    k.to_string()
+                                } else {
+                                    format!("minecraft:{k}")
+                                };
+                                lux_data::synced_registries::ENCHANTMENT
+                                    .id(&norm)
+                                    .unwrap_or(0)
                             };
                             list.push((eid, lvl));
                         }

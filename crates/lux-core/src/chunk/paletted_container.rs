@@ -77,15 +77,29 @@ enum Kind {
     Biomes,
 }
 
+enum GlobalMap<T: 'static> {
+    Static(&'static (dyn IdMap<T> + Send + Sync)),
+    Shared(Arc<dyn IdMap<T> + Send + Sync>),
+}
+
+impl<T: 'static> Clone for GlobalMap<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Static(r) => Self::Static(*r),
+            Self::Shared(arc) => Self::Shared(Arc::clone(arc)),
+        }
+    }
+}
+
 /// Size and palette policy of a container (blocks: 16³, biomes: 4³), plus the global map.
-pub struct Strategy<T> {
-    global_map: Arc<dyn IdMap<T> + Send + Sync>,
+pub struct Strategy<T: 'static> {
+    global_map: GlobalMap<T>,
     global_palette_bits_in_memory: i32,
     bits_per_axis: i32,
     kind: Kind,
 }
 
-impl<T> Clone for Strategy<T> {
+impl<T: 'static> Clone for Strategy<T> {
     fn clone(&self) -> Self {
         Strategy {
             global_map: self.global_map.clone(),
@@ -94,11 +108,15 @@ impl<T> Clone for Strategy<T> {
     }
 }
 
-impl<T> Strategy<T> {
+impl<T: 'static> Strategy<T> {
     // port: net.minecraft.world.level.chunk.Strategy#Strategy(IdMap,int) h=871fb442
-    fn new(global_map: Arc<dyn IdMap<T> + Send + Sync>, bits_per_axis: i32, kind: Kind) -> Self {
+    fn new(global_map: GlobalMap<T>, bits_per_axis: i32, kind: Kind) -> Self {
+        let size = match &global_map {
+            GlobalMap::Static(r) => r.size(),
+            GlobalMap::Shared(arc) => arc.size(),
+        };
         Strategy {
-            global_palette_bits_in_memory: mth::ceillog2(global_map.size()),
+            global_palette_bits_in_memory: mth::ceillog2(size),
             global_map,
             bits_per_axis,
             kind,
@@ -107,12 +125,22 @@ impl<T> Strategy<T> {
 
     // port: net.minecraft.world.level.chunk.Strategy#createForBlockStates h=31042bc5
     pub fn for_block_states(registry: Arc<dyn IdMap<T> + Send + Sync>) -> Self {
-        Self::new(registry, 4, Kind::BlockStates)
+        Self::new(GlobalMap::Shared(registry), 4, Kind::BlockStates)
+    }
+
+    /// Zero-refcount `BlockStates` strategy backed by a static global registry map.
+    pub fn for_static_block_states(registry: &'static (dyn IdMap<T> + Send + Sync)) -> Self {
+        Self::new(GlobalMap::Static(registry), 4, Kind::BlockStates)
     }
 
     // port: net.minecraft.world.level.chunk.Strategy#createForBiomes h=b0fd5287
     pub fn for_biomes(registry: Arc<dyn IdMap<T> + Send + Sync>) -> Self {
-        Self::new(registry, 2, Kind::Biomes)
+        Self::new(GlobalMap::Shared(registry), 2, Kind::Biomes)
+    }
+
+    /// Zero-refcount `Biomes` strategy backed by a static global registry map.
+    pub fn for_static_biomes(registry: &'static (dyn IdMap<T> + Send + Sync)) -> Self {
+        Self::new(GlobalMap::Static(registry), 2, Kind::Biomes)
     }
 
     // port: net.minecraft.world.level.chunk.Strategy#entryCount h=d1c58c7b
@@ -126,7 +154,10 @@ impl<T> Strategy<T> {
     }
 
     pub fn global_map(&self) -> &(dyn IdMap<T> + Send + Sync) {
-        &*self.global_map
+        match &self.global_map {
+            GlobalMap::Static(r) => *r,
+            GlobalMap::Shared(arc) => &**arc,
+        }
     }
 
     /// The per-strategy switch from `createForBlockStates` / `createForBiomes`.
@@ -192,12 +223,12 @@ fn no_resize<T: Debug>(r: Result<i32, i32>, value: T) -> i32 {
 }
 
 /// Section-sized array of `T` stored as palette ids in a `BitStorage`.
-pub struct PalettedContainer<T> {
+pub struct PalettedContainer<T: 'static> {
     strategy: Strategy<T>,
     data: Data<T>,
 }
 
-impl<T: Clone> Clone for PalettedContainer<T> {
+impl<T: Clone + 'static> Clone for PalettedContainer<T> {
     fn clone(&self) -> Self {
         PalettedContainer {
             strategy: self.strategy.clone(),
@@ -206,7 +237,7 @@ impl<T: Clone> Clone for PalettedContainer<T> {
     }
 }
 
-impl<T: Copy + Eq + Debug> PalettedContainer<T> {
+impl<T: Copy + Eq + Debug + 'static> PalettedContainer<T> {
     // port: net.minecraft.world.level.chunk.PalettedContainer#PalettedContainer(T,Strategy) h=0aaab73e
     pub fn new(initial: T, strategy: Strategy<T>) -> Self {
         let data = Self::fresh_data(&strategy, strategy.configuration_for_bit_count(0));
@@ -228,6 +259,51 @@ impl<T: Copy + Eq + Debug> PalettedContainer<T> {
                 BitStorage::Simple(SimpleBitStorage::new(bits, entries))
             },
             palette: configuration.create_palette(),
+        }
+    }
+
+    /// Constructs a populated container directly from pre-built palette values and bit storage,
+    /// bypassing element-by-element `get_and_set` lookups during worldgen and disk loads.
+    pub fn from_palette_and_storage(
+        strategy: Strategy<T>,
+        values: Vec<T>,
+        storage: SimpleBitStorage,
+    ) -> Self {
+        debug_assert!(!values.is_empty(), "palette cannot be empty");
+        debug_assert_eq!(storage.size(), strategy.entry_count());
+        if values.len() == 1 {
+            return Self::new(values[0], strategy);
+        }
+        let bits = storage.bits();
+        let configuration = strategy.configuration_for_bit_count(bits);
+        let palette = match configuration {
+            Configuration::Simple {
+                kind: PaletteKind::Linear,
+                ..
+            } => Palette::Linear {
+                bits: configuration.bits_in_memory(),
+                values,
+            },
+            Configuration::Simple {
+                kind: PaletteKind::HashMap,
+                ..
+            } => Palette::HashMap {
+                bits: configuration.bits_in_memory(),
+                values,
+            },
+            Configuration::Simple {
+                kind: PaletteKind::Single,
+                ..
+            } => Palette::Single(values.first().copied()),
+            Configuration::Global { .. } => Palette::Global,
+        };
+        Self {
+            strategy,
+            data: Data {
+                configuration,
+                storage: BitStorage::Simple(storage),
+                palette,
+            },
         }
     }
 

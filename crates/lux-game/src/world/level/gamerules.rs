@@ -1,6 +1,7 @@
 //! port: net.minecraft.world.level.gamerules.GameRules @26.3
 
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use indexmap::IndexMap;
 use lux_core::Identifier;
@@ -179,14 +180,33 @@ impl GameRules {
 }
 
 /// Concurrent wrapper shared across `RegionWorld`s and `CommandRuntime`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SharedGameRules {
     inner: RwLock<GameRules>,
+    epoch: AtomicU64,
+}
+
+impl Default for SharedGameRules {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SharedGameRules {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: RwLock::new(GameRules::default()),
+            epoch: AtomicU64::new(1),
+        }
+    }
+
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> GameRules {
+        self.inner.read().expect("gamerules lock").clone()
     }
 
     pub fn get(&self, key: &str) -> Option<RuleValue> {
@@ -202,10 +222,15 @@ impl SharedGameRules {
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<RuleValue, String> {
-        self.inner
+        let res = self
+            .inner
             .write()
             .expect("gamerules lock")
-            .set_from_str(key, value)
+            .set_from_str(key, value);
+        if res.is_ok() {
+            self.epoch.fetch_add(1, Ordering::Release);
+        }
+        res
     }
 
     pub fn wire_entries(&self) -> Vec<(Identifier, String)> {

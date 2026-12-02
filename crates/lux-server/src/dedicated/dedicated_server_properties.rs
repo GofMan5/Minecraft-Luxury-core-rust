@@ -103,7 +103,7 @@ impl Default for DedicatedServerProperties {
             threading_mode: def_rc.mode,
             tick_threads: def_rc.tick_threads,
             compute_threads: def_rc.compute_threads,
-            io_threads: (cpus / 4).clamp(2, 8),
+            io_threads: (cpus / 4).clamp(2, 16),
             region_shift: def_rc.region_shift,
             yggdrasil_url: DEFAULT_HAS_JOINED_URL.into(),
             operators: Vec::new(),

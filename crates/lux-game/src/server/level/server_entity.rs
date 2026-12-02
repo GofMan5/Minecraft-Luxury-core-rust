@@ -1,5 +1,7 @@
 //! port: net.minecraft.server.level.ServerEntity @26.3
 
+use std::sync::OnceLock;
+
 use lux_core::Vec3;
 use lux_data::builtin_registries::{ATTRIBUTE, ENTITY_TYPE};
 use lux_data::entity_data::{avatar as ad, entity as ed, living_entity as ld};
@@ -16,6 +18,14 @@ use crate::server::network::connection::ConnRef;
 
 const ENTITY_POSITION_EPSILON_SQ: f64 = 7.629_394_5E-6;
 
+#[inline]
+fn bundle_delimiter_frame() -> Option<&'static PreparedFrame> {
+    static DELIM: OnceLock<Option<PreparedFrame>> = OnceLock::new();
+    DELIM
+        .get_or_init(|| PreparedFrame::new(&BundleDelimiter).ok())
+        .as_ref()
+}
+
 /// `Math.round(double)`: half-up quantization for `VecDeltaCodec`.
 fn java_round(v: f64) -> i64 {
     let f = v.floor();
@@ -30,7 +40,6 @@ pub struct ServerEntity {
     pub last_sent_y_rot: Angle,
     pub last_sent_x_rot: Angle,
     pub last_sent_head_rot: Angle,
-    pub was_on_ground: bool,
     pub tick_count: i32,
     pub teleport_delay: i32,
     pub last_shared_flags: i8,
@@ -38,19 +47,18 @@ pub struct ServerEntity {
     pub last_health: f32,
     pub last_skin_parts: u8,
     pub last_main_hand: i32,
-    pub last_sim_data: Vec<EntityDataEntry>,
+    pub last_sim_version: u64,
 }
 
 impl ServerEntity {
     pub fn from_snapshot(snap: &EntitySnapshot) -> Self {
         Self {
             entity_id: snap.entity_id,
-            update_interval: if snap.is_player { 2 } else { 1 },
+            update_interval: if snap.is_player { 2 } else { 3 },
             base_pos: snap.pos,
             last_sent_y_rot: Angle::from_degrees(snap.y_rot),
             last_sent_x_rot: Angle::from_degrees(snap.x_rot),
             last_sent_head_rot: Angle::from_degrees(snap.y_head_rot),
-            was_on_ground: snap.on_ground,
             tick_count: 0,
             teleport_delay: 0,
             last_shared_flags: snap.shared_flags,
@@ -58,115 +66,128 @@ impl ServerEntity {
             last_health: snap.health,
             last_skin_parts: snap.skin_parts,
             last_main_hand: snap.main_hand as i32,
-            last_sim_data: snap.sim_data.clone(),
+            last_sim_version: snap.sim_data_version,
         }
     }
 
-    /// Builds and sends the vanilla pairing bundle (`docs/protocol/05` §2.13).
+    /// Builds and sends the vanilla pairing bundle (`docs/protocol/05` §2.13), sharing the
+    /// serialized `AddEntity` + `SetEntityData` + `UpdateAttributes` frames across all viewers.
     // port: net.minecraft.server.level.ServerEntity#addPairing h=3abb4e53
     pub fn send_pairing(viewer: &ConnRef, target: &EntitySnapshot) {
-        let entity_type = if target.is_player {
-            ENTITY_TYPE
-                .id("minecraft:player")
-                .expect("minecraft:player entity type")
-        } else {
-            target.entity_type_id
-        };
+        let frames = target.pairing_packets_or_init(|| {
+            let entity_type = if target.is_player {
+                ENTITY_TYPE
+                    .id("minecraft:player")
+                    .expect("minecraft:player entity type")
+            } else {
+                target.entity_type_id
+            };
 
-        let mut data_items = Vec::new();
-        if target.is_player {
-            if target.shared_flags != 0 {
+            let mut data_items = Vec::new();
+            if target.is_player {
+                if target.shared_flags != 0 {
+                    data_items.push(EntityDataEntry {
+                        index: ed::DATA_SHARED_FLAGS_ID.id,
+                        serializer: ed::DATA_SHARED_FLAGS_ID.serializer,
+                        value: EntityDataValue::Byte(target.shared_flags),
+                    });
+                }
+                if target.pose != 0 {
+                    data_items.push(EntityDataEntry {
+                        index: ed::DATA_POSE.id,
+                        serializer: ed::DATA_POSE.serializer,
+                        value: EntityDataValue::VarInt(target.pose),
+                    });
+                }
                 data_items.push(EntityDataEntry {
-                    index: ed::DATA_SHARED_FLAGS_ID.id,
-                    serializer: ed::DATA_SHARED_FLAGS_ID.serializer,
-                    value: EntityDataValue::Byte(target.shared_flags),
+                    index: ld::DATA_HEALTH_ID.id,
+                    serializer: ld::DATA_HEALTH_ID.serializer,
+                    value: EntityDataValue::Float(target.health),
                 });
+                if target.main_hand as i32 != 1 {
+                    data_items.push(EntityDataEntry {
+                        index: ad::DATA_PLAYER_MAIN_HAND.id,
+                        serializer: ad::DATA_PLAYER_MAIN_HAND.serializer,
+                        value: EntityDataValue::VarInt(target.main_hand as i32),
+                    });
+                }
+                if target.skin_parts != 0 {
+                    data_items.push(EntityDataEntry {
+                        index: ad::DATA_PLAYER_MODE_CUSTOMISATION.id,
+                        serializer: ad::DATA_PLAYER_MODE_CUSTOMISATION.serializer,
+                        value: EntityDataValue::Byte(target.skin_parts as i8),
+                    });
+                }
+            } else if !target.sim_data.is_empty() {
+                data_items.extend_from_slice(&target.sim_data);
             }
-            if target.pose != 0 {
-                data_items.push(EntityDataEntry {
-                    index: ed::DATA_POSE.id,
-                    serializer: ed::DATA_POSE.serializer,
-                    value: EntityDataValue::VarInt(target.pose),
-                });
-            }
-            data_items.push(EntityDataEntry {
-                index: ld::DATA_HEALTH_ID.id,
-                serializer: ld::DATA_HEALTH_ID.serializer,
-                value: EntityDataValue::Float(target.health),
-            });
-            if target.main_hand as i32 != 1 {
-                data_items.push(EntityDataEntry {
-                    index: ad::DATA_PLAYER_MAIN_HAND.id,
-                    serializer: ad::DATA_PLAYER_MAIN_HAND.serializer,
-                    value: EntityDataValue::VarInt(target.main_hand as i32),
-                });
-            }
-            if target.skin_parts != 0 {
-                data_items.push(EntityDataEntry {
-                    index: ad::DATA_PLAYER_MODE_CUSTOMISATION.id,
-                    serializer: ad::DATA_PLAYER_MODE_CUSTOMISATION.serializer,
-                    value: EntityDataValue::Byte(target.skin_parts as i8),
-                });
-            }
-        } else {
-            data_items.clone_from(&target.sim_data);
-        }
 
-        let mut attrs = Vec::new();
-        if target.is_player {
-            if let Some(max_hp) = ATTRIBUTE.id("minecraft:max_health") {
-                attrs.push(AttributeSnapshot {
-                    attribute: max_hp,
-                    base: 20.0,
-                    modifiers: Vec::new(),
-                });
+            let mut attrs = Vec::new();
+            if target.is_player {
+                if let Some(max_hp) = ATTRIBUTE.id("minecraft:max_health") {
+                    attrs.push(AttributeSnapshot {
+                        attribute: max_hp,
+                        base: 20.0,
+                        modifiers: Vec::new(),
+                    });
+                }
+                if let Some(speed) = ATTRIBUTE.id("minecraft:movement_speed") {
+                    attrs.push(AttributeSnapshot {
+                        attribute: speed,
+                        base: 0.1,
+                        modifiers: Vec::new(),
+                    });
+                }
             }
-            if let Some(speed) = ATTRIBUTE.id("minecraft:movement_speed") {
-                attrs.push(AttributeSnapshot {
-                    attribute: speed,
-                    base: 0.1,
-                    modifiers: Vec::new(),
-                });
-            }
-        }
 
-        let send_pkt = |f: Result<PreparedFrame, _>| {
-            if let Ok(frame) = f {
-                viewer.send(frame);
-            }
-        };
-
-        send_pkt(PreparedFrame::new(&BundleDelimiter));
-        send_pkt(PreparedFrame::new(&AddEntity {
-            id: target.entity_id,
-            uuid: target.uuid,
-            entity_type,
-            x: target.pos.x,
-            y: target.pos.y,
-            z: target.pos.z,
-            movement: LpVec3([
-                target.delta_movement.x,
-                target.delta_movement.y,
-                target.delta_movement.z,
-            ]),
-            x_rot: Angle::from_degrees(target.x_rot),
-            y_rot: Angle::from_degrees(target.y_rot),
-            y_head_rot: Angle::from_degrees(target.y_head_rot),
-            data: target.extra_data,
-        }));
-        if !data_items.is_empty() {
-            send_pkt(PreparedFrame::new(&SetEntityData {
+            let mut built = Vec::with_capacity(3);
+            if let Ok(f) = PreparedFrame::new(&AddEntity {
                 id: target.entity_id,
-                items: data_items,
-            }));
+                uuid: target.uuid,
+                entity_type,
+                x: target.pos.x,
+                y: target.pos.y,
+                z: target.pos.z,
+                movement: LpVec3([
+                    target.delta_movement.x,
+                    target.delta_movement.y,
+                    target.delta_movement.z,
+                ]),
+                x_rot: Angle::from_degrees(target.x_rot),
+                y_rot: Angle::from_degrees(target.y_rot),
+                y_head_rot: Angle::from_degrees(target.y_head_rot),
+                data: target.extra_data,
+            }) {
+                built.push(f);
+            }
+            if !data_items.is_empty()
+                && let Ok(f) = PreparedFrame::new(&SetEntityData {
+                    id: target.entity_id,
+                    items: data_items,
+                })
+            {
+                built.push(f);
+            }
+            if !attrs.is_empty()
+                && let Ok(f) = PreparedFrame::new(&UpdateAttributes {
+                    entity_id: target.entity_id,
+                    attributes: attrs,
+                })
+            {
+                built.push(f);
+            }
+            built
+        });
+
+        if let Some(delim) = bundle_delimiter_frame() {
+            viewer.send(delim.clone());
         }
-        if !attrs.is_empty() {
-            send_pkt(PreparedFrame::new(&UpdateAttributes {
-                entity_id: target.entity_id,
-                attributes: attrs,
-            }));
+        for frame in frames {
+            viewer.send(frame.clone());
         }
-        send_pkt(PreparedFrame::new(&BundleDelimiter));
+        if let Some(delim) = bundle_delimiter_frame() {
+            viewer.send(delim.clone());
+        }
     }
 
     // port: net.minecraft.server.level.ServerEntity#removePairing h=86d4643c
@@ -223,9 +244,9 @@ impl ServerEntity {
                     value: EntityDataValue::Byte(target.skin_parts as i8),
                 });
             }
-        } else if target.sim_data != self.last_sim_data {
-            self.last_sim_data.clone_from(&target.sim_data);
-            dirty_data.clone_from(&target.sim_data);
+        } else if target.sim_data_version != self.last_sim_version {
+            dirty_data.extend_from_slice(&target.sim_data);
+            self.last_sim_version = target.sim_data_version;
         }
 
         if self.tick_count % self.update_interval == 0 || !dirty_data.is_empty() {
@@ -241,12 +262,11 @@ impl ServerEntity {
             let dy = target.pos.y - self.base_pos.y;
             let dz = target.pos.z - self.base_pos.z;
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            let pos_changed = dist_sq >= ENTITY_POSITION_EPSILON_SQ || self.tick_count % 60 == 0;
+            let pos_changed = dist_sq >= ENTITY_POSITION_EPSILON_SQ;
 
-            let force_sync = self.teleport_delay > 400 || target.on_ground != self.was_on_ground;
+            let force_sync = self.teleport_delay > 400;
 
             if force_sync {
-                self.was_on_ground = target.on_ground;
                 self.teleport_delay = 0;
                 if let Ok(f) = PreparedFrame::new(&EntityPositionSync {
                     id: target.entity_id,

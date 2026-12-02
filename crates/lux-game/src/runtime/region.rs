@@ -26,7 +26,7 @@ use crate::commands::command_source_stack::{
     AdvancementMode, AttributeAction, CommandRuntime, CommandSourceStack,
 };
 use crate::commands::commands::Commands;
-use crate::runtime::chunk_store::ShardedChunkStore;
+use crate::runtime::chunk_store::{ChunkBlockReader, ShardedChunkStore};
 use crate::runtime::compute_pool::ComputePool;
 use crate::runtime::entity_dir::ShardedEntityDirectory;
 use crate::server::level::chunk_map::{
@@ -53,7 +53,7 @@ use crate::world::inventory::player_inventory::PlayerInventory;
 use crate::world::item::alchemy::potion_effects;
 use crate::world::item::crafting::RecipeBook;
 use crate::world::item::enchantment::apply_enchantments_to_stack;
-use crate::world::item::item_props::{attack_damage, food_properties, hurt_item};
+use crate::world::item::item_props::{food_properties, hurt_item};
 use crate::world::level::block::block_entities::BlockEntityDataModel;
 use crate::world::level::block_state_props::{
     block_name, block_registry_id, default_state_by_name,
@@ -100,8 +100,8 @@ impl Default for RegionConfig {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let io_reserve = (cpus / 4).max(1);
-        let tick_threads = cpus.saturating_sub(io_reserve).clamp(2, 32);
+        let io_reserve = (cpus / 4).clamp(1, 16);
+        let tick_threads = cpus.saturating_sub(io_reserve).clamp(2, 64);
         Self {
             region_shift: 4,
             mode: ThreadingMode::Regional,
@@ -113,13 +113,35 @@ impl Default for RegionConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RegionCoord {
+    pub dim_id: u16,
     pub rx: i32,
     pub rz: i32,
 }
 
 impl RegionCoord {
+    #[inline]
+    pub const fn new(dim_id: u16, rx: i32, rz: i32) -> Self {
+        Self { dim_id, rx, rz }
+    }
+
+    #[inline]
+    pub const fn overworld(rx: i32, rz: i32) -> Self {
+        Self { dim_id: 0, rx, rz }
+    }
+
+    #[inline]
     pub fn from_chunk(chunk: ChunkPos, shift: u8) -> Self {
         Self {
+            dim_id: 0,
+            rx: chunk.x >> shift,
+            rz: chunk.z >> shift,
+        }
+    }
+
+    #[inline]
+    pub fn from_chunk_dim(dim_id: u16, chunk: ChunkPos, shift: u8) -> Self {
+        Self {
+            dim_id,
             rx: chunk.x >> shift,
             rz: chunk.z >> shift,
         }
@@ -144,6 +166,12 @@ pub struct ServerMetrics {
     pub packets_routed: AtomicU64,
     _pad3: CachePad,
     pub last_tick_nanos: AtomicU64,
+    _pad4: CachePad,
+    pub region_tick_nanos_total: AtomicU64,
+    _pad5: CachePad,
+    pub coordinator_ticks_total: AtomicU64,
+    _pad6: CachePad,
+    pub coordinator_tick_nanos: AtomicU64,
 }
 
 impl ServerMetrics {
@@ -162,6 +190,7 @@ pub enum RegionMsg {
     SpawnPlayer(Box<ServerPlayer>),
     HandoffPlayer(Box<ServerPlayer>),
     RemovePlayer(ConnId),
+    RemovePlayerForReconfigure(ConnId),
     TeleportPlayer {
         uuid: Uuid,
         pos: Vec3,
@@ -175,6 +204,18 @@ pub enum RegionMsg {
         x_rot: f32,
         kind: DamageKind,
         amount: f32,
+    },
+    SwitchDimension {
+        uuid: Uuid,
+        target_dim_id: u16,
+        target_dim: Identifier,
+        dim_type: i32,
+        obfuscated_seed: i64,
+        sea_level: i32,
+        pos: Vec3,
+        bossbar_frame: Option<PreparedFrame>,
+        pre_chunks: Vec<(ChunkPos, PreparedFrame)>,
+        border_frame: Option<PreparedFrame>,
     },
     SetGameMode {
         uuid: Uuid,
@@ -221,6 +262,16 @@ pub enum RegionMsg {
     SyncBlockContainerViewers {
         pos: BlockPos,
     },
+    HopperPushItem {
+        src_pos: BlockPos,
+        dst_pos: BlockPos,
+        facing: lux_core::Direction,
+        stack: ItemStack,
+    },
+    HopperReturnItem {
+        src_pos: BlockPos,
+        stack: ItemStack,
+    },
     SpawnSimEntity(Box<SimEntity>),
     HandoffSimEntity(Box<SimEntity>),
     KillSimEntity {
@@ -228,6 +279,12 @@ pub enum RegionMsg {
     },
     DamagePlayer {
         target_uuid: Uuid,
+        source: DamageSource,
+        amount: f32,
+        knockback: Vec3,
+    },
+    DamageMob {
+        entity_id: i32,
         source: DamageSource,
         amount: f32,
         knockback: Vec3,
@@ -369,9 +426,29 @@ pub trait RegionRouter: Send + Sync {
     fn emit_global(&self, event: GlobalEvent);
 }
 
+/// Reusable scratch buffers for `RegionWorld::tick`, avoiding per-tick heap allocations.
+#[derive(Default)]
+pub struct RegionTickScratch {
+    pub conn_ids: Vec<ConnId>,
+    pub status_deaths: Vec<(ConnId, DamageKind)>,
+    pub starve_hits: Vec<ConnId>,
+    pub portal_transfers: Vec<(Uuid, Identifier, Vec3)>,
+    pub migrating: Vec<(ConnId, RegionCoord)>,
+    pub active_chunks: IndexSet<ChunkPos>,
+    pub pending_effects: Vec<BlockActionEffects>,
+    pub sim_ids: Vec<i32>,
+    pub removed_sim: Vec<i32>,
+    pub handoff_sim: Vec<(i32, RegionCoord)>,
+    pub hit_targets: Vec<SimHitTarget>,
+    pub ai_targets: Vec<AiTargetCandidate>,
+    pub breed_mates: Vec<AiBreedCandidate>,
+    pub player_positions: Vec<Vec3>,
+}
+
 /// Owned spatial region (`ServerLevel` slice) ticked exclusively by one worker thread at a time.
 pub struct RegionWorld {
     pub coord: RegionCoord,
+    pub dimension: Identifier,
     pub inbox: Arc<RegionInbox>,
     pub players: IndexMap<ConnId, ServerPlayer>,
     pub entities: IndexMap<i32, SimEntity>,
@@ -402,6 +479,11 @@ pub struct RegionWorld {
     pub cached_pack_epoch: u64,
     pub cached_pack: Option<Arc<VanillaPack>>,
     pub cached_recipes: Option<Arc<RecipeBook>>,
+    pub cached_rules_epoch: u64,
+    pub cached_natural_regen: bool,
+    pub cached_spawn_mobs: bool,
+    pub routed_this_tick: u64,
+    pub scratch: RegionTickScratch,
     pub maps: Arc<SharedMapStorage>,
     pub router: Arc<dyn RegionRouter>,
     pub metrics: Arc<ServerMetrics>,
@@ -409,6 +491,43 @@ pub struct RegionWorld {
 }
 
 impl RegionWorld {
+    #[inline]
+    fn is_pos_local(&self, pos: BlockPos) -> bool {
+        RegionCoord::from_chunk_dim(
+            self.coord.dim_id,
+            ChunkPos::new(pos.x >> 4, pos.z >> 4),
+            self.region_shift,
+        ) == self.coord
+    }
+
+    #[inline]
+    fn should_fan_out_players(&self, count: usize) -> bool {
+        let workers = self.compute_pool.worker_count();
+        if workers <= 1 {
+            return false;
+        }
+        count >= 512
+            || (count >= 128 && self.metrics.active_tick_workers.load(Ordering::Relaxed) <= 2)
+    }
+
+    #[inline]
+    fn take_player(&mut self, cid: ConnId) -> Option<ServerPlayer> {
+        if self.compute_pool.worker_count() > 0 || self.players.len() > 64 {
+            self.players.swap_remove(&cid)
+        } else {
+            self.players.shift_remove(&cid)
+        }
+    }
+
+    #[inline]
+    fn take_sim_entity(&mut self, eid: i32) -> Option<SimEntity> {
+        if self.compute_pool.worker_count() > 0 || self.entities.len() > 256 {
+            self.entities.swap_remove(&eid)
+        } else {
+            self.entities.shift_remove(&eid)
+        }
+    }
+
     pub fn player_count(&self) -> usize {
         self.players.len()
     }
@@ -432,6 +551,29 @@ impl RegionWorld {
         )
     }
 
+    #[inline]
+    fn ensure_gamerules_cached(&mut self) -> (bool, bool) {
+        let gr = self.command_runtime.gamerules();
+        let ep = gr.epoch();
+        if ep != self.cached_rules_epoch {
+            let snap = gr.snapshot();
+            self.cached_natural_regen = snap.get_bool("natural_health_regeneration");
+            self.cached_spawn_mobs = snap.get_bool("spawn_mobs");
+            self.cached_rules_epoch = ep;
+        }
+        (self.cached_natural_regen, self.cached_spawn_mobs)
+    }
+
+    #[inline]
+    fn flush_routed_metrics(&mut self) {
+        if self.routed_this_tick > 0 {
+            self.metrics
+                .packets_routed
+                .fetch_add(self.routed_this_tick, Ordering::Relaxed);
+            self.routed_this_tick = 0;
+        }
+    }
+
     /// Runs one 20 TPS tick for this spatial region with exclusive ownership (`&mut self`).
     pub fn tick(&mut self) {
         self.tick_count = self.tick_count.wrapping_add(1);
@@ -441,96 +583,261 @@ impl RegionWorld {
 
         // 1. Drain inbound messages (packets, spawns, cross-region handoffs, removals)
         let messages = self.inbox.drain_all();
-        for msg in messages {
-            self.process_message(msg);
-        }
+        self.process_step1_messages(messages);
 
         if self.players.is_empty()
             && self.entities.is_empty()
             && self.ticks.is_empty()
             && self.active_moving_pistons.is_empty()
         {
+            self.flush_routed_metrics();
             self.idle_ticks += 1;
             return;
         }
         self.idle_ticks = 0;
 
         // 2. Entity & connection tick for every owned player (double-tick preserved: tick + do_tick)
-        let conn_ids: Vec<ConnId> = self.players.keys().copied().collect();
-        let mut status_deaths: Vec<(ConnId, DamageKind)> = Vec::new();
-        let mut starve_hits: Vec<ConnId> = Vec::new();
-        let mut portal_transfers: Vec<(Uuid, lux_core::Identifier, Vec3)> = Vec::new();
-        let natural_regen = self
-            .command_runtime
-            .gamerules()
-            .get_bool("natural_regeneration");
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.conn_ids.clear();
+        scratch.status_deaths.clear();
+        scratch.starve_hits.clear();
+        scratch.portal_transfers.clear();
+        scratch.migrating.clear();
+        scratch.active_chunks.clear();
+        scratch.pending_effects.clear();
+        scratch.sim_ids.clear();
+        scratch.removed_sim.clear();
+        scratch.handoff_sim.clear();
+        scratch.hit_targets.clear();
+        scratch.ai_targets.clear();
+        scratch.breed_mates.clear();
+        scratch.player_positions.clear();
+
+        let (natural_regen, do_mob_spawning) = self.ensure_gamerules_cached();
         let (pack_snap, recipes) = self.ensure_pack_cached();
-        for cid in &conn_ids {
-            if let Some(p) = self.players.get_mut(cid) {
-                if p.portal_cooldown > 0 {
-                    p.portal_cooldown -= 1;
-                } else if let Some(portal_kind) = crate::world::level::portal::is_standing_in_portal(
-                    &self.chunks,
-                    p.player.living.entity.pos,
-                ) {
-                    p.portal_cooldown = 300;
-                    let cur_dim = self.command_runtime.player_dimension(p.uuid());
-                    let next_dim = if portal_kind == "minecraft:end_portal" {
-                        if cur_dim.path() == "the_end" {
-                            lux_core::Identifier::vanilla("overworld")
-                        } else {
-                            lux_core::Identifier::vanilla("the_end")
-                        }
-                    } else if cur_dim.path() == "the_nether" {
-                        lux_core::Identifier::vanilla("overworld")
+        let parallel_workers = self.compute_pool.worker_count();
+        type PlayerShardSlots = Arc<Mutex<Vec<Option<Vec<(ConnId, ServerPlayer)>>>>>;
+        type PortalTransfers = Vec<(Uuid, Identifier, Vec3)>;
+        type Step2EffectLists = (
+            Vec<(ConnId, DamageKind)>,
+            Vec<ConnId>,
+            PortalTransfers,
+            Vec<(ConnId, RegionCoord)>,
+        );
+        if self.should_fan_out_players(self.players.len()) {
+            let allow_nether = self.command_runtime.allow_nether();
+            let half_border = self.command_runtime.world_border_get() * 0.5;
+            let all_players: Vec<(ConnId, ServerPlayer)> = self.players.drain(..).collect();
+            let chunk_size = (all_players.len() / parallel_workers.max(1)).clamp(32, 128);
+            let total = all_players.len();
+            let num_shards = total.div_ceil(chunk_size);
+            let slots: PlayerShardSlots =
+                Arc::new(Mutex::new((0..num_shards).map(|_| None).collect()));
+            let eff_lists: Arc<Mutex<Step2EffectLists>> =
+                Arc::new(Mutex::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())));
+            let mut it = all_players.into_iter();
+            let mut batches = Vec::with_capacity(num_shards);
+            for s_idx in 0..num_shards {
+                let mut part = Vec::with_capacity(chunk_size);
+                for _ in 0..chunk_size {
+                    if let Some(kv) = it.next() {
+                        part.push(kv);
                     } else {
-                        lux_core::Identifier::vanilla("the_nether")
-                    };
-                    if next_dim.path() != "the_nether" || self.command_runtime.allow_nether() {
-                        let half_border = self.command_runtime.world_border_get() * 0.5;
-                        let dest = crate::world::level::portal::compute_portal_destination(
-                            &cur_dim,
-                            p.player.living.entity.pos,
-                            &next_dim,
-                            half_border,
-                        );
-                        portal_transfers.push((p.uuid(), next_dim, dest));
+                        break;
                     }
                 }
-                let (expired, hp_changed, fatal_wither) = p.tick();
-                for eff_id in expired {
-                    p.send_effect_remove(eff_id);
+                let chunks = Arc::clone(&self.chunks);
+                let entity_dir = Arc::clone(&self.entity_dir);
+                let adv = Arc::clone(&pack_snap);
+                let coord = self.coord;
+                let shift = self.region_shift;
+                let slots_ref = Arc::clone(&slots);
+                let eff_ref = Arc::clone(&eff_lists);
+                batches.push(move || {
+                    let mut deaths = Vec::new();
+                    let mut starve = Vec::new();
+                    let mut portals = Vec::new();
+                    let mut migs = Vec::new();
+                    for (cid, p) in &mut part {
+                        if p.portal_cooldown > 0 {
+                            p.portal_cooldown -= 1;
+                        } else if let Some(portal_kind) =
+                            crate::world::level::portal::is_standing_in_portal(
+                                &chunks,
+                                p.player.living.entity.pos,
+                            )
+                        {
+                            p.portal_cooldown = 300;
+                            let cur_dim = p.dimension.clone();
+                            let next_dim = if portal_kind == "minecraft:end_portal" {
+                                if cur_dim.path() == "the_end" {
+                                    Identifier::vanilla("overworld")
+                                } else {
+                                    Identifier::vanilla("the_end")
+                                }
+                            } else if cur_dim.path() == "the_nether" {
+                                Identifier::vanilla("overworld")
+                            } else {
+                                Identifier::vanilla("the_nether")
+                            };
+                            if next_dim.path() != "the_nether" || allow_nether {
+                                let dest = crate::world::level::portal::compute_portal_destination(
+                                    &cur_dim,
+                                    p.player.living.entity.pos,
+                                    &next_dim,
+                                    half_border,
+                                );
+                                portals.push((p.uuid(), next_dim, dest));
+                            }
+                        }
+                        let (expired, hp_changed, fatal_wither) = p.tick();
+                        for eff_id in expired {
+                            p.send_effect_remove(eff_id);
+                        }
+                        let (food_sync, stv) =
+                            if matches!(p.game_mode, GameType::Survival | GameType::Adventure) {
+                                p.player.tick_food(natural_regen, 2)
+                            } else {
+                                (false, false)
+                            };
+                        if (hp_changed || food_sync) && !fatal_wither {
+                            p.sync_health();
+                        }
+                        if stv {
+                            starve.push(*cid);
+                        }
+                        p.sync_attributes();
+                        if fatal_wither {
+                            deaths.push((*cid, DamageKind::Wither));
+                        }
+                        p.sync_dirty_stats();
+                        p.sync_advancements_delta(&adv.advancements);
+                        p.do_tick();
+                        p.conn.suspend_flushing();
+                        if p.conn.is_connected() && !p.player.living.entity.removed {
+                            p.publish_snapshot(&entity_dir);
+                            let target_region = RegionCoord::from_chunk_dim(
+                                coord.dim_id,
+                                p.player.living.entity.chunk_pos(),
+                                shift,
+                            );
+                            if target_region != coord {
+                                migs.push((*cid, target_region));
+                            }
+                        }
+                    }
+                    slots_ref.lock().expect("slots lock")[s_idx] = Some(part);
+                    let mut el = eff_ref.lock().expect("eff lock");
+                    el.0.extend(deaths);
+                    el.1.extend(starve);
+                    el.2.extend(portals);
+                    el.3.extend(migs);
+                });
+            }
+            self.compute_pool.scope_batch_priority(batches);
+            let mut merged = slots.lock().expect("slots lock");
+            for slot in merged.iter_mut() {
+                if let Some(part) = slot.take() {
+                    for (cid, p) in part {
+                        self.players.insert(cid, p);
+                    }
                 }
-                let (food_sync, starve) =
-                    if matches!(p.game_mode, GameType::Survival | GameType::Adventure) {
-                        p.player.tick_food(natural_regen, 2)
-                    } else {
-                        (false, false)
-                    };
-                if (hp_changed || food_sync) && !fatal_wither {
-                    p.sync_health();
+            }
+            let mut el = eff_lists.lock().expect("eff lock");
+            scratch.status_deaths.append(&mut el.0);
+            scratch.starve_hits.append(&mut el.1);
+            scratch.portal_transfers.append(&mut el.2);
+            scratch.migrating.append(&mut el.3);
+        } else {
+            scratch.conn_ids.extend(self.players.keys().copied());
+            for &cid in &scratch.conn_ids {
+                if let Some(p) = self.players.get_mut(&cid) {
+                    if p.portal_cooldown > 0 {
+                        p.portal_cooldown -= 1;
+                    } else if let Some(portal_kind) =
+                        crate::world::level::portal::is_standing_in_portal(
+                            &self.chunks,
+                            p.player.living.entity.pos,
+                        )
+                    {
+                        p.portal_cooldown = 300;
+                        let cur_dim = self.command_runtime.player_dimension(p.uuid());
+                        let next_dim = if portal_kind == "minecraft:end_portal" {
+                            if cur_dim.path() == "the_end" {
+                                Identifier::vanilla("overworld")
+                            } else {
+                                Identifier::vanilla("the_end")
+                            }
+                        } else if cur_dim.path() == "the_nether" {
+                            Identifier::vanilla("overworld")
+                        } else {
+                            Identifier::vanilla("the_nether")
+                        };
+                        if next_dim.path() != "the_nether" || self.command_runtime.allow_nether() {
+                            let half_border = self.command_runtime.world_border_get() * 0.5;
+                            let dest = crate::world::level::portal::compute_portal_destination(
+                                &cur_dim,
+                                p.player.living.entity.pos,
+                                &next_dim,
+                                half_border,
+                            );
+                            scratch.portal_transfers.push((p.uuid(), next_dim, dest));
+                        }
+                    }
+                    let (expired, hp_changed, fatal_wither) = p.tick();
+                    for eff_id in expired {
+                        p.send_effect_remove(eff_id);
+                    }
+                    let (food_sync, starve) =
+                        if matches!(p.game_mode, GameType::Survival | GameType::Adventure) {
+                            p.player.tick_food(natural_regen, 2)
+                        } else {
+                            (false, false)
+                        };
+                    if (hp_changed || food_sync) && !fatal_wither {
+                        p.sync_health();
+                    }
+                    if starve {
+                        scratch.starve_hits.push(cid);
+                    }
+                    p.sync_attributes();
+                    if fatal_wither {
+                        scratch.status_deaths.push((cid, DamageKind::Wither));
+                    }
+                    p.sync_dirty_stats();
+                    p.sync_advancements_delta(&pack_snap.advancements);
+                    p.do_tick();
+                    p.conn.suspend_flushing();
                 }
-                if starve {
-                    starve_hits.push(*cid);
+            }
+
+            // 3. Publish fresh snapshots to ShardedEntityDirectory + check cross-region migrations
+            for &cid in &scratch.conn_ids {
+                if let Some(p) = self.players.get_mut(&cid) {
+                    if !p.conn.is_connected() || p.player.living.entity.removed {
+                        continue;
+                    }
+                    p.publish_snapshot(&self.entity_dir);
+
+                    let target_region = RegionCoord::from_chunk_dim(
+                        self.coord.dim_id,
+                        p.player.living.entity.chunk_pos(),
+                        self.region_shift,
+                    );
+                    if target_region != self.coord {
+                        scratch.migrating.push((cid, target_region));
+                    }
                 }
-                p.sync_attributes();
-                if fatal_wither {
-                    status_deaths.push((*cid, DamageKind::Wither));
-                }
-                p.sync_dirty_stats();
-                p.sync_advancements_delta(&pack_snap.advancements);
-                p.do_tick();
-                p.conn.suspend_flushing();
             }
         }
-        for (uuid, next_dim, dest) in portal_transfers {
+        for (uuid, next_dim, dest) in scratch.portal_transfers.drain(..) {
             self.command_runtime
                 .teleport_dimension(uuid, next_dim, dest);
         }
-        for (cid, kind) in status_deaths {
+        for (cid, kind) in scratch.status_deaths.drain(..) {
             self.apply_damage_local(cid, &DamageSource::simple(kind), f32::MAX / 4.0, Vec3::ZERO);
         }
-        for cid in starve_hits {
+        for cid in scratch.starve_hits.drain(..) {
             self.apply_damage_local(
                 cid,
                 &DamageSource::simple(DamageKind::Starve),
@@ -539,26 +846,8 @@ impl RegionWorld {
             );
         }
 
-        // 3. Publish fresh snapshots to ShardedEntityDirectory + check cross-region migrations
-        let mut migrating: Vec<(ConnId, RegionCoord)> = Vec::new();
-        for cid in &conn_ids {
-            if let Some(p) = self.players.get_mut(cid) {
-                if !p.conn.is_connected() || p.player.living.entity.removed {
-                    continue;
-                }
-                let snap = p.snapshot();
-                self.entity_dir.upsert(snap);
-
-                let target_region =
-                    RegionCoord::from_chunk(p.player.living.entity.chunk_pos(), self.region_shift);
-                if target_region != self.coord {
-                    migrating.push((*cid, target_region));
-                }
-            }
-        }
-
-        for (cid, target) in migrating {
-            if let Some(mut player) = self.players.shift_remove(&cid) {
+        for (cid, target) in scratch.migrating.drain(..) {
+            if let Some(mut player) = self.take_player(cid) {
                 player.conn.resume_flushing();
                 player.received_position_this_client_tick = false;
                 self.metrics
@@ -569,7 +858,8 @@ impl RegionWorld {
                 // atomic region route so subsequent packets never overtake HandoffPlayer.
                 self.router
                     .send_to_region(target, RegionMsg::HandoffPlayer(Box::new(player)));
-                conn.common().set_region(target.rx, target.rz);
+                conn.common()
+                    .set_region_dim(target.dim_id, target.rx, target.rz);
             }
         }
 
@@ -613,10 +903,21 @@ impl RegionWorld {
                     let held = p.player.held_item();
                     let holding_bare = if held.is_empty() {
                         None
-                    } else if held.id.namespace() == lux_core::identifier::DEFAULT_NAMESPACE {
-                        Some(held.id.path().to_string())
+                    } else if held.id.namespace() == lux_core::identifier::DEFAULT_NAMESPACE
+                        && held.id.path().len() <= 118
+                    {
+                        let mut buf = [0u8; 128];
+                        let pfx = b"minecraft:";
+                        let path = held.id.path().as_bytes();
+                        buf[..pfx.len()].copy_from_slice(pfx);
+                        buf[pfx.len()..pfx.len() + path.len()].copy_from_slice(path);
+                        std::str::from_utf8(&buf[..pfx.len() + path.len()])
+                            .ok()
+                            .and_then(|full| lux_data::builtin_registries::ITEM.id(full))
+                            .and_then(|id| lux_data::builtin_registries::ITEM.name(id))
+                            .map(|s| s.strip_prefix("minecraft:").unwrap_or(s))
                     } else {
-                        Some(String::new())
+                        None
                     };
                     ai_targets.push(AiTargetCandidate {
                         entity_id: p.entity_id(),
@@ -707,25 +1008,29 @@ impl RegionWorld {
                             ent.entity.removed = true;
                         }
                     } else {
-                        ent.tick(&self.chunks, &hit_targets, &mut sim_effects);
+                        ent.tick(&mut chunk_reader, &hit_targets, &mut sim_effects);
                     }
                     if ent.entity.removed {
                         removed_sim.push(sid);
                     } else {
                         ent.publish_snapshot(&self.entity_dir);
-                        let next_region =
-                            RegionCoord::from_chunk(ent.chunk_pos(), self.region_shift);
+                        let next_region = RegionCoord::from_chunk_dim(
+                            self.coord.dim_id,
+                            ent.chunk_pos(),
+                            self.region_shift,
+                        );
                         if next_region != self.coord {
                             handoff_sim.push((sid, next_region));
                         }
                     }
                 }
             }
+            drop(chunk_reader);
 
             if !removed_sim.is_empty() {
                 let mut pkt_ids = Vec::with_capacity(removed_sim.len());
                 for rid in removed_sim {
-                    self.entities.shift_remove(&rid);
+                    self.take_sim_entity(rid);
                     self.entity_dir.remove(rid);
                     pkt_ids.push(VarInt(rid));
                 }
@@ -741,7 +1046,7 @@ impl RegionWorld {
             }
 
             for (sid, target) in handoff_sim {
-                if let Some(ent) = self.entities.shift_remove(&sid) {
+                if let Some(ent) = self.take_sim_entity(sid) {
                     self.metrics
                         .cross_region_handoffs
                         .fetch_add(1, Ordering::Relaxed);
@@ -750,67 +1055,252 @@ impl RegionWorld {
                 }
             }
 
-            self.apply_sim_effects(sim_effects);
+            if !sim_effects.is_empty() {
+                self.apply_sim_effects(sim_effects);
+            }
         }
 
         // 4. Chunk tracking view updates, chunk batch sends, and cross-region entity tracking
-        let active_ids: Vec<ConnId> = self.players.keys().copied().collect();
-        let mut owned_active_chunks: IndexSet<ChunkPos> = IndexSet::new();
-        let mut pending_tick_effects = Vec::new();
-        for cid in active_ids {
-            if let Some(p) = self.players.get_mut(&cid) {
-                let mut gm = std::mem::take(&mut p.game_mode_ctrl);
-                let eff = gm.tick(p, &self.chunks);
-                p.game_mode_ctrl = gm;
-                pending_tick_effects.push(eff);
-
-                update_player_chunk_view_with_tickets(p, self.server_view_distance, &self.chunks);
-                if let Some(view) = &p.tracking_view {
-                    view.for_each(|cp| {
-                        if RegionCoord::from_chunk(cp, self.region_shift) == self.coord {
-                            owned_active_chunks.insert(cp);
-                        }
-                    });
+        let local_players = self.players.len();
+        let global_players = self.entity_dir.player_count();
+        let stagger_mask = if local_players > 8000 {
+            31u64
+        } else if local_players > 3000 {
+            15u64
+        } else if local_players > 1024 {
+            7u64
+        } else if global_players > 1000 || local_players > 256 {
+            3u64
+        } else if global_players > 64 || local_players > 32 {
+            1u64
+        } else {
+            0u64
+        };
+        let max_viewed_override = if local_players > 8000 {
+            Some(8usize)
+        } else if local_players > 3000 {
+            Some(16usize)
+        } else if local_players > 1024 {
+            Some(32usize)
+        } else {
+            None
+        };
+        let min_reg_cx = self.coord.rx << self.region_shift;
+        let max_reg_cx = ((self.coord.rx + 1) << self.region_shift) - 1;
+        let min_reg_cz = self.coord.rz << self.region_shift;
+        let max_reg_cz = ((self.coord.rz + 1) << self.region_shift) - 1;
+        let reg_width = 1i32 << self.region_shift;
+        if self.should_fan_out_players(self.players.len()) {
+            let all_players: Vec<(ConnId, ServerPlayer)> = self.players.drain(..).collect();
+            let chunk_size = (all_players.len() / parallel_workers.max(1)).clamp(32, 128);
+            let num_shards = all_players.len().div_ceil(chunk_size);
+            let slots: PlayerShardSlots =
+                Arc::new(Mutex::new((0..num_shards).map(|_| None).collect()));
+            type Step4OutBox = Arc<
+                Mutex<(
+                    [u64; 16],
+                    lux_jcompat::LongOpenHashMap<()>,
+                    Vec<BlockActionEffects>,
+                )>,
+            >;
+            let out_chunks_eff: Step4OutBox = Arc::new(Mutex::new((
+                [0u64; 16],
+                lux_jcompat::LongOpenHashMap::new(),
+                Vec::new(),
+            )));
+            let use_bitset = self.region_shift <= 5;
+            let mut it = all_players.into_iter();
+            let mut batches = Vec::with_capacity(num_shards);
+            for s_idx in 0..num_shards {
+                let mut part = Vec::with_capacity(chunk_size);
+                for _ in 0..chunk_size {
+                    if let Some(kv) = it.next() {
+                        part.push(kv);
+                    } else {
+                        break;
+                    }
                 }
-                let chunk_pos = p.player.living.entity.chunk_pos();
-                p.chunk_sender.send_next_chunks(
-                    &p.conn,
-                    chunk_pos,
-                    &self.chunks,
-                    &self.compute_pool,
-                );
-                let mut tracker = std::mem::take(&mut p.viewer_tracker);
-                tracker.update_for_player(
-                    p,
-                    self.server_view_distance,
-                    self.entity_broadcast_pct,
-                    &self.entity_dir,
-                );
-                p.viewer_tracker = tracker;
+                let chunks = Arc::clone(&self.chunks);
+                let entity_dir = Arc::clone(&self.entity_dir);
+                let compute_pool = Arc::clone(&self.compute_pool);
+                let vd = self.server_view_distance;
+                let bcast_pct = self.entity_broadcast_pct;
+                let tcount = self.tick_count;
+                let slots_ref = Arc::clone(&slots);
+                let out_ref = Arc::clone(&out_chunks_eff);
+                batches.push(move || {
+                    let mut local_bits = [0u64; 16];
+                    let mut local_extra = if use_bitset {
+                        lux_jcompat::LongOpenHashMap::new()
+                    } else {
+                        lux_jcompat::LongOpenHashMap::with_expected(128)
+                    };
+                    let mut local_eff = Vec::new();
+                    for (cid, p) in &mut part {
+                        let eff = p.tick_game_mode(&chunks);
+                        if !eff.is_empty() {
+                            local_eff.push(eff);
+                        }
+                        update_player_chunk_view_with_tickets(p, vd, &chunks);
+                        if let Some(view) = &p.tracking_view {
+                            let min_x = view.min_x().max(min_reg_cx);
+                            let max_x = view.max_x().min(max_reg_cx);
+                            let min_z = view.min_z().max(min_reg_cz);
+                            let max_z = view.max_z().min(max_reg_cz);
+                            if min_x <= max_x && min_z <= max_z {
+                                for cx in min_x..=max_x {
+                                    for cz in min_z..=max_z {
+                                        if view.contains(cx, cz) {
+                                            if use_bitset {
+                                                let bit = ((cx - min_reg_cx) * reg_width
+                                                    + (cz - min_reg_cz))
+                                                    as usize;
+                                                local_bits[bit >> 6] |= 1u64 << (bit & 63);
+                                            } else {
+                                                local_extra
+                                                    .insert(ChunkPos::new(cx, cz).as_long(), ());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let chunk_pos = p.player.living.entity.chunk_pos();
+                        p.chunk_sender
+                            .send_next_chunks(&p.conn, chunk_pos, &chunks, &compute_pool);
+                        if stagger_mask == 0 || (cid.wrapping_add(tcount) & stagger_mask) == 0 {
+                            p.update_viewers_capped(
+                                vd,
+                                bcast_pct,
+                                &entity_dir,
+                                max_viewed_override,
+                            );
+                        }
+                    }
+                    slots_ref.lock().expect("slots lock")[s_idx] = Some(part);
+                    let mut o = out_ref.lock().expect("out lock");
+                    if use_bitset {
+                        for (dst, src) in o.0.iter_mut().zip(local_bits.iter()) {
+                            *dst |= *src;
+                        }
+                    } else {
+                        for &k in local_extra.keys() {
+                            o.1.insert(k, ());
+                        }
+                    }
+                    o.2.extend(local_eff);
+                });
+            }
+            self.compute_pool.scope_batch_priority(batches);
+            let mut merged = slots.lock().expect("slots lock");
+            for slot in merged.iter_mut() {
+                if let Some(part) = slot.take() {
+                    for (cid, p) in part {
+                        self.players.insert(cid, p);
+                    }
+                }
+            }
+            let mut o = out_chunks_eff.lock().expect("out lock");
+            if use_bitset {
+                let total_bits = (reg_width as usize) * (reg_width as usize);
+                for (w_idx, mut word) in o.0.into_iter().enumerate() {
+                    while word != 0 {
+                        let tz = word.trailing_zeros() as usize;
+                        word &= word - 1;
+                        let bit = w_idx * 64 + tz;
+                        if bit < total_bits {
+                            let dx = (bit / reg_width as usize) as i32;
+                            let dz = (bit % reg_width as usize) as i32;
+                            scratch
+                                .active_chunks
+                                .insert(ChunkPos::new(min_reg_cx + dx, min_reg_cz + dz));
+                        }
+                    }
+                }
+            } else {
+                for &key in o.1.keys() {
+                    scratch.active_chunks.insert(ChunkPos::unpack(key));
+                }
+            }
+            scratch.pending_effects.append(&mut o.2);
+        } else {
+            scratch.conn_ids.clear();
+            scratch.conn_ids.extend(self.players.keys().copied());
+            for &cid in &scratch.conn_ids {
+                if let Some(p) = self.players.get_mut(&cid) {
+                    let eff = p.tick_game_mode(&self.chunks);
+                    if !eff.is_empty() {
+                        scratch.pending_effects.push(eff);
+                    }
+                    update_player_chunk_view_with_tickets(
+                        p,
+                        self.server_view_distance,
+                        &self.chunks,
+                    );
+                    if let Some(view) = &p.tracking_view {
+                        let min_x = view.min_x().max(min_reg_cx);
+                        let max_x = view.max_x().min(max_reg_cx);
+                        let min_z = view.min_z().max(min_reg_cz);
+                        let max_z = view.max_z().min(max_reg_cz);
+                        if min_x <= max_x && min_z <= max_z {
+                            for cx in min_x..=max_x {
+                                for cz in min_z..=max_z {
+                                    if view.contains(cx, cz) {
+                                        scratch.active_chunks.insert(ChunkPos::new(cx, cz));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let chunk_pos = p.player.living.entity.chunk_pos();
+                    p.chunk_sender.send_next_chunks(
+                        &p.conn,
+                        chunk_pos,
+                        &self.chunks,
+                        &self.compute_pool,
+                    );
+                    if stagger_mask == 0 || (cid.wrapping_add(self.tick_count) & stagger_mask) == 0
+                    {
+                        p.update_viewers_capped(
+                            self.server_view_distance,
+                            self.entity_broadcast_pct,
+                            &self.entity_dir,
+                            max_viewed_override,
+                        );
+                    }
+                }
             }
         }
-        for eff in pending_tick_effects {
+        for eff in scratch.pending_effects.drain(..) {
             self.dispatch_block_effects(eff);
         }
 
         // 4.5. Scheduled ticks (redstone & fluids), piston BlockEvents, MovingPiston block entities
         self.tick_m6_systems();
 
-        // 5. Region-local random block ticks & furnace block-entity smelting (zero global locks)
-        if !owned_active_chunks.is_empty() {
-            let active_chunk_vec: Vec<ChunkPos> = owned_active_chunks.iter().copied().collect();
-            for cp in owned_active_chunks {
-                let (changed_blocks, light_updates, ticked_furnaces) = self
-                    .chunks
-                    .tick_chunk_blocks_and_entities(cp, self.tick_count as i64, 3, &recipes);
-                let mut eff = BlockActionEffects::default();
-                for (bpos, st) in changed_blocks {
-                    crate::server::level::server_player_game_mode::push_block_update(
-                        bpos, st, &mut eff,
+        // 5. Region-local random block ticks & furnace/brewing/hopper block-entity ticking
+        if !scratch.active_chunks.is_empty() {
+            let active_chunk_vec: Vec<ChunkPos> = scratch.active_chunks.iter().copied().collect();
+            let mut active_hoppers = Vec::new();
+            for &cp in &active_chunk_vec {
+                let (changed_blocks, light_updates, ticked_furnaces, chunk_hoppers) =
+                    self.chunks.tick_chunk_blocks_and_entities_with_hoppers(
+                        cp,
+                        self.tick_count as i64,
+                        3,
+                        &recipes,
                     );
+                active_hoppers.extend(chunk_hoppers);
+                if !changed_blocks.is_empty() || !light_updates.is_empty() {
+                    let mut eff = BlockActionEffects::default();
+                    for (bpos, st) in changed_blocks {
+                        crate::server::level::server_player_game_mode::push_block_update(
+                            bpos, st, &mut eff,
+                        );
+                    }
+                    eff.light_updates = light_updates;
+                    self.dispatch_block_effects(eff);
                 }
-                eff.light_updates = light_updates;
-                self.dispatch_block_effects(eff);
                 for fpos in ticked_furnaces {
                     self.broadcast_region_msg_to_chunk_viewers(
                         ChunkPos::new(fpos.x >> 4, fpos.z >> 4),
@@ -825,6 +1315,12 @@ impl RegionWorld {
                         .chunk
                         .block_entities
                         .iter()
+                        .filter(|tag| {
+                            matches!(
+                                tag.get("id"),
+                                Some(lux_nbt::Tag::String(s)) if s.as_str() == Some("minecraft:command_block")
+                            )
+                        })
                         .filter_map(BlockEntityDataModel::from_anvil_nbt)
                         .filter_map(|m| match m {
                             BlockEntityDataModel::CommandBlock {
@@ -849,9 +1345,11 @@ impl RegionWorld {
                     }
                 }
             }
+            if !active_hoppers.is_empty() {
+                self.tick_hoppers(&active_hoppers);
+            }
 
             // 5b. Natural mob spawning & village Raid progression
-            let do_mob_spawning = self.command_runtime.gamerules().get_bool("spawn_mobs");
             if do_mob_spawning && !self.players.is_empty() {
                 if (self.spawner.tick_counter + 1).is_multiple_of(20) {
                     let player_positions: Vec<Vec3> =
@@ -888,6 +1386,8 @@ impl RegionWorld {
         for p in self.players.values() {
             p.conn.resume_flushing();
         }
+        self.flush_routed_metrics();
+        self.scratch = scratch;
     }
 
     fn tick_raids(&mut self) {
@@ -956,7 +1456,7 @@ impl RegionWorld {
         let max_rz = (chunk_pos.z + self.server_view_distance) >> self.region_shift;
         for rx in min_rx..=max_rx {
             for rz in min_rz..=max_rz {
-                let coord = RegionCoord { rx, rz };
+                let coord = RegionCoord::new(self.coord.dim_id, rx, rz);
                 if coord == self.coord {
                     for p in self.players.values() {
                         if p.chunk_sender.has_sent_chunk(chunk_pos) {
@@ -983,7 +1483,7 @@ impl RegionWorld {
         let max_rz = (chunk_pos.z + self.server_view_distance) >> self.region_shift;
         for rx in min_rx..=max_rx {
             for rz in min_rz..=max_rz {
-                let coord = RegionCoord { rx, rz };
+                let coord = RegionCoord::new(self.coord.dim_id, rx, rz);
                 let cloned = match &msg {
                     RegionMsg::SyncBlockContainerViewers { pos } => {
                         RegionMsg::SyncBlockContainerViewers { pos: *pos }
@@ -1015,8 +1515,11 @@ impl RegionWorld {
         for (nb, from) in &eff.neighbor_updates {
             let nb = *nb;
             let from = *from;
-            let target_coord =
-                RegionCoord::from_chunk(ChunkPos::new(nb.x >> 4, nb.z >> 4), self.region_shift);
+            let target_coord = RegionCoord::from_chunk_dim(
+                self.coord.dim_id,
+                ChunkPos::new(nb.x >> 4, nb.z >> 4),
+                self.region_shift,
+            );
             if target_coord == self.coord {
                 let mut sub = BlockActionEffects::default();
                 ServerPlayerGameMode::handle_neighbor_change(nb, &self.chunks, &mut sub);
@@ -1182,12 +1685,15 @@ impl RegionWorld {
             .collect()
     }
 
-    fn cleanup_removed_player(&mut self, mut player: Box<ServerPlayer>) {
+    fn cleanup_removed_player(&mut self, mut player: Box<ServerPlayer>, clear_viewers: bool) {
         let conn_id = player.conn.id();
         player.conn.common().clear_region();
         let eid = player.entity_id();
         let uuid = player.uuid();
         let name = player.name().to_string();
+        player
+            .containers
+            .close_to_inventory(&mut player.player.inventory);
         let saved = snapshot_player_data(&player);
         if let Some(view) = player.tracking_view.take() {
             ChunkTrackingView::difference(
@@ -1199,7 +1705,9 @@ impl RegionWorld {
                 },
             );
         }
-        player.viewer_tracker.clear_all(&player.conn);
+        if clear_viewers && !player.pending_reconfigure && player.conn.is_outbound_play() {
+            player.viewer_tracker.clear_all(&player.conn);
+        }
         self.entity_dir.remove(eid);
         self.router.emit_global(GlobalEvent::SavePlayerData {
             uuid,
@@ -1217,13 +1725,16 @@ impl RegionWorld {
         match msg {
             RegionMsg::SpawnPlayer(mut player) => {
                 if !player.conn.is_connected() {
-                    self.cleanup_removed_player(player);
+                    self.cleanup_removed_player(player, false);
                     return;
                 }
-                player
-                    .conn
-                    .common()
-                    .set_region(self.coord.rx, self.coord.rz);
+                player.dim_id = self.coord.dim_id;
+                player.dimension = self.dimension.clone();
+                player.conn.common().set_region_dim(
+                    self.coord.dim_id,
+                    self.coord.rx,
+                    self.coord.rz,
+                );
                 self.entity_dir.upsert(player.snapshot());
                 update_player_chunk_view_with_tickets(
                     &mut player,
@@ -1234,16 +1745,26 @@ impl RegionWorld {
             }
             RegionMsg::HandoffPlayer(mut player) => {
                 if !player.conn.is_connected() || player.player.living.entity.removed {
-                    self.cleanup_removed_player(player);
+                    self.cleanup_removed_player(player, true);
                     return;
                 }
                 let conn_id = player.conn.id();
                 player.received_position_this_client_tick = false;
-                player
-                    .conn
-                    .common()
-                    .set_region(self.coord.rx, self.coord.rz);
+                player.dim_id = self.coord.dim_id;
+                player.dimension = self.dimension.clone();
+                player.conn.common().set_region_dim(
+                    self.coord.dim_id,
+                    self.coord.rx,
+                    self.coord.rz,
+                );
                 self.entity_dir.upsert(player.snapshot());
+                if player.tracking_view.is_none() {
+                    update_player_chunk_view_with_tickets(
+                        &mut player,
+                        self.server_view_distance,
+                        &self.chunks,
+                    );
+                }
                 self.players.insert(conn_id, *player);
                 while let Some(next_pkt) = self
                     .players
@@ -1257,13 +1778,26 @@ impl RegionWorld {
                 }
             }
             RegionMsg::RemovePlayer(conn_id) => {
-                if let Some(player) = self.players.shift_remove(&conn_id) {
-                    self.cleanup_removed_player(Box::new(player));
+                if let Some(player) = self.take_player(conn_id) {
+                    self.cleanup_removed_player(Box::new(player), true);
                 } else if let Some(snap) = self.entity_dir.find_player_by_conn(conn_id) {
-                    let target = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+                    let target =
+                        RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
                     if target != self.coord {
                         self.router
                             .send_to_region(target, RegionMsg::RemovePlayer(conn_id));
+                    }
+                }
+            }
+            RegionMsg::RemovePlayerForReconfigure(conn_id) => {
+                if let Some(player) = self.take_player(conn_id) {
+                    self.cleanup_removed_player(Box::new(player), false);
+                } else if let Some(snap) = self.entity_dir.find_player_by_conn(conn_id) {
+                    let target =
+                        RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+                    if target != self.coord {
+                        self.router
+                            .send_to_region(target, RegionMsg::RemovePlayerForReconfigure(conn_id));
                     }
                 }
             }
@@ -1284,6 +1818,125 @@ impl RegionWorld {
                 amount,
             } => {
                 self.teleport_and_damage_local(uuid, pos, y_rot, x_rot, Some((kind, amount)));
+            }
+            RegionMsg::SwitchDimension {
+                uuid,
+                target_dim_id,
+                target_dim,
+                dim_type,
+                obfuscated_seed,
+                sea_level,
+                pos,
+                bossbar_frame,
+                pre_chunks,
+                border_frame,
+            } => {
+                if let Some((&cid, _)) = self.players.iter().find(|(_, p)| p.uuid() == uuid) {
+                    let mut player = self.take_player(cid).expect("player present");
+                    player
+                        .containers
+                        .close_to_inventory(&mut player.player.inventory);
+                    if let Some(view) = player.tracking_view.take() {
+                        ChunkTrackingView::difference(
+                            Some(view),
+                            None,
+                            |_| {},
+                            |cp| {
+                                self.chunks.remove_ticket(cp);
+                            },
+                        );
+                    }
+                    player.viewer_tracker.clear_all(&player.conn);
+                    player.chunk_sender.reset();
+                    player.dim_id = target_dim_id;
+                    player.dimension = target_dim.clone();
+                    player.portal_cooldown = 300;
+                    if let Some(bf) = bossbar_frame {
+                        player.conn.send(bf);
+                    }
+                    let respawn = play::Respawn {
+                        spawn_info: play::CommonPlayerSpawnInfo {
+                            dimension_type: dim_type,
+                            dimension: target_dim,
+                            seed: obfuscated_seed,
+                            game_type: player.game_mode,
+                            previous_game_type: lux_protocol::codec::OptionalVarInt(
+                                player.previous_game_mode.map(GameType::get_id),
+                            ),
+                            is_debug: false,
+                            is_flat: false,
+                            last_death_location: None,
+                            portal_cooldown: 300,
+                            sea_level,
+                        },
+                        data_to_keep: 3,
+                    };
+                    if let Ok(f) = PreparedFrame::new(&respawn) {
+                        player.conn.send(f);
+                    }
+                    let center_chunk =
+                        ChunkPos::new(mth::floor(pos.x) >> 4, mth::floor(pos.z) >> 4);
+                    if let Ok(f) = PreparedFrame::new(&play::SetChunkCacheCenter {
+                        x: center_chunk.x,
+                        z: center_chunk.z,
+                    }) {
+                        player.conn.send(f);
+                    }
+                    for (cp, frame) in pre_chunks {
+                        player.conn.send(frame);
+                        player.chunk_sender.mark_chunk_sent(cp);
+                    }
+                    if let Ok(f) = PreparedFrame::new(&play::GameEvent {
+                        event: 13,
+                        param: 0.0,
+                    }) {
+                        player.conn.send(f);
+                    }
+                    if let Some(bf) = border_frame {
+                        player.conn.send(bf);
+                    }
+                    player.teleport(pos, 0.0, 0.0);
+                    let target =
+                        RegionCoord::from_chunk_dim(target_dim_id, center_chunk, self.region_shift);
+                    let conn = player.conn.clone();
+                    self.entity_dir.upsert(player.snapshot());
+                    if target == self.coord {
+                        update_player_chunk_view_with_tickets(
+                            &mut player,
+                            self.server_view_distance,
+                            &self.chunks,
+                        );
+                        self.players.insert(cid, player);
+                    } else {
+                        self.metrics
+                            .cross_region_handoffs
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.router
+                            .send_to_region(target, RegionMsg::HandoffPlayer(Box::new(player)));
+                        conn.common()
+                            .set_region_dim(target.dim_id, target.rx, target.rz);
+                    }
+                } else if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
+                    let target =
+                        RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+                    if target != self.coord {
+                        self.router.send_to_region(
+                            target,
+                            RegionMsg::SwitchDimension {
+                                uuid,
+                                target_dim_id,
+                                target_dim,
+                                dim_type,
+                                obfuscated_seed,
+                                sea_level,
+                                pos,
+                                bossbar_frame,
+                                pre_chunks,
+                                border_frame,
+                            },
+                        );
+                    }
+                }
             }
             RegionMsg::SetGameMode { uuid, mode } => {
                 if let Some((_, p)) = self.players.iter_mut().find(|(_, p)| p.uuid() == uuid) {
@@ -1451,7 +2104,8 @@ impl RegionWorld {
                         Some(OpenMenuKind::Chest { pos: mp, .. })
                         | Some(OpenMenuKind::Furnace { pos: mp, .. })
                         | Some(OpenMenuKind::Dispenser { pos: mp, .. })
-                        | Some(OpenMenuKind::BrewingStand { pos: mp, .. }) => *mp == pos,
+                        | Some(OpenMenuKind::BrewingStand { pos: mp, .. })
+                        | Some(OpenMenuKind::Hopper { pos: mp, .. }) => *mp == pos,
                         _ => false,
                     };
                     if matches {
@@ -1459,6 +2113,119 @@ impl RegionWorld {
                         p.containers.broadcast_changes(&p.player.inventory, &p.conn);
                         p.containers.sync_menu_data(&self.chunks, &p.conn);
                     }
+                }
+            }
+            RegionMsg::HopperPushItem {
+                src_pos,
+                dst_pos,
+                facing,
+                mut stack,
+            } => {
+                if !self.is_pos_local(dst_pos) {
+                    let target = RegionCoord::from_chunk_dim(
+                        self.coord.dim_id,
+                        ChunkPos::new(dst_pos.x >> 4, dst_pos.z >> 4),
+                        self.region_shift,
+                    );
+                    self.router.send_to_region(
+                        target,
+                        RegionMsg::HopperPushItem {
+                            src_pos,
+                            dst_pos,
+                            facing,
+                            stack,
+                        },
+                    );
+                    return;
+                }
+                let mut accepted = false;
+                if let Some(mut dst_be) = self.chunks.get_block_entity_model(dst_pos) {
+                    let was_dst_empty = matches!(
+                        &dst_be,
+                        BlockEntityDataModel::Hopper { items: d, .. }
+                            if d.iter().all(ItemStack::is_empty)
+                    );
+                    if crate::world::level::block::block_entities::transfer_one_to_be(
+                        &mut dst_be,
+                        &mut stack,
+                        facing,
+                    ) {
+                        if let BlockEntityDataModel::Hopper {
+                            transfer_cooldown: ref mut dst_cd,
+                            ..
+                        } = dst_be
+                            && was_dst_empty
+                        {
+                            *dst_cd = 8;
+                        }
+                        self.chunks.put_block_entity_model(&dst_be);
+                        self.broadcast_region_msg_to_chunk_viewers(
+                            ChunkPos::new(dst_pos.x >> 4, dst_pos.z >> 4),
+                            RegionMsg::SyncBlockContainerViewers { pos: dst_pos },
+                        );
+                        let mut updater = CollectingNeighborUpdater::default();
+                        let mut ad = RegionRedstoneAdapter::new(self);
+                        let st = ad.state_at(dst_pos);
+                        updater.update_neighbors_at(&mut ad, dst_pos, st, None);
+                        ad.flush();
+                        accepted = true;
+                    }
+                }
+                if !accepted && !stack.is_empty() {
+                    let src_region = RegionCoord::from_chunk_dim(
+                        self.coord.dim_id,
+                        ChunkPos::new(src_pos.x >> 4, src_pos.z >> 4),
+                        self.region_shift,
+                    );
+                    self.router
+                        .send_to_region(src_region, RegionMsg::HopperReturnItem { src_pos, stack });
+                }
+            }
+            RegionMsg::HopperReturnItem { src_pos, mut stack } => {
+                if !self.is_pos_local(src_pos) {
+                    let target = RegionCoord::from_chunk_dim(
+                        self.coord.dim_id,
+                        ChunkPos::new(src_pos.x >> 4, src_pos.z >> 4),
+                        self.region_shift,
+                    );
+                    self.router
+                        .send_to_region(target, RegionMsg::HopperReturnItem { src_pos, stack });
+                    return;
+                }
+                if let Some(mut model) = self.chunks.get_block_entity_model(src_pos)
+                    && let BlockEntityDataModel::Hopper { ref mut items, .. } = model
+                    && crate::world::level::block::block_entities::insert_stack_into_slots(
+                        items, &mut stack,
+                    )
+                {
+                    self.chunks.put_block_entity_model(&model);
+                    self.broadcast_region_msg_to_chunk_viewers(
+                        ChunkPos::new(src_pos.x >> 4, src_pos.z >> 4),
+                        RegionMsg::SyncBlockContainerViewers { pos: src_pos },
+                    );
+                    let mut updater = CollectingNeighborUpdater::default();
+                    let mut ad = RegionRedstoneAdapter::new(self);
+                    let st = ad.state_at(src_pos);
+                    updater.update_neighbors_at(&mut ad, src_pos, st, None);
+                    ad.flush();
+                }
+                if !stack.is_empty() {
+                    let drop_pos = Vec3::new(
+                        f64::from(src_pos.x) + 0.5,
+                        f64::from(src_pos.y) + 1.0,
+                        f64::from(src_pos.z) + 0.5,
+                    );
+                    let ent = SimEntity::new(
+                        next_entity_id(),
+                        drop_pos,
+                        Vec3::ZERO,
+                        SimEntityKind::Item {
+                            stack,
+                            pickup_delay: 10,
+                            age: 0,
+                        },
+                    );
+                    self.spawn_sim_entity_local(ent);
                 }
             }
             RegionMsg::Packet {
@@ -1471,7 +2238,8 @@ impl RegionWorld {
             RegionMsg::SpawnSimEntity(ent) => {
                 self.spawn_sim_entity_local(*ent);
             }
-            RegionMsg::HandoffSimEntity(ent) => {
+            RegionMsg::HandoffSimEntity(mut ent) => {
+                ent.dim_id = self.coord.dim_id;
                 self.entity_dir.upsert(ent.to_snapshot());
                 self.entities.insert(ent.entity.id, *ent);
             }
@@ -1497,6 +2265,14 @@ impl RegionWorld {
                 {
                     self.apply_damage_local(cid, &source, amount, knockback);
                 }
+            }
+            RegionMsg::DamageMob {
+                entity_id,
+                source,
+                amount,
+                knockback,
+            } => {
+                self.damage_mob_local(entity_id, &source, amount, knockback, None);
             }
             RegionMsg::ApplyEffect {
                 target_uuid,
@@ -1850,6 +2626,224 @@ impl RegionWorld {
         }
     }
 
+    fn process_step1_messages(&mut self, messages: Vec<RegionMsg>) {
+        let parallel_workers = self.compute_pool.worker_count();
+        if parallel_workers <= 1 || messages.len() < 32 {
+            for msg in messages {
+                self.process_message(msg);
+            }
+            return;
+        }
+
+        let mut slots: Vec<Option<RegionMsg>> = messages.into_iter().map(Some).collect();
+        let mut i = 0usize;
+        while i < slots.len() {
+            if !slots[i].as_ref().is_some_and(is_parallel_move_msg) {
+                if let Some(msg) = slots[i].take() {
+                    self.process_message(msg);
+                }
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < slots.len() && slots[j].as_ref().is_some_and(is_parallel_move_msg) {
+                j += 1;
+            }
+            if j - i < 32 {
+                for slot in &mut slots[i..j] {
+                    if let Some(msg) = slot.take() {
+                        self.process_message(msg);
+                    }
+                }
+                i = j;
+                continue;
+            }
+
+            let mut per_conn: IndexMap<ConnId, Vec<(u64, play::Serverbound)>> = IndexMap::new();
+            let mut unowned_leftovers: Vec<(ConnId, u64, play::Serverbound)> = Vec::new();
+            for slot in &mut slots[i..j] {
+                if let Some(RegionMsg::Packet {
+                    conn_id,
+                    seq,
+                    packet: ServerboundPacket::Play(pkt),
+                }) = slot.take()
+                {
+                    if self.players.contains_key(&conn_id) {
+                        per_conn.entry(conn_id).or_default().push((seq, *pkt));
+                    } else {
+                        unowned_leftovers.push((conn_id, seq, *pkt));
+                    }
+                }
+            }
+
+            let parallel_moves = per_conn.len() >= 256
+                || (per_conn.len() >= 32
+                    && self.metrics.active_tick_workers.load(Ordering::Relaxed) <= 2);
+            if !parallel_moves {
+                for (cid, pkts) in per_conn {
+                    for (seq, pkt) in pkts {
+                        self.handle_packet(cid, seq, ServerboundPacket::Play(Box::new(pkt)));
+                    }
+                }
+                for (cid, seq, pkt) in unowned_leftovers {
+                    self.handle_packet(cid, seq, ServerboundPacket::Play(Box::new(pkt)));
+                }
+                i = j;
+                continue;
+            }
+
+            type MoveBatchItem = (ConnId, ServerPlayer, Vec<(u64, play::Serverbound)>);
+            let mut items: Vec<MoveBatchItem> = Vec::with_capacity(per_conn.len());
+            for (cid, pkts) in per_conn {
+                if let Some(pl) = self.players.swap_remove(&cid) {
+                    items.push((cid, pl, pkts));
+                }
+            }
+
+            let chunk_size = (items.len() / parallel_workers.max(1)).clamp(8, 64);
+            let num_shards = items.len().div_ceil(chunk_size);
+            type MovePostPlayer = (ConnId, Option<f32>, bool, Vec<(u64, play::Serverbound)>);
+            type MoveShardRes = (Vec<(ConnId, ServerPlayer)>, Vec<MovePostPlayer>, u64);
+            let out_shards: Arc<Mutex<Vec<Option<MoveShardRes>>>> =
+                Arc::new(Mutex::new((0..num_shards).map(|_| None).collect()));
+            let mut it = items.into_iter();
+            let mut batches = Vec::with_capacity(num_shards);
+            for s_idx in 0..num_shards {
+                let mut part = Vec::with_capacity(chunk_size);
+                for _ in 0..chunk_size {
+                    if let Some(item) = it.next() {
+                        part.push(item);
+                    } else {
+                        break;
+                    }
+                }
+                let chunks = Arc::clone(&self.chunks);
+                let out_ref = Arc::clone(&out_shards);
+                batches.push(move || {
+                    let mut reader = ChunkBlockReader::new(&chunks);
+                    let mut done_players = Vec::with_capacity(part.len());
+                    let mut post_actions = Vec::new();
+                    let mut routed = 0u64;
+                    for (cid, mut player, pkts) in part {
+                        let mut fall_dmg: Option<f32> = None;
+                        let mut need_drain = false;
+                        let mut tail_pkts: Vec<(u64, play::Serverbound)> = Vec::new();
+                        let mut iter = pkts.into_iter();
+                        while let Some((seq, pkt)) = iter.next() {
+                            if seq == 0 {
+                                routed += 1;
+                                if let Some(dmg) =
+                                    execute_local_move_packet(&mut player, pkt, Some(&mut reader))
+                                {
+                                    fall_dmg = Some(dmg);
+                                    need_drain = player
+                                        .reordered_packets
+                                        .contains_key(&player.next_play_seq);
+                                    tail_pkts.extend(iter);
+                                    break;
+                                }
+                            } else if seq < player.next_play_seq {
+                                continue;
+                            } else if seq > player.next_play_seq {
+                                player.reordered_packets.entry(seq).or_insert(pkt);
+                            } else {
+                                let mut cur = Some(pkt);
+                                let mut abort_player = false;
+                                while let Some(next_pkt) = cur {
+                                    player.next_play_seq += 1;
+                                    routed += 1;
+                                    if let Some(dmg) = execute_local_move_packet(
+                                        &mut player,
+                                        next_pkt,
+                                        Some(&mut reader),
+                                    ) {
+                                        fall_dmg = Some(dmg);
+                                        need_drain = player
+                                            .reordered_packets
+                                            .contains_key(&player.next_play_seq);
+                                        abort_player = true;
+                                        break;
+                                    }
+                                    let can_drain_move = player
+                                        .reordered_packets
+                                        .get(&player.next_play_seq)
+                                        .is_some_and(is_parallel_move_play_packet);
+                                    if can_drain_move {
+                                        cur =
+                                            player.reordered_packets.remove(&player.next_play_seq);
+                                    } else {
+                                        if player
+                                            .reordered_packets
+                                            .contains_key(&player.next_play_seq)
+                                        {
+                                            need_drain = true;
+                                            abort_player = true;
+                                        }
+                                        cur = None;
+                                    }
+                                }
+                                if abort_player {
+                                    tail_pkts.extend(iter);
+                                    break;
+                                }
+                            }
+                        }
+                        if fall_dmg.is_some() || need_drain || !tail_pkts.is_empty() {
+                            post_actions.push((cid, fall_dmg, need_drain, tail_pkts));
+                        }
+                        done_players.push((cid, player));
+                    }
+                    out_ref.lock().expect("move shards lock")[s_idx] =
+                        Some((done_players, post_actions, routed));
+                });
+            }
+            self.compute_pool.scope_batch_priority(batches);
+
+            let mut post_all = Vec::new();
+            let mut merged = out_shards.lock().expect("move shards lock");
+            for slot in merged.iter_mut() {
+                if let Some((done_players, post_actions, routed)) = slot.take() {
+                    self.routed_this_tick += routed;
+                    for (cid, p) in done_players {
+                        self.players.insert(cid, p);
+                    }
+                    post_all.extend(post_actions);
+                }
+            }
+            for (cid, fall_dmg, need_drain, tail_pkts) in post_all {
+                if let Some(dmg) = fall_dmg {
+                    self.apply_damage_local(
+                        cid,
+                        &DamageSource::simple(DamageKind::Fall),
+                        dmg,
+                        Vec3::ZERO,
+                    );
+                }
+                if need_drain {
+                    while let Some(next_pkt) = self
+                        .players
+                        .get_mut(&cid)
+                        .and_then(|p| p.reordered_packets.remove(&p.next_play_seq))
+                    {
+                        if let Some(p) = self.players.get_mut(&cid) {
+                            p.next_play_seq += 1;
+                        } else {
+                            break;
+                        }
+                        self.execute_play_packet(cid, next_pkt);
+                    }
+                }
+                for (seq, pkt) in tail_pkts {
+                    self.handle_packet(cid, seq, ServerboundPacket::Play(Box::new(pkt)));
+                }
+            }
+            for (cid, seq, pkt) in unowned_leftovers {
+                self.handle_packet(cid, seq, ServerboundPacket::Play(Box::new(pkt)));
+            }
+            i = j;
+        }
+    }
+
     fn handle_packet(&mut self, conn_id: ConnId, seq: u64, packet: ServerboundPacket) {
         let ServerboundPacket::Play(pkt) = packet else {
             return;
@@ -1858,7 +2852,8 @@ impl RegionWorld {
             // Player migrated while packet was in flight: forward to current owning region,
             // preserving `seq` so target region executes packets in exact client FIFO order.
             if let Some(snap) = self.entity_dir.find_player_by_conn(conn_id) {
-                let target = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+                let target =
+                    RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
                 if target != self.coord {
                     self.router.send_to_region(
                         target,
@@ -1905,7 +2900,7 @@ impl RegionWorld {
             return;
         };
 
-        self.metrics.packets_routed.fetch_add(1, Ordering::Relaxed);
+        self.routed_this_tick += 1;
 
         match pkt {
             play::Serverbound::AcceptTeleportation(p) => player.handle_accept_teleportation(p),
@@ -2026,6 +3021,7 @@ impl RegionWorld {
             }
             play::Serverbound::Punch(_) => {
                 let eid = player.entity_id();
+                let dim_id = player.dim_id;
                 let pos = player.position();
                 let range = f64::from(self.server_view_distance.clamp(2, 32) * 16);
                 if let Ok(frame) = PreparedFrame::new(&SwingAnimationPacket {
@@ -2036,14 +3032,18 @@ impl RegionWorld {
                         duration: 6,
                     },
                 }) {
-                    let viewers =
-                        self.entity_dir
-                            .query_range_sorted(eid, pos.x, pos.z, range * range);
-                    for v in viewers {
-                        if let Some(c) = &v.conn {
-                            c.send(frame.clone());
-                        }
-                    }
+                    self.entity_dir.for_each_in_range(
+                        eid,
+                        dim_id,
+                        pos.x,
+                        pos.z,
+                        range * range,
+                        |v| {
+                            if let Some(c) = &v.conn {
+                                c.send(frame.clone());
+                            }
+                        },
+                    );
                 }
             }
             play::Serverbound::Chat(p) => {
@@ -2158,6 +3158,33 @@ impl RegionWorld {
                 ));
             }
             play::Serverbound::PlayerAction(p) => {
+                let is_block_dig = matches!(
+                    p.action,
+                    play::PlayerActionKind::StartDestroyBlock
+                        | play::PlayerActionKind::AbortDestroyBlock
+                        | play::PlayerActionKind::StopDestroyBlock
+                );
+                if let Some(pl) = self.players.get(&conn_id) {
+                    if pl.game_mode == GameType::Spectator {
+                        if is_block_dig {
+                            crate::server::level::server_player_game_mode::send_block_ack(
+                                pl, p.sequence,
+                            );
+                        }
+                        return;
+                    }
+                    if is_block_dig
+                        && !crate::server::level::server_player_game_mode::within_reach(
+                            pl.position(),
+                            p.pos,
+                        )
+                    {
+                        crate::server::level::server_player_game_mode::send_block_ack(
+                            pl, p.sequence,
+                        );
+                        return;
+                    }
+                }
                 let pack_snap = Arc::clone(&self.pack.read().expect("pack lock poisoned"));
                 let sp_rad = self.command_runtime.spawn_protection();
                 let sp_pos = self.command_runtime.world_spawn_pos();
@@ -2182,6 +3209,9 @@ impl RegionWorld {
                         }) {
                             pl.conn.send(f);
                         }
+                        crate::server::level::server_player_game_mode::send_block_ack(
+                            pl, p.sequence,
+                        );
                         return;
                     }
                     let mut gm = std::mem::take(&mut pl.game_mode_ctrl);
@@ -2204,20 +3234,39 @@ impl RegionWorld {
                 let sp_pos = self.command_runtime.world_spawn_pos();
                 let has_ops = self.command_runtime.has_any_operators();
                 if let Some(pl) = self.players.get_mut(&conn_id) {
+                    if !crate::server::level::server_player_game_mode::within_reach(
+                        pl.position(),
+                        p.hit_result.pos,
+                    ) || pl.game_mode == GameType::Spectator
+                    {
+                        crate::server::level::server_player_game_mode::send_block_ack(
+                            pl, p.sequence,
+                        );
+                        return;
+                    }
                     let place_target = p.hit_result.pos.relative(p.hit_result.direction);
-                    let in_spawn_prot = pl.permission_level == 0
+                    let pos_protected = |bp: BlockPos| {
+                        (bp.x - mth::floor(sp_pos.x)).abs() <= sp_rad
+                            && (bp.z - mth::floor(sp_pos.z)).abs() <= sp_rad
+                    };
+                    let in_spawn_prot = self.coord.dim_id == 0
+                        && pl.permission_level == 0
                         && sp_rad > 0
                         && has_ops
-                        && (place_target.x - mth::floor(sp_pos.x)).abs() <= sp_rad
-                        && (place_target.z - mth::floor(sp_pos.z)).abs() <= sp_rad;
+                        && (pos_protected(p.hit_result.pos) || pos_protected(place_target));
                     if in_spawn_prot {
-                        let cur = self.chunks.get_block_state_at(place_target);
-                        if let Ok(f) = PreparedFrame::new(&play::BlockUpdate {
-                            pos: place_target,
-                            block_state: i32::from(cur),
-                        }) {
-                            pl.conn.send(f);
+                        for sync_pos in [place_target, p.hit_result.pos] {
+                            let cur = self.chunks.get_block_state_at(sync_pos);
+                            if let Ok(f) = PreparedFrame::new(&play::BlockUpdate {
+                                pos: sync_pos,
+                                block_state: i32::from(cur),
+                            }) {
+                                pl.conn.send(f);
+                            }
                         }
+                        crate::server::level::server_player_game_mode::send_block_ack(
+                            pl, p.sequence,
+                        );
                         return;
                     }
                     let clicked_name = block_name(self.chunks.get_block_state_at(p.hit_result.pos));
@@ -2234,7 +3283,7 @@ impl RegionWorld {
                         {
                             lit_blocks = shape.fill_portal_blocks(&self.chunks);
                         }
-                    } else if clicked_name.ends_with("_bed") {
+                    } else if clicked_name.ends_with("_bed") && self.coord.dim_id == 0 {
                         pl.spawn_point = Some(p.hit_result.pos);
                         if let Ok(f) = PreparedFrame::new(&play::SetDefaultSpawnPosition {
                             pos: play::GlobalPos {
@@ -2259,7 +3308,7 @@ impl RegionWorld {
                         pos: bp,
                         block_state: i32::from(st),
                     }) {
-                        self.command_runtime.broadcast_global_packet(f);
+                        self.broadcast_chunk_frame(ChunkPos::new(bp.x >> 4, bp.z >> 4), f);
                     }
                 }
                 if let Some((scid, _bed_pos)) = slept_conn {
@@ -2275,6 +3324,13 @@ impl RegionWorld {
                 }
             }
             play::Serverbound::UseItem(p) => {
+                if let Some(pl) = self.players.get(&conn_id)
+                    && (!p.y_rot.is_finite()
+                        || !p.x_rot.is_finite()
+                        || pl.game_mode == GameType::Spectator)
+                {
+                    return;
+                }
                 let pack_snap = Arc::clone(&self.pack.read().expect("pack lock poisoned"));
                 let mut spawn_proj: Option<SimEntity> = None;
                 if let Some(pl) = self.players.get_mut(&conn_id) {
@@ -2538,7 +3594,8 @@ impl RegionWorld {
                         Some(OpenMenuKind::Chest { pos, .. })
                         | Some(OpenMenuKind::Furnace { pos, .. })
                         | Some(OpenMenuKind::Dispenser { pos, .. })
-                        | Some(OpenMenuKind::BrewingStand { pos, .. }) => Some(*pos),
+                        | Some(OpenMenuKind::BrewingStand { pos, .. })
+                        | Some(OpenMenuKind::Hopper { pos, .. }) => Some(*pos),
                         _ => None,
                     };
                     let ctx = MenuEvalContext {
@@ -2636,13 +3693,14 @@ impl RegionWorld {
                         .send_full_state(&pl.player.inventory, &pl.conn);
                 }
             }
-            play::Serverbound::SetCreativeModeSlot(p) => {
+            play::Serverbound::SetCreativeModeSlot(mut p) => {
                 if let Some(pl) = self.players.get_mut(&conn_id)
                     && pl.game_mode == GameType::Creative
                     && p.slot_num >= 0
                     && (p.slot_num as usize) < 46
                     && let Some(inv_idx) = PlayerInventory::window0_to_inv_slot(p.slot_num as usize)
                 {
+                    p.item_stack.limit_size(99);
                     pl.player.inventory.set_inv_slot(inv_idx, p.item_stack);
                     pl.sync_inventory_slots(&[p.slot_num as usize]);
                     send_equipment_updates(pl, &self.entity_dir, self.server_view_distance);
@@ -2650,9 +3708,22 @@ impl RegionWorld {
             }
             play::Serverbound::PickItemFromBlock(p) => {
                 if let Some(pl) = self.players.get_mut(&conn_id) {
+                    if pl.game_mode == GameType::Spectator
+                        || !crate::server::level::server_player_game_mode::within_reach(
+                            pl.position(),
+                            p.pos,
+                        )
+                    {
+                        return;
+                    }
                     let st = self.chunks.get_block_state_at(p.pos);
+                    if crate::world::level::block_state_props::is_air(st) {
+                        return;
+                    }
                     let bname = crate::world::level::block_state_props::block_name(st);
-                    if let Ok(item_id) = lux_core::Identifier::parse(bname) {
+                    if lux_data::builtin_registries::ITEM.id(bname).is_some()
+                        && let Ok(item_id) = lux_core::Identifier::parse(bname)
+                    {
                         let pick_stack = ItemStack::new(item_id, 1);
                         if !pick_stack.is_empty() {
                             if pl.game_mode == GameType::Creative {
@@ -2688,6 +3759,27 @@ impl RegionWorld {
                 }
             }
             play::Serverbound::SignUpdate(p) => {
+                let sp_rad = self.command_runtime.spawn_protection();
+                let sp_pos = self.command_runtime.world_spawn_pos();
+                let has_ops = self.command_runtime.has_any_operators();
+                let Some(pl) = self.players.get(&conn_id) else {
+                    return;
+                };
+                let in_spawn_prot = self.coord.dim_id == 0
+                    && pl.permission_level == 0
+                    && sp_rad > 0
+                    && has_ops
+                    && (p.pos.x - mth::floor(sp_pos.x)).abs() <= sp_rad
+                    && (p.pos.z - mth::floor(sp_pos.z)).abs() <= sp_rad;
+                if pl.game_mode == GameType::Spectator
+                    || in_spawn_prot
+                    || !crate::server::level::server_player_game_mode::within_reach(
+                        pl.position(),
+                        p.pos,
+                    )
+                {
+                    return;
+                }
                 if let Some(mut model) = self.chunks.get_block_entity_model(p.pos)
                     && let BlockEntityDataModel::Sign {
                         ref mut front,
@@ -2711,36 +3803,34 @@ impl RegionWorld {
                 }
             }
             play::Serverbound::Attack(p) => {
-                let Some(att) = self.players.get_mut(&conn_id) else {
-                    return;
-                };
-                if att.player.living.dead {
-                    return;
-                }
-                let att_id = att.entity_id();
-                let att_name = att.name().to_string();
-                let att_pos = att.position();
-                let att_yaw = att.player.living.entity.y_rot;
-                let base_dmg = (attack_damage(att.player.held_item())
-                    + (att
-                        .player
-                        .living
-                        .attributes
-                        .get_value("minecraft:attack_damage") as f32
-                        - 1.0))
-                    .max(1.0);
-                let is_crit = !att.player.living.entity.on_ground
-                    && att.player.living.entity.fall_distance > 0.0;
-                let final_dmg = if is_crit { base_dmg * 1.5 } else { base_dmg };
-                let is_sprinting = att.player.living.entity.is_sprinting();
-                if att.game_mode != GameType::Creative {
-                    let mut held = att.player.held_item().clone();
-                    if !held.is_empty() && hurt_item(&mut held, 1) {
-                        *att.player.inventory.get_selected_mut() = held;
-                        att.containers
-                            .send_full_state(&att.player.inventory, &att.conn);
+                let (att_id, att_name, att_pos, att_yaw, final_dmg, is_sprinting) = {
+                    let Some(att) = self.players.get_mut(&conn_id) else {
+                        return;
+                    };
+                    if att.player.living.dead {
+                        return;
                     }
-                }
+                    att.player
+                        .living
+                        .recompute_attributes(&att.player.inventory);
+                    let base_dmg =
+                        (att.player
+                            .living
+                            .attributes
+                            .get_value("minecraft:attack_damage") as f32)
+                            .max(1.0);
+                    let is_crit = !att.player.living.entity.on_ground
+                        && att.player.living.entity.fall_distance > 0.0;
+                    let final_dmg = if is_crit { base_dmg * 1.5 } else { base_dmg };
+                    (
+                        att.entity_id(),
+                        att.name().to_string(),
+                        att.position(),
+                        att.player.living.entity.y_rot,
+                        final_dmg,
+                        att.player.living.entity.is_sprinting(),
+                    )
+                };
                 if let Some(target) = self.entity_dir.get(p.entity_id) {
                     let dx = target.pos.x - att_pos.x;
                     let dy = target.pos.y - att_pos.y;
@@ -2754,8 +3844,15 @@ impl RegionWorld {
                             f64::from(mth::cos(yaw_rad)) * kb_strength,
                         );
                         let src = DamageSource::player_attack(att_id, att_name, att_pos);
-                        let target_region =
-                            RegionCoord::from_chunk(target.chunk, self.region_shift);
+                        let target_region = RegionCoord::from_chunk_dim(
+                            target.dim_id,
+                            target.chunk,
+                            self.region_shift,
+                        );
+                        let mut hit_confirmed = false;
+                        if target.dim_id != self.coord.dim_id {
+                            return;
+                        }
                         if target.is_player {
                             if !self.command_runtime.pvp_enabled()
                                 || !self.command_runtime.gamerules().get_bool("pvp")
@@ -2781,6 +3878,7 @@ impl RegionWorld {
                                     },
                                 );
                             }
+                            hit_confirmed = true;
                         } else if self.entities.contains_key(&target.entity_id) {
                             self.damage_mob_local(
                                 target.entity_id,
@@ -2789,6 +3887,36 @@ impl RegionWorld {
                                 kb,
                                 Some(conn_id),
                             );
+                            hit_confirmed = true;
+                        } else if crate::world::entity::mob::lookup_mob_species(
+                            target
+                                .name
+                                .strip_prefix("minecraft:")
+                                .unwrap_or(&target.name),
+                        )
+                        .is_some()
+                        {
+                            self.router.send_if_exists(
+                                target_region,
+                                RegionMsg::DamageMob {
+                                    entity_id: target.entity_id,
+                                    source: src,
+                                    amount: final_dmg,
+                                    knockback: kb,
+                                },
+                            );
+                            hit_confirmed = true;
+                        }
+                        if hit_confirmed
+                            && let Some(att) = self.players.get_mut(&conn_id)
+                            && att.game_mode != GameType::Creative
+                        {
+                            let mut held = att.player.held_item().clone();
+                            if !held.is_empty() && hurt_item(&mut held, 1) {
+                                *att.player.inventory.get_selected_mut() = held;
+                                att.containers
+                                    .send_full_state(&att.player.inventory, &att.conn);
+                            }
                         }
                     }
                 }
@@ -2891,22 +4019,58 @@ impl RegionWorld {
                 } else if p.action == play::ClientCommandAction::PerformRespawn
                     && let Some(pl) = self.players.get_mut(&conn_id)
                 {
+                    let changed_dim = self.coord.dim_id != 0;
+                    if changed_dim {
+                        pl.containers.close_to_inventory(&mut pl.player.inventory);
+                        if let Some(view) = pl.tracking_view.take() {
+                            ChunkTrackingView::difference(
+                                Some(view),
+                                None,
+                                |_| {},
+                                |cp| {
+                                    self.chunks.remove_ticket(cp);
+                                },
+                            );
+                        }
+                        pl.viewer_tracker.clear_all(&pl.conn);
+                        pl.chunk_sender.reset();
+                        pl.dim_id = 0;
+                        pl.dimension = Identifier::vanilla("overworld");
+                        self.command_runtime
+                            .set_player_dimension(pl.uuid(), Identifier::vanilla("overworld"));
+                    }
                     pl.perform_respawn(self.spawn_pos, self.world_seed);
                     self.entity_dir.upsert(pl.snapshot());
-                    let target = RegionCoord::from_chunk(
+                    let target = RegionCoord::from_chunk_dim(
+                        0,
                         pl.player.living.entity.chunk_pos(),
                         self.region_shift,
                     );
                     if target != self.coord
-                        && let Some(moved) = self.players.shift_remove(&conn_id)
+                        && let Some(mut moved) = self.players.shift_remove(&conn_id)
                     {
+                        if !changed_dim {
+                            if let Some(view) = moved.tracking_view.take() {
+                                ChunkTrackingView::difference(
+                                    Some(view),
+                                    None,
+                                    |_| {},
+                                    |cp| {
+                                        self.chunks.remove_ticket(cp);
+                                    },
+                                );
+                            }
+                            moved.viewer_tracker.clear_all(&moved.conn);
+                            moved.chunk_sender.reset();
+                        }
                         let conn = moved.conn.clone();
                         self.metrics
                             .cross_region_handoffs
                             .fetch_add(1, Ordering::Relaxed);
                         self.router
                             .send_to_region(target, RegionMsg::HandoffPlayer(Box::new(moved)));
-                        conn.common().set_region(target.rx, target.rz);
+                        conn.common()
+                            .set_region_dim(target.dim_id, target.rx, target.rz);
                     }
                 }
             }
@@ -3092,11 +4256,8 @@ impl RegionWorld {
             play::Serverbound::TeleportToEntity(p) => {
                 if let Some(pl) = self.players.get(&conn_id)
                     && pl.game_mode == GameType::Spectator
-                    && let Some(target) = self
-                        .entity_dir
-                        .all_sorted()
-                        .into_iter()
-                        .find(|s| s.uuid == p.uuid)
+                    && let Some(target) = self.entity_dir.find_entity_by_uuid(p.uuid)
+                    && target.dim_id == self.coord.dim_id
                 {
                     self.command_runtime.teleport_player(
                         pl.uuid(),
@@ -3178,17 +4339,24 @@ impl RegionWorld {
             }
             play::Serverbound::SetBeacon(p) => {
                 if let Some(pl) = self.players.get_mut(&conn_id) {
+                    if pl.game_mode == GameType::Spectator {
+                        return;
+                    }
+                    let player_pos = pl.position();
                     let center = BlockPos::new(
-                        mth::floor(pl.position().x),
-                        mth::floor(pl.position().y),
-                        mth::floor(pl.position().z),
+                        mth::floor(player_pos.x),
+                        mth::floor(player_pos.y),
+                        mth::floor(player_pos.z),
                     );
+                    let mut reader = ChunkBlockReader::new(&self.chunks);
                     let mut beacon_pos = None;
-                    'outer: for dx in -6..=6 {
-                        for dy in -6..=6 {
-                            for dz in -6..=6 {
+                    'outer: for dx in -5..=5 {
+                        for dy in -5..=5 {
+                            for dz in -5..=5 {
                                 let bp = BlockPos::new(center.x + dx, center.y + dy, center.z + dz);
-                                if block_name(self.chunks.get_block_state_at(bp))
+                                if crate::server::level::server_player_game_mode::within_reach(
+                                    player_pos, bp,
+                                ) && block_name(reader.get_block_state_at(bp))
                                     == "minecraft:beacon"
                                 {
                                     beacon_pos = Some(bp);
@@ -3197,23 +4365,101 @@ impl RegionWorld {
                             }
                         }
                     }
-                    if let Some(bp) = beacon_pos {
-                        let model = BlockEntityDataModel::Beacon {
-                            pos: bp,
-                            primary_effect: p.primary.map(|v| v.0),
-                            secondary_effect: p.secondary.map(|v| v.0),
-                            levels: 1,
-                        };
-                        self.chunks.put_block_entity_model(&model);
+                    let Some(bp) = beacon_pos else {
+                        return;
+                    };
+                    let mut levels: i32 = 0;
+                    for lvl in 1..=4i32 {
+                        let y = bp.y - lvl;
+                        let mut ok = true;
+                        'layer: for dx in -lvl..=lvl {
+                            for dz in -lvl..=lvl {
+                                let base_name =
+                                    block_name(reader.get_block_state_at(BlockPos::new(
+                                        bp.x + dx,
+                                        y,
+                                        bp.z + dz,
+                                    )));
+                                if !matches!(
+                                    base_name,
+                                    "minecraft:iron_block"
+                                        | "minecraft:gold_block"
+                                        | "minecraft:diamond_block"
+                                        | "minecraft:emerald_block"
+                                        | "minecraft:netherite_block"
+                                ) {
+                                    ok = false;
+                                    break 'layer;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        levels = lvl;
                     }
-                    if let Some(eff_id) = p.primary.map(|v| v.0)
-                        && let Some(eff_name) =
-                            lux_data::builtin_registries::MOB_EFFECT.name(eff_id)
+                    if levels <= 0 {
+                        return;
+                    }
+                    let valid_effect_tier = |name: &str| -> Option<i32> {
+                        match name {
+                            "minecraft:speed" | "minecraft:haste" => Some(1),
+                            "minecraft:resistance" | "minecraft:jump_boost" => Some(2),
+                            "minecraft:strength" => Some(3),
+                            "minecraft:regeneration" => Some(4),
+                            _ => None,
+                        }
+                    };
+                    let valid_primary = p.primary.and_then(|v| {
+                        let name = lux_data::builtin_registries::MOB_EFFECT.name(v.0)?;
+                        let req = valid_effect_tier(name)?;
+                        (levels >= req).then_some((v.0, name))
+                    });
+                    let valid_secondary = if levels >= 4 {
+                        p.secondary.and_then(|v| {
+                            let name = lux_data::builtin_registries::MOB_EFFECT.name(v.0)?;
+                            if name == "minecraft:regeneration"
+                                || valid_primary.is_some_and(|(_, pname)| pname == name)
+                            {
+                                Some((v.0, name))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let model = BlockEntityDataModel::Beacon {
+                        pos: bp,
+                        primary_effect: valid_primary.map(|(id, _)| id),
+                        secondary_effect: valid_secondary.map(|(id, _)| id),
+                        levels,
+                    };
+                    self.chunks.put_block_entity_model(&model);
+                    let primary_amp = if valid_primary
+                        .is_some_and(|(pid, _)| valid_secondary.is_some_and(|(sid, _)| sid == pid))
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    if let Some((_, eff_name)) = valid_primary
                         && let Some(inst) = crate::world::entity::mob_effect::MobEffectInstance::new(
-                            eff_name, 180, 0,
+                            eff_name,
+                            180,
+                            primary_amp,
                         )
                     {
-                        pl.player.living.effects.push(inst.clone());
+                        pl.player.living.add_or_replace_effect(inst.clone());
+                        pl.send_effect_add(&inst);
+                    }
+                    if let Some((_, sec_name)) = valid_secondary
+                        && sec_name == "minecraft:regeneration"
+                        && let Some(inst) = crate::world::entity::mob_effect::MobEffectInstance::new(
+                            sec_name, 180, 0,
+                        )
+                    {
+                        pl.player.living.add_or_replace_effect(inst.clone());
                         pl.send_effect_add(&inst);
                     }
                 }
@@ -3232,41 +4478,65 @@ impl RegionWorld {
                 }
             }
             play::Serverbound::MoveVehicle(p) => {
-                let Some(pl) = self.players.get_mut(&conn_id) else {
+                let Some(player_pos) = self.players.get(&conn_id).and_then(|pl| {
+                    (pl.game_mode != GameType::Spectator
+                        && !pl.player.living.dead
+                        && p.x.is_finite()
+                        && p.y.is_finite()
+                        && p.z.is_finite()
+                        && p.y_rot.is_finite()
+                        && p.x_rot.is_finite()
+                        && p.x.abs() <= 3.0E7
+                        && p.y.abs() <= 2.0E7
+                        && p.z.abs() <= 3.0E7)
+                        .then_some(pl.position())
+                }) else {
                     return;
                 };
-                if p.x.is_finite()
-                    && p.y.is_finite()
-                    && p.z.is_finite()
-                    && p.x.abs() <= 3.0E7
-                    && p.z.abs() <= 3.0E7
-                {
-                    let new_pos = Vec3::new(p.x, p.y, p.z);
-                    let player_pos = pl.position();
+                let new_pos = Vec3::new(p.x, p.y, p.z);
+                if new_pos.distance_to_sqr(&player_pos) > 100.0 {
+                    return;
+                }
+                let Some((veh_id, veh_pos)) = self
+                    .entities
+                    .values()
+                    .filter(|e| {
+                        matches!(
+                            e.kind,
+                            SimEntityKind::Boat { .. } | SimEntityKind::Minecart { .. }
+                        ) && e.entity.pos.distance_to_sqr(&player_pos) <= 16.0
+                    })
+                    .min_by(|a, b| {
+                        a.entity
+                            .pos
+                            .distance_to_sqr(&player_pos)
+                            .total_cmp(&b.entity.pos.distance_to_sqr(&player_pos))
+                    })
+                    .map(|e| (e.entity.id, e.entity.pos))
+                else {
+                    return;
+                };
+                let caller_d2 = veh_pos.distance_to_sqr(&player_pos);
+                let hijacked = self.players.iter().any(|(&other_cid, other)| {
+                    other_cid != conn_id
+                        && other.position().distance_to_sqr(&veh_pos) + 0.25 < caller_d2
+                });
+                if hijacked {
+                    return;
+                }
+                if let Some(pl) = self.players.get_mut(&conn_id) {
                     pl.player.living.entity.pos = new_pos;
                     pl.player.living.entity.y_rot = p.y_rot;
                     pl.player.living.entity.x_rot = p.x_rot;
                     pl.player.living.entity.on_ground = p.on_ground;
                     self.entity_dir.upsert(pl.snapshot());
-                    // Also move nearest Boat/Minecart within 4 blocks
-                    if let Some(veh_id) = self
-                        .entities
-                        .values()
-                        .find(|e| {
-                            matches!(
-                                e.kind,
-                                SimEntityKind::Boat { .. } | SimEntityKind::Minecart { .. }
-                            ) && e.entity.pos.distance_to_sqr(&player_pos) <= 16.0
-                        })
-                        .map(|e| e.entity.id)
-                        && let Some(veh) = self.entities.get_mut(&veh_id)
-                    {
-                        veh.entity.pos = new_pos;
-                        veh.entity.y_rot = p.y_rot;
-                        veh.entity.x_rot = p.x_rot;
-                        veh.entity.on_ground = p.on_ground;
-                        self.entity_dir.upsert(veh.to_snapshot());
-                    }
+                }
+                if let Some(veh) = self.entities.get_mut(&veh_id) {
+                    veh.entity.pos = new_pos;
+                    veh.entity.y_rot = p.y_rot;
+                    veh.entity.x_rot = p.x_rot;
+                    veh.entity.on_ground = p.on_ground;
+                    self.entity_dir.upsert(veh.to_snapshot());
                 }
             }
             play::Serverbound::PaddleBoat(p) => {
@@ -3445,7 +4715,7 @@ fn snapshot_player_data(p: &ServerPlayer) -> PlayerSavedData {
         y_rot: p.player.living.entity.y_rot,
         x_rot: p.player.living.entity.x_rot,
         game_mode: p.game_mode,
-        dimension: "minecraft:overworld".to_string(),
+        dimension: p.dimension.to_string(),
         health: p.player.living.health,
         food_level: p.player.food_level,
         selected_slot: i32::from(p.player.selected_slot),
@@ -3464,18 +4734,93 @@ fn send_equipment_updates(
         entity: p.entity_id(),
         slots: p.player.inventory.equipment_pairs(),
     }) {
-        let viewers = entity_dir.query_range_sorted(p.entity_id(), pos.x, pos.z, range * range);
-        for v in viewers {
+        entity_dir.for_each_in_range(p.entity_id(), p.dim_id, pos.x, pos.z, range * range, |v| {
             if let Some(c) = &v.conn {
                 c.send(frame.clone());
             }
+        });
+    }
+}
+
+#[inline]
+fn is_parallel_move_play_packet(pkt: &play::Serverbound) -> bool {
+    matches!(
+        pkt,
+        play::Serverbound::AcceptTeleportation(_)
+            | play::Serverbound::MovePlayerPos(_)
+            | play::Serverbound::MovePlayerPosRot(_)
+            | play::Serverbound::MovePlayerRot(_)
+            | play::Serverbound::MovePlayerStatusOnly(_)
+            | play::Serverbound::ClientTickEnd(_)
+    )
+}
+
+#[inline]
+fn is_parallel_move_msg(msg: &RegionMsg) -> bool {
+    matches!(
+        msg,
+        RegionMsg::Packet {
+            packet: ServerboundPacket::Play(pkt),
+            ..
+        } if is_parallel_move_play_packet(pkt)
+    )
+}
+
+#[inline]
+fn execute_local_move_packet(
+    player: &mut ServerPlayer,
+    pkt: play::Serverbound,
+    reader: Option<&mut ChunkBlockReader<'_>>,
+) -> Option<f32> {
+    match pkt {
+        play::Serverbound::AcceptTeleportation(p) => {
+            player.handle_accept_teleportation(p);
+            None
         }
+        play::Serverbound::MovePlayerPos(p) => player.handle_move_with_reader(
+            Some(p.pos),
+            None,
+            p.flags.on_ground,
+            p.flags.horizontal_collision,
+            reader,
+        ),
+        play::Serverbound::MovePlayerPosRot(p) => player.handle_move_with_reader(
+            Some(p.pos),
+            Some((p.y_rot, p.x_rot)),
+            p.flags.on_ground,
+            p.flags.horizontal_collision,
+            reader,
+        ),
+        play::Serverbound::MovePlayerRot(p) => {
+            let _ = player.handle_move_with_reader(
+                None,
+                Some((p.y_rot, p.x_rot)),
+                p.flags.on_ground,
+                p.flags.horizontal_collision,
+                reader,
+            );
+            None
+        }
+        play::Serverbound::MovePlayerStatusOnly(p) => player.handle_move_with_reader(
+            None,
+            None,
+            p.flags.on_ground,
+            p.flags.horizontal_collision,
+            reader,
+        ),
+        play::Serverbound::ClientTickEnd(_) => {
+            player.received_position_this_client_tick = false;
+            None
+        }
+        _ => None,
     }
 }
 
 impl RegionWorld {
-    fn spawn_sim_entity_local(&mut self, ent: SimEntity) {
-        let target = RegionCoord::from_chunk(ent.chunk_pos(), self.region_shift);
+    fn spawn_sim_entity_local(&mut self, mut ent: SimEntity) {
+        ent.dim_id = self.coord.dim_id;
+        let target =
+            RegionCoord::from_chunk_dim(self.coord.dim_id, ent.chunk_pos(), self.region_shift);
         if target != self.coord {
             self.metrics
                 .cross_region_handoffs
@@ -3537,14 +4882,18 @@ impl RegionWorld {
             })
         {
             let range2 = f64::from(self.server_view_distance.clamp(2, 32) * 16).powi(2);
-            for v in self
-                .entity_dir
-                .query_range_sorted(entity_id, mob_pos.x, mob_pos.z, range2)
-            {
-                if let Some(c) = &v.conn {
-                    c.send(f.clone());
-                }
-            }
+            self.entity_dir.for_each_in_range(
+                entity_id,
+                self.coord.dim_id,
+                mob_pos.x,
+                mob_pos.z,
+                range2,
+                |v| {
+                    if let Some(c) = &v.conn {
+                        c.send(f.clone());
+                    }
+                },
+            );
         }
         if let Some((bare, full_id, xp, pos)) = died {
             self.entities.shift_remove(&entity_id);
@@ -3661,42 +5010,47 @@ impl RegionWorld {
     }
 
     fn apply_sim_effects(&mut self, eff: SimTickEffects) {
-        let pack_snap = Arc::clone(&self.pack.read().expect("pack lock poisoned"));
-        for (cid, item_eid, mut stack) in eff.pickups_item {
-            if let Some(p) = self.players.get_mut(&cid) {
-                let initial = stack.count();
-                let item_name = stack.id.to_string();
-                if p.player.inventory.add(&mut stack) {
-                    let picked = initial - stack.count();
-                    p.stats.increment_picked_up(&item_name, picked.max(1));
-                    p.check_inventory_advancements(
-                        &pack_snap.advancements,
-                        &pack_snap.recipes,
-                        &pack_snap.loot_tables,
-                    );
-                    p.containers.send_full_state(&p.player.inventory, &p.conn);
-                    if let Ok(f) = PreparedFrame::new(&TakeItemEntity {
-                        item_id: item_eid,
-                        player_id: p.entity_id(),
-                        amount: picked.max(1),
-                    }) {
-                        p.conn.send(f);
+        if !eff.pickups_item.is_empty() {
+            let pack_snap = Arc::clone(&self.pack.read().expect("pack lock poisoned"));
+            for (cid, item_eid, mut stack) in eff.pickups_item {
+                if let Some(p) = self.players.get_mut(&cid) {
+                    let initial = stack.count();
+                    let item_name = stack.id.to_string();
+                    if p.player.inventory.add(&mut stack) {
+                        let picked = initial - stack.count();
+                        p.stats.increment_picked_up(&item_name, picked.max(1));
+                        p.check_inventory_advancements(
+                            &pack_snap.advancements,
+                            &pack_snap.recipes,
+                            &pack_snap.loot_tables,
+                        );
+                        p.containers.send_full_state(&p.player.inventory, &p.conn);
+                        if let Ok(f) = PreparedFrame::new(&TakeItemEntity {
+                            item_id: item_eid,
+                            player_id: p.entity_id(),
+                            amount: picked.max(1),
+                        }) {
+                            p.conn.send(f);
+                        }
+                    }
+                    if !stack.is_empty() {
+                        let drop_pos = p.position();
+                        self.spawn_sim_entity_local(SimEntity::new(
+                            next_entity_id(),
+                            drop_pos,
+                            Vec3::ZERO,
+                            SimEntityKind::Item {
+                                stack,
+                                pickup_delay: 10,
+                                age: 0,
+                            },
+                        ));
                     }
                 }
-                if !stack.is_empty() {
-                    let drop_pos = p.position();
-                    self.spawn_sim_entity_local(SimEntity::new(
-                        next_entity_id(),
-                        drop_pos,
-                        Vec3::ZERO,
-                        SimEntityKind::Item {
-                            stack,
-                            pickup_delay: 10,
-                            age: 0,
-                        },
-                    ));
-                }
             }
+        }
+        for (sid, kind, amt) in eff.self_damages {
+            self.damage_mob_local(sid, &DamageSource::simple(kind), amt, Vec3::ZERO, None);
         }
         for (cid, _orb_eid, xp) in eff.pickups_xp {
             if let Some(p) = self.players.get_mut(&cid) {
@@ -3812,8 +5166,11 @@ impl RegionWorld {
             }
             if let Some(p) = self.players.get(&cid) {
                 self.entity_dir.upsert(p.snapshot());
-                let target =
-                    RegionCoord::from_chunk(p.player.living.entity.chunk_pos(), self.region_shift);
+                let target = RegionCoord::from_chunk_dim(
+                    self.coord.dim_id,
+                    p.player.living.entity.chunk_pos(),
+                    self.region_shift,
+                );
                 if target != self.coord
                     && let Some(moved) = self.players.shift_remove(&cid)
                 {
@@ -3823,11 +5180,12 @@ impl RegionWorld {
                         .fetch_add(1, Ordering::Relaxed);
                     self.router
                         .send_to_region(target, RegionMsg::HandoffPlayer(Box::new(moved)));
-                    conn.common().set_region(target.rx, target.rz);
+                    conn.common()
+                        .set_region_dim(target.dim_id, target.rx, target.rz);
                 }
             }
         } else if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
-            let target = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+            let target = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
             if target != self.coord {
                 let msg = match damage {
                     Some((kind, amount)) => RegionMsg::TeleportAndDamage {
@@ -3858,8 +5216,11 @@ impl RegionWorld {
     ) {
         if self.players.values().any(|p| p.uuid() == uuid) {
             self.teleport_and_damage_local(uuid, land_pos, 0.0, 0.0, Some((DamageKind::Fall, 5.0)));
-        } else if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
-            let owner_region = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+        } else if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid)
+            && snap.dim_id == self.coord.dim_id
+        {
+            let owner_region =
+                RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
             self.router.send_to_region(
                 owner_region,
                 RegionMsg::TeleportAndDamage {
@@ -3876,29 +5237,81 @@ impl RegionWorld {
 
     fn trigger_explosion(&mut self, source_id: Option<i32>, center: Vec3, radius: f32) {
         let search_r = f64::from(radius) * 2.0 + 2.0;
-        let snaps = self.entity_dir.query_range_sorted(
+        let snaps = self.entity_dir.query_range_sorted_dim_arc(
             source_id.unwrap_or(-1),
+            self.coord.dim_id,
             center.x,
             center.z,
             search_r * search_r,
         );
         let targets: Vec<ExplosionEntityTarget> = snaps
             .iter()
-            .filter(|s| s.is_player)
-            .map(|s| ExplosionEntityTarget {
-                entity_id: s.entity_id,
-                conn_id: Some(s.conn_id),
-                aabb: lux_core::AABB::new(
-                    s.pos.x - 0.3,
-                    s.pos.y,
-                    s.pos.z - 0.3,
-                    s.pos.x + 0.3,
-                    s.pos.y + 1.8,
-                    s.pos.z + 0.3,
-                ),
-                eye_pos: Vec3::new(s.pos.x, s.pos.y + 1.62, s.pos.z),
-                ignore_explosion: false,
-                knockback_resistance: 0.0,
+            .filter_map(|s| {
+                if s.is_player {
+                    let kr = self
+                        .players
+                        .values()
+                        .find(|sp| sp.entity_id() == s.entity_id)
+                        .map_or(0.0, |sp| {
+                            sp.player
+                                .living
+                                .attributes
+                                .get_value("minecraft:knockback_resistance")
+                        });
+                    Some(ExplosionEntityTarget {
+                        entity_id: s.entity_id,
+                        conn_id: Some(s.conn_id),
+                        aabb: lux_core::AABB::new(
+                            s.pos.x - 0.3,
+                            s.pos.y,
+                            s.pos.z - 0.3,
+                            s.pos.x + 0.3,
+                            s.pos.y + 1.8,
+                            s.pos.z + 0.3,
+                        ),
+                        eye_pos: Vec3::new(s.pos.x, s.pos.y + 1.62, s.pos.z),
+                        ignore_explosion: false,
+                        knockback_resistance: kr,
+                    })
+                } else if let Some(ent) = self.entities.get(&s.entity_id)
+                    && let SimEntityKind::Mob(m) = &ent.kind
+                {
+                    let (w, h) = ent.dimensions();
+                    let kr = m
+                        .living
+                        .attributes
+                        .get_value("minecraft:knockback_resistance");
+                    Some(ExplosionEntityTarget {
+                        entity_id: s.entity_id,
+                        conn_id: None,
+                        aabb: ent.entity.bounding_box_with_size(w, h),
+                        eye_pos: Vec3::new(s.pos.x, s.pos.y + h * 0.85, s.pos.z),
+                        ignore_explosion: false,
+                        knockback_resistance: kr,
+                    })
+                } else if crate::world::entity::mob::lookup_mob_species(
+                    s.name.strip_prefix("minecraft:").unwrap_or(&s.name),
+                )
+                .is_some()
+                {
+                    Some(ExplosionEntityTarget {
+                        entity_id: s.entity_id,
+                        conn_id: None,
+                        aabb: lux_core::AABB::new(
+                            s.pos.x - 0.4,
+                            s.pos.y,
+                            s.pos.z - 0.4,
+                            s.pos.x + 0.4,
+                            s.pos.y + 1.8,
+                            s.pos.z + 0.4,
+                        ),
+                        eye_pos: Vec3::new(s.pos.x, s.pos.y + 1.4, s.pos.z),
+                        ignore_explosion: false,
+                        knockback_resistance: 0.0,
+                    })
+                } else {
+                    None
+                }
             })
             .collect();
 
@@ -3936,46 +5349,66 @@ impl RegionWorld {
         let part_id = PARTICLE_TYPE.id("minecraft:explosion_emitter").unwrap_or(0);
         let small_part_id = PARTICLE_TYPE.id("minecraft:explosion").unwrap_or(0);
 
-        let nearby = self
-            .entity_dir
-            .query_range_sorted(-1, center.x, center.z, 64.0 * 64.0);
-        for v in nearby {
-            if !v.is_player {
-                continue;
-            }
-            let Some(conn) = &v.conn else {
-                continue;
-            };
-            let hit = res.entity_hits.iter().find(|h| h.entity_id == v.entity_id);
-            if let Ok(f) = PreparedFrame::new(&Explode {
-                center: [center.x, center.y, center.z],
-                radius,
-                block_count: res.destroyed.len() as i32,
-                player_knockback: hit.map(|h| [h.knockback.x, h.knockback.y, h.knockback.z]),
-                explosion_particle: Particle {
-                    type_id: part_id,
+        let block_particles = vec![WeightedExplosionParticle {
+            value: ExplosionParticleInfo {
+                particle: Particle {
+                    type_id: small_part_id,
                     options: ParticleOptions::Simple,
                 },
-                explosion_sound: Holder::Reference(sound_id),
-                block_particles: vec![WeightedExplosionParticle {
-                    value: ExplosionParticleInfo {
-                        particle: Particle {
-                            type_id: small_part_id,
+                scaling: 1.0,
+                speed: 1.0,
+            },
+            weight: 1,
+        }];
+        let base_explode_frame = PreparedFrame::new(&Explode {
+            center: [center.x, center.y, center.z],
+            radius,
+            block_count: res.destroyed.len() as i32,
+            player_knockback: None,
+            explosion_particle: Particle {
+                type_id: part_id,
+                options: ParticleOptions::Simple,
+            },
+            explosion_sound: Holder::Reference(sound_id),
+            block_particles: block_particles.clone(),
+            play_sound: true,
+        })
+        .ok();
+        let dim_id = self.coord.dim_id;
+        let entity_hits = &res.entity_hits;
+        self.entity_dir
+            .for_each_in_range(-1, dim_id, center.x, center.z, 64.0 * 64.0, |v| {
+                if !v.is_player {
+                    return;
+                }
+                let Some(conn) = &v.conn else {
+                    return;
+                };
+                if let Some(hit) = entity_hits.iter().find(|h| h.entity_id == v.entity_id) {
+                    if let Ok(f) = PreparedFrame::new(&Explode {
+                        center: [center.x, center.y, center.z],
+                        radius,
+                        block_count: res.destroyed.len() as i32,
+                        player_knockback: Some([hit.knockback.x, hit.knockback.y, hit.knockback.z]),
+                        explosion_particle: Particle {
+                            type_id: part_id,
                             options: ParticleOptions::Simple,
                         },
-                        scaling: 1.0,
-                        speed: 1.0,
-                    },
-                    weight: 1,
-                }],
-                play_sound: true,
-            }) {
-                conn.send(f);
-            }
-        }
+                        explosion_sound: Holder::Reference(sound_id),
+                        block_particles: block_particles.clone(),
+                        play_sound: true,
+                    }) {
+                        conn.send(f);
+                    }
+                } else if let Some(f) = &base_explode_frame {
+                    conn.send(f.clone());
+                }
+            });
 
         for hit in res.entity_hits {
-            if let Some(snap) = self.entity_dir.get(hit.entity_id) {
+            if let Some(snap) = self.entity_dir.get(hit.entity_id)
+                && snap.dim_id == self.coord.dim_id
+            {
                 let src = DamageSource {
                     kind: DamageKind::Explosion,
                     causing_entity_id: source_id,
@@ -3983,16 +5416,41 @@ impl RegionWorld {
                     source_pos: Some(center),
                     attacker_name: None,
                 };
-                let target_region = RegionCoord::from_chunk(snap.chunk, self.region_shift);
-                if target_region == self.coord
-                    && let Some(cid) = hit.conn_id
+                let target_region =
+                    RegionCoord::from_chunk_dim(self.coord.dim_id, snap.chunk, self.region_shift);
+                if snap.is_player {
+                    let dx = snap.pos.x - center.x;
+                    let dy = snap.pos.y - center.y;
+                    let dz = snap.pos.z - center.z;
+                    // `Explode::player_knockback` already applied client velocity inside 64 blocks.
+                    let player_kb = if dx * dx + dy * dy + dz * dz <= 64.0 * 64.0 {
+                        Vec3::ZERO
+                    } else {
+                        hit.knockback
+                    };
+                    if target_region == self.coord
+                        && let Some(cid) = hit.conn_id
+                    {
+                        self.apply_damage_local(cid, &src, hit.damage, player_kb);
+                    } else {
+                        self.router.send_to_region(
+                            target_region,
+                            RegionMsg::DamagePlayer {
+                                target_uuid: snap.uuid,
+                                source: src,
+                                amount: hit.damage,
+                                knockback: player_kb,
+                            },
+                        );
+                    }
+                } else if target_region == self.coord && self.entities.contains_key(&hit.entity_id)
                 {
-                    self.apply_damage_local(cid, &src, hit.damage, hit.knockback);
+                    self.damage_mob_local(hit.entity_id, &src, hit.damage, hit.knockback, None);
                 } else {
-                    self.router.send_to_region(
+                    self.router.send_if_exists(
                         target_region,
-                        RegionMsg::DamagePlayer {
-                            target_uuid: snap.uuid,
+                        RegionMsg::DamageMob {
+                            entity_id: hit.entity_id,
                             source: src,
                             amount: hit.damage,
                             knockback: hit.knockback,
@@ -4024,7 +5482,11 @@ impl RegionWorld {
             ad.flush();
         }
 
-        while let Some(ev) = self.ticks.block_events.pop_front() {
+        let mut event_budget = 1000usize;
+        while event_budget > 0
+            && let Some(ev) = self.ticks.block_events.pop_front()
+        {
+            event_budget -= 1;
             let state = self.chunks.get_block_state_at(ev.pos);
             if block_registry_id(state) != ev.block_reg_id {
                 continue;
@@ -4068,13 +5530,265 @@ impl RegionWorld {
 
         self.ticks.finish_tick();
     }
+
+    fn tick_hoppers(&mut self, hopper_positions: &[BlockPos]) {
+        use crate::world::level::block::block_entities::{
+            insert_stack_into_slots, transfer_one_to_be,
+        };
+        use crate::world::level::block_state_props::get_state_property;
+        use lux_core::Direction;
+
+        let mut synced_positions: IndexSet<BlockPos> = IndexSet::new();
+        let mut item_buckets: Option<lux_jcompat::LongOpenHashMap<Vec<i32>>> = None;
+        for &pos in hopper_positions {
+            let cur_state = self.chunks.get_block_state_at(pos);
+            if block_name(cur_state) != "minecraft:hopper" {
+                continue;
+            }
+            if get_state_property(cur_state, "enabled") == Some("false") {
+                continue;
+            }
+            let Some(mut model) = self.chunks.get_block_entity_model(pos) else {
+                continue;
+            };
+            let BlockEntityDataModel::Hopper {
+                ref mut items,
+                ref mut transfer_cooldown,
+                ..
+            } = model
+            else {
+                continue;
+            };
+            let prev_cd = *transfer_cooldown;
+            if *transfer_cooldown > 0 {
+                *transfer_cooldown -= 1;
+            }
+            if *transfer_cooldown > 0 {
+                if *transfer_cooldown != prev_cd {
+                    self.chunks.put_block_entity_model(&model);
+                }
+                continue;
+            }
+
+            let facing = match get_state_property(cur_state, "facing") {
+                Some("north") => Direction::North,
+                Some("south") => Direction::South,
+                Some("west") => Direction::West,
+                Some("east") => Direction::East,
+                _ => Direction::Down,
+            };
+
+            let mut changed = false;
+
+            // 1. Push 1 item out toward `facing` container BE
+            let dst_pos = pos.relative(facing);
+            if self.is_pos_local(dst_pos) {
+                if let Some(mut dst_be) = self.chunks.get_block_entity_model(dst_pos) {
+                    for slot in items.iter_mut() {
+                        if slot.is_empty() {
+                            continue;
+                        }
+                        let mut single = slot.clone();
+                        single.set_count(1);
+                        let was_dst_empty = matches!(
+                            &dst_be,
+                            BlockEntityDataModel::Hopper { items: d, .. } if d.iter().all(ItemStack::is_empty)
+                        );
+                        if transfer_one_to_be(&mut dst_be, &mut single, facing) {
+                            slot.shrink(1);
+                            if slot.is_empty() {
+                                *slot = ItemStack::empty();
+                            }
+                            if let BlockEntityDataModel::Hopper {
+                                transfer_cooldown: ref mut dst_cd,
+                                ..
+                            } = dst_be
+                                && was_dst_empty
+                            {
+                                *dst_cd = 8;
+                            }
+                            self.chunks.put_block_entity_model(&dst_be);
+                            synced_positions.insert(dst_pos);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(mut dst_probe) = self.chunks.get_block_entity_model(dst_pos) {
+                for slot in items.iter_mut() {
+                    if slot.is_empty() {
+                        continue;
+                    }
+                    let mut single_probe = slot.clone();
+                    single_probe.set_count(1);
+                    if transfer_one_to_be(&mut dst_probe, &mut single_probe, facing) {
+                        let mut single = slot.clone();
+                        single.set_count(1);
+                        slot.shrink(1);
+                        if slot.is_empty() {
+                            *slot = ItemStack::empty();
+                        }
+                        let dst_coord = RegionCoord::from_chunk_dim(
+                            self.coord.dim_id,
+                            ChunkPos::new(dst_pos.x >> 4, dst_pos.z >> 4),
+                            self.region_shift,
+                        );
+                        self.router.send_to_region(
+                            dst_coord,
+                            RegionMsg::HopperPushItem {
+                                src_pos: pos,
+                                dst_pos,
+                                facing,
+                                stack: single,
+                            },
+                        );
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+
+            // 2. Pull 1 item from container above `pos.above()` or dropped ItemEntity
+            let above_pos = pos.above();
+            let mut pulled = false;
+            if self.is_pos_local(above_pos)
+                && let Some(mut src_be) = self.chunks.get_block_entity_model(above_pos)
+            {
+                let src_slots: &mut [ItemStack] = match &mut src_be {
+                    BlockEntityDataModel::Chest { items: s, .. } => s,
+                    BlockEntityDataModel::Dispenser { items: s, .. } => s,
+                    BlockEntityDataModel::Hopper { items: s, .. } => s,
+                    BlockEntityDataModel::Furnace { items: s, .. } => &mut s[2..3],
+                    BlockEntityDataModel::BrewingStand { items: s, .. } => &mut s[0..3],
+                    _ => &mut [],
+                };
+                for src_slot in src_slots.iter_mut() {
+                    if src_slot.is_empty() {
+                        continue;
+                    }
+                    let mut single = src_slot.clone();
+                    single.set_count(1);
+                    if insert_stack_into_slots(items, &mut single) {
+                        src_slot.shrink(1);
+                        if src_slot.is_empty() {
+                            *src_slot = ItemStack::empty();
+                        }
+                        self.chunks.put_block_entity_model(&src_be);
+                        synced_positions.insert(above_pos);
+                        pulled = true;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !pulled {
+                let buckets = item_buckets.get_or_insert_with(|| {
+                    let mut map: lux_jcompat::LongOpenHashMap<Vec<i32>> =
+                        lux_jcompat::LongOpenHashMap::new();
+                    for (&eid, ent) in &self.entities {
+                        if let SimEntityKind::Item { ref stack, .. } = ent.kind
+                            && !stack.is_empty()
+                        {
+                            let key = ChunkPos::new(
+                                ent.entity.pos.x.floor() as i32,
+                                ent.entity.pos.z.floor() as i32,
+                            )
+                            .as_long();
+                            if let Some(bucket) = map.get_mut(&key) {
+                                bucket.push(eid);
+                            } else {
+                                map.insert(key, vec![eid]);
+                            }
+                        }
+                    }
+                    map
+                });
+                let min_x = f64::from(pos.x);
+                let max_x = min_x + 1.0;
+                let min_y = f64::from(pos.y) + 0.5;
+                let max_y = f64::from(pos.y) + 2.0;
+                let min_z = f64::from(pos.z);
+                let max_z = min_z + 1.0;
+                let mut picked: Option<(i32, i64, usize)> = None;
+                'cell_scan: for bz in [pos.z, pos.z + 1] {
+                    for bx in [pos.x, pos.x + 1] {
+                        let ckey = ChunkPos::new(bx, bz).as_long();
+                        let Some(eids) = buckets.get(&ckey) else {
+                            continue;
+                        };
+                        for (bidx, &eid) in eids.iter().enumerate() {
+                            let Some(ent) = self.entities.get_mut(&eid) else {
+                                continue;
+                            };
+                            let ep = ent.entity.pos;
+                            if ep.x >= min_x
+                                && ep.x <= max_x
+                                && ep.y >= min_y
+                                && ep.y <= max_y
+                                && ep.z >= min_z
+                                && ep.z <= max_z
+                                && let SimEntityKind::Item { ref mut stack, .. } = ent.kind
+                                && !stack.is_empty()
+                                && insert_stack_into_slots(items, stack)
+                            {
+                                changed = true;
+                                if stack.is_empty() {
+                                    ent.entity.removed = true;
+                                    picked = Some((eid, ckey, bidx));
+                                } else {
+                                    ent.publish_snapshot(&self.entity_dir);
+                                }
+                                break 'cell_scan;
+                            }
+                        }
+                    }
+                }
+                if let Some((eid, ckey, bidx)) = picked {
+                    if let Some(eids) = buckets.get_mut(&ckey) {
+                        eids.swap_remove(bidx);
+                    }
+                    self.entities.shift_remove(&eid);
+                    self.entity_dir.remove(eid);
+                    if let Ok(f) = PreparedFrame::new(&RemoveEntities {
+                        entity_ids: vec![VarInt(eid)],
+                    }) {
+                        self.broadcast_chunk_frame(ChunkPos::new(pos.x >> 4, pos.z >> 4), f);
+                    }
+                }
+            }
+
+            if changed {
+                *transfer_cooldown = 8;
+                self.chunks.put_block_entity_model(&model);
+                synced_positions.insert(pos);
+            } else if prev_cd != *transfer_cooldown {
+                self.chunks.put_block_entity_model(&model);
+            }
+        }
+
+        if !synced_positions.is_empty() {
+            let mut updater = CollectingNeighborUpdater::default();
+            let mut ad = RegionRedstoneAdapter::new(self);
+            for spos in &synced_positions {
+                ad.world.broadcast_region_msg_to_chunk_viewers(
+                    ChunkPos::new(spos.x >> 4, spos.z >> 4),
+                    RegionMsg::SyncBlockContainerViewers { pos: *spos },
+                );
+                let st = ad.state_at(*spos);
+                updater.update_neighbors_at(&mut ad, *spos, st, None);
+            }
+            ad.flush();
+        }
+    }
 }
 
 struct RegionRedstoneAdapter<'a> {
     world: &'a mut RegionWorld,
     pending_frames: Vec<(ChunkPos, PreparedFrame)>,
-    pending_lights: Vec<ChunkLightUpdate>,
+    pending_lights: IndexMap<ChunkPos, lux_protocol::types::LightData>,
     pending_tnt: Vec<BlockPos>,
+    pending_dispenses: Vec<(BlockPos, lux_core::Direction, ItemStack, bool)>,
+    pending_be_sync: IndexSet<BlockPos>,
 }
 
 impl<'a> RegionRedstoneAdapter<'a> {
@@ -4082,8 +5796,10 @@ impl<'a> RegionRedstoneAdapter<'a> {
         Self {
             world,
             pending_frames: Vec::new(),
-            pending_lights: Vec::new(),
+            pending_lights: IndexMap::new(),
             pending_tnt: Vec::new(),
+            pending_dispenses: Vec::new(),
+            pending_be_sync: IndexSet::new(),
         }
     }
 
@@ -4096,17 +5812,65 @@ impl<'a> RegionRedstoneAdapter<'a> {
         for (cp, f) in self.pending_frames {
             world.broadcast_chunk_frame(cp, f);
         }
-        for ChunkLightUpdate {
-            chunk_pos,
-            light_data,
-        } in self.pending_lights
-        {
+        for (chunk_pos, light_data) in self.pending_lights {
             if let Ok(frame) = PreparedFrame::new(&play::LightUpdate {
                 x: chunk_pos.x,
                 z: chunk_pos.z,
                 light: light_data,
             }) {
                 world.broadcast_chunk_frame(chunk_pos, frame);
+            }
+        }
+        for bpos in self.pending_be_sync {
+            world.broadcast_region_msg_to_chunk_viewers(
+                ChunkPos::new(bpos.x >> 4, bpos.z >> 4),
+                RegionMsg::SyncBlockContainerViewers { pos: bpos },
+            );
+        }
+        for (pos, facing, stack, is_arrow) in self.pending_dispenses {
+            let [fx, fy, fz] = [
+                f64::from(facing.step_x()),
+                f64::from(facing.step_y()),
+                f64::from(facing.step_z()),
+            ];
+            let spawn_pos = Vec3::new(
+                f64::from(pos.x) + 0.5 + fx * 0.7,
+                f64::from(pos.y) + 0.5 + fy * 0.7,
+                f64::from(pos.z) + 0.5 + fz * 0.7,
+            );
+            let vel = if is_arrow {
+                Vec3::new(fx * 1.1, fy * 1.1 + 0.1, fz * 1.1)
+            } else {
+                Vec3::new(fx * 0.25, fy * 0.25 + 0.1, fz * 0.25)
+            };
+            let kind = if is_arrow {
+                SimEntityKind::Arrow {
+                    owner_id: None,
+                    pickup_stack: stack,
+                    in_ground: false,
+                    in_ground_ticks: 0,
+                    base_damage: 2.0,
+                }
+            } else {
+                SimEntityKind::Item {
+                    stack,
+                    pickup_delay: 10,
+                    age: 0,
+                }
+            };
+            let eid = next_entity_id();
+            let ent = SimEntity::new(eid, spawn_pos, vel, kind);
+            let coord = RegionCoord::from_chunk_dim(
+                world.coord.dim_id,
+                ChunkPos::new(pos.x >> 4, pos.z >> 4),
+                world.region_shift,
+            );
+            if coord == world.coord {
+                world.spawn_sim_entity_local(ent);
+            } else {
+                world
+                    .router
+                    .send_to_region(coord, RegionMsg::SpawnSimEntity(Box::new(ent)));
             }
         }
         for pos in self.pending_tnt {
@@ -4126,8 +5890,11 @@ impl<'a> RegionRedstoneAdapter<'a> {
                     owner_id: None,
                 },
             );
-            let coord =
-                RegionCoord::from_chunk(ChunkPos::new(pos.x >> 4, pos.z >> 4), world.region_shift);
+            let coord = RegionCoord::from_chunk_dim(
+                world.coord.dim_id,
+                ChunkPos::new(pos.x >> 4, pos.z >> 4),
+                world.region_shift,
+            );
             if coord == world.coord {
                 world.spawn_sim_entity_local(tnt);
             } else {
@@ -4178,9 +5945,12 @@ impl RedstoneWorld for RegionRedstoneAdapter<'_> {
         {
             self.pending_frames.push((cp, f));
         }
-        self.pending_lights.extend(lus);
+        for lu in lus {
+            self.pending_lights.insert(lu.chunk_pos, lu.light_data);
+        }
         if is_moving {
-            let target = RegionCoord::from_chunk(cp, self.world.region_shift);
+            let target =
+                RegionCoord::from_chunk_dim(self.world.coord.dim_id, cp, self.world.region_shift);
             if target == self.world.coord {
                 self.world.active_moving_pistons.insert(pos);
             } else {
@@ -4202,6 +5972,7 @@ impl RedstoneWorld for RegionRedstoneAdapter<'_> {
         let pos = model.pos();
         let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
         self.world.chunks.put_block_entity_model(&model);
+        self.pending_be_sync.insert(pos);
         if let Ok(f) = PreparedFrame::new(&BlockEntityData {
             pos,
             block_entity_type: model.registry_id(),
@@ -4228,7 +5999,8 @@ impl RedstoneWorld for RegionRedstoneAdapter<'_> {
                 priority,
             );
         } else {
-            let target = RegionCoord::from_chunk(
+            let target = RegionCoord::from_chunk_dim(
+                self.world.coord.dim_id,
                 ChunkPos::new(pos.x >> 4, pos.z >> 4),
                 self.world.region_shift,
             );
@@ -4272,7 +6044,8 @@ impl RedstoneWorld for RegionRedstoneAdapter<'_> {
                 TickPriority::Normal,
             );
         } else {
-            let target = RegionCoord::from_chunk(
+            let target = RegionCoord::from_chunk_dim(
+                self.world.coord.dim_id,
                 ChunkPos::new(pos.x >> 4, pos.z >> 4),
                 self.world.region_shift,
             );
@@ -4300,7 +6073,8 @@ impl RedstoneWorld for RegionRedstoneAdapter<'_> {
         if self.is_pos_local(pos) {
             self.world.ticks.push_block_event(ev);
         } else {
-            let target = RegionCoord::from_chunk(
+            let target = RegionCoord::from_chunk_dim(
+                self.world.coord.dim_id,
                 ChunkPos::new(pos.x >> 4, pos.z >> 4),
                 self.world.region_shift,
             );
@@ -4326,6 +6100,17 @@ impl RedstoneWorld for RegionRedstoneAdapter<'_> {
 
     fn ignite_tnt(&mut self, pos: BlockPos) {
         self.pending_tnt.push(pos);
+    }
+
+    fn dispense_item(
+        &mut self,
+        pos: BlockPos,
+        facing: lux_core::Direction,
+        stack: ItemStack,
+        is_arrow: bool,
+    ) {
+        self.pending_be_sync.insert(pos);
+        self.pending_dispenses.push((pos, facing, stack, is_arrow));
     }
 
     fn has_entity_at(&self, pos: BlockPos) -> bool {
@@ -4375,14 +6160,16 @@ impl RedstoneWorld for RegionRedstoneAdapter<'_> {
     }
 
     fn is_pos_local(&self, pos: BlockPos) -> bool {
-        RegionCoord::from_chunk(
+        RegionCoord::from_chunk_dim(
+            self.world.coord.dim_id,
             ChunkPos::new(pos.x >> 4, pos.z >> 4),
             self.world.region_shift,
         ) == self.world.coord
     }
 
     fn enqueue_remote_neighbor(&mut self, pos: BlockPos, from_pos: BlockPos) {
-        let target = RegionCoord::from_chunk(
+        let target = RegionCoord::from_chunk_dim(
+            self.world.coord.dim_id,
             ChunkPos::new(pos.x >> 4, pos.z >> 4),
             self.world.region_shift,
         );

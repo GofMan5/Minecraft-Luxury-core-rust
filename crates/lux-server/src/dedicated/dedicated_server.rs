@@ -16,7 +16,37 @@ pub struct DedicatedServer;
 
 impl DedicatedServer {
     pub fn boot(server_dir: &Path, props: DedicatedServerProperties) -> Result<RunningServer> {
+        match crate::install::ensure_vanilla_installed_for_server(server_dir) {
+            Ok(Some(src)) => {
+                tracing::info!(
+                    source = %src.display(),
+                    target = %server_dir.join("vanilla").join(lux_data::version::ID).display(),
+                    "Auto-installed vanilla 26.3 data pack"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to auto-install vanilla 26.3 data pack"
+                );
+            }
+        }
         let pack = VanillaPack::load_or_builtin(server_dir)?;
+        if pack.tags.is_empty() {
+            tracing::error!(
+                dir = %server_dir.display(),
+                "Vanilla data pack is NOT installed (UpdateTags is empty). Real Minecraft 26.3 clients will disconnect during Registry Loading. Install with `luxd install --jar <server-26.3.jar> --dir {}` or set LUX_VANILLA_DIR.",
+                server_dir.display()
+            );
+        } else {
+            tracing::info!(
+                packs = ?pack.selected_pack_ids,
+                registries = pack.synced_registries.len(),
+                tag_registries = pack.tags.len(),
+                "Loaded server data packs"
+            );
+        }
         let mut config = props.to_server_config();
         config.world_dir = Some(server_dir.join(&props.level_name));
         let addr = props.bind_addr();

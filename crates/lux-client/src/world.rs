@@ -1,6 +1,6 @@
 //! Client-side replicated world state fed by server packets.
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use lux_core::chat::Component;
 use lux_core::{BlockPos, GameType, Identifier, ItemStack};
 use lux_nbt::{CompoundTag, Tag};
@@ -115,6 +115,7 @@ pub struct ClientWorld {
     pub advancements_tab: Option<Identifier>,
     pub merchant_offers: Option<(i32, Vec<play::MerchantOfferWire>, i32, i32, bool, bool)>,
     pub recipe_book_recipes: Vec<i32>,
+    pub recipe_book_set: IndexSet<i32>,
     pub recipe_book_settings: Option<play::RecipeBookSettings>,
     pub maps: IndexMap<i32, (i8, bool, Vec<u8>, Vec<play::MapDecorationWire>)>,
     pub world_border: Option<play::InitializeBorder>,
@@ -122,6 +123,78 @@ pub struct ClientWorld {
 }
 
 impl ClientWorld {
+    /// Applies a decoded play packet by value, moving chunk & tag payloads without extra cloning.
+    pub fn apply_play_owned(&mut self, pkt: play::Clientbound) {
+        match pkt {
+            play::Clientbound::Login(login) => {
+                self.player_id = login.player_id;
+                self.game_mode = Some(login.spawn_info.game_type);
+                self.spawn_info = Some(login.spawn_info);
+            }
+            play::Clientbound::SetDefaultSpawnPosition(sp) => {
+                self.spawn_pos = Some(sp.pos);
+            }
+            play::Clientbound::LevelChunkWithLight(c) => {
+                self.total_chunks_received += 1;
+                self.chunks.insert((c.x, c.z), c);
+            }
+            play::Clientbound::LightUpdate(lu) => {
+                self.light_updates_received += 1;
+                if let Some(chunk) = self.chunks.get_mut(&(lu.x, lu.z)) {
+                    chunk.light = lu.light.clone();
+                }
+                self.last_light_update = Some((lu.x, lu.z, lu.light));
+            }
+            play::Clientbound::SystemChat(sc) => {
+                self.chat_log.push(sc.content);
+            }
+            play::Clientbound::ServerData(sd) => {
+                self.server_data_seen = true;
+                self.server_motd = Some(sd.motd);
+            }
+            play::Clientbound::Commands(cmds) => {
+                self.command_nodes = cmds.entries;
+            }
+            play::Clientbound::UpdateTags(ut) => {
+                self.play_tags_updates += 1;
+                self.play_tags = ut.tags;
+            }
+            play::Clientbound::Respawn(rs) => {
+                if self
+                    .spawn_info
+                    .as_ref()
+                    .is_some_and(|s| s.dimension != rs.spawn_info.dimension)
+                {
+                    self.chunks.clear();
+                    self.entities.clear();
+                }
+                self.game_mode = Some(rs.spawn_info.game_type);
+                self.spawn_info = Some(rs.spawn_info);
+                self.dead = false;
+                self.respawn_count += 1;
+            }
+            play::Clientbound::RecipeBookAdd(rba) => {
+                if rba.replace {
+                    self.recipe_book_recipes.clear();
+                    self.recipe_book_set.clear();
+                }
+                for e in &rba.entries {
+                    if self.recipe_book_set.insert(e.id) {
+                        self.recipe_book_recipes.push(e.id);
+                    }
+                }
+            }
+            play::Clientbound::RecipeBookRemove(rbr) => {
+                for id in &rbr.recipes {
+                    self.recipe_book_set.shift_remove(id);
+                }
+                self.recipe_book_recipes
+                    .retain(|id| self.recipe_book_set.contains(id));
+            }
+            other => self.apply_play(&other),
+        }
+    }
+
     pub fn apply_play(&mut self, pkt: &play::Clientbound) {
         match pkt {
             play::Clientbound::Login(login) => {
@@ -412,6 +485,14 @@ impl ClientWorld {
                 }
             }
             play::Clientbound::Respawn(rs) => {
+                if self
+                    .spawn_info
+                    .as_ref()
+                    .is_some_and(|s| s.dimension != rs.spawn_info.dimension)
+                {
+                    self.chunks.clear();
+                    self.entities.clear();
+                }
                 self.spawn_info = Some(rs.spawn_info.clone());
                 self.game_mode = Some(rs.spawn_info.game_type);
                 self.dead = false;
@@ -618,16 +699,20 @@ impl ClientWorld {
             play::Clientbound::RecipeBookAdd(rba) => {
                 if rba.replace {
                     self.recipe_book_recipes.clear();
+                    self.recipe_book_set.clear();
                 }
                 for e in &rba.entries {
-                    if !self.recipe_book_recipes.contains(&e.id) {
+                    if self.recipe_book_set.insert(e.id) {
                         self.recipe_book_recipes.push(e.id);
                     }
                 }
             }
             play::Clientbound::RecipeBookRemove(rbr) => {
+                for id in &rbr.recipes {
+                    self.recipe_book_set.shift_remove(id);
+                }
                 self.recipe_book_recipes
-                    .retain(|id| !rbr.recipes.contains(id));
+                    .retain(|id| self.recipe_book_set.contains(id));
             }
             play::Clientbound::RecipeBookSettings(rbs) => {
                 self.recipe_book_settings = Some(*rbs);

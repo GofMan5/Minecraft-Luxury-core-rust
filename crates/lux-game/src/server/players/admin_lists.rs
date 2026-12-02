@@ -430,6 +430,10 @@ impl AdminListsState {
     }
 
     pub fn record_user_cache(&mut self, uuid: Uuid, name: &str) {
+        const MAX_USERCACHE_ENTRIES: usize = 4096;
+        if self.usercache.len() >= MAX_USERCACHE_ENTRIES && !self.usercache.contains_key(&uuid) {
+            self.usercache.swap_remove_index(0);
+        }
         let expires = SystemTime::now() + std::time::Duration::from_secs(30 * 86_400);
         self.usercache.insert(
             uuid,

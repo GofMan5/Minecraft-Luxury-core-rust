@@ -16,6 +16,13 @@ mimalloc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui_ce_elements.workspace = true
 
 [lints]
 workspace = true

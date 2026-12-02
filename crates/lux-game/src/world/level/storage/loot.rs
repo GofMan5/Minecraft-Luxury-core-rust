@@ -5,6 +5,8 @@
 //! conditions, and item functions (`set_count`, `apply_bonus`, `explosion_decay`, `furnace_smelt`,
 //! `set_damage`, `enchant_with_levels`, `enchant_randomly`, `set_potion`, `limit_count`).
 
+use std::sync::{Arc, OnceLock};
+
 use indexmap::IndexMap;
 use lux_codec::lenient_json;
 use lux_core::{BlockPos, Identifier, ItemStack};
@@ -188,6 +190,11 @@ pub struct LootTable {
     pub functions: Vec<LootFunction>,
 }
 
+fn empty_enchant_ids() -> &'static Arc<IndexMap<String, i32>> {
+    static EMPTY: OnceLock<Arc<IndexMap<String, i32>>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(IndexMap::new()))
+}
+
 /// Evaluation parameters for rolling a `LootTable`.
 #[derive(Debug, Clone)]
 pub struct LootParams {
@@ -199,7 +206,7 @@ pub struct LootParams {
     pub silk_touch_level: i32,
     pub fortune_level: i32,
     pub looting_level: i32,
-    pub enchantment_ids: IndexMap<String, i32>,
+    pub enchantment_ids: Arc<IndexMap<String, i32>>,
 }
 
 impl Default for LootParams {
@@ -213,7 +220,7 @@ impl Default for LootParams {
             silk_touch_level: 0,
             fortune_level: 0,
             looting_level: 0,
-            enchantment_ids: IndexMap::new(),
+            enchantment_ids: Arc::clone(empty_enchant_ids()),
         }
     }
 }

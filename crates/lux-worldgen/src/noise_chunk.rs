@@ -191,12 +191,31 @@ impl NoiseWorldGenerator {
                         }
                     }
                 }
-                for qx in 0..4 {
-                    for qz in 0..4 {
-                        let bqx = chunk_x * 4 + qx as i32;
-                        let bqz = chunk_z * 4 + qz as i32;
-                        let pt = ClimatePoint::sample(&self.router, bqx, 16, bqz);
-                        biome_cols[qx * 4 + qz] = pick_biome(self.dim, pt, bqx * 4, bqz * 4);
+                if self.dim == DimensionKind::End {
+                    let zero_pt = ClimatePoint {
+                        temperature: 0.0,
+                        humidity: 0.0,
+                        continentalness: 0.0,
+                        erosion: 0.0,
+                        depth: 0.0,
+                        weirdness: 0.0,
+                    };
+                    for qx in 0..4 {
+                        for qz in 0..4 {
+                            let bqx = chunk_x * 4 + qx as i32;
+                            let bqz = chunk_z * 4 + qz as i32;
+                            biome_cols[qx * 4 + qz] =
+                                pick_biome(self.dim, zero_pt, bqx * 4, bqz * 4);
+                        }
+                    }
+                } else {
+                    for qx in 0..4 {
+                        for qz in 0..4 {
+                            let bqx = chunk_x * 4 + qx as i32;
+                            let bqz = chunk_z * 4 + qz as i32;
+                            let pt = ClimatePoint::sample(&self.router, bqx, 16, bqz);
+                            biome_cols[qx * 4 + qz] = pick_biome(self.dim, pt, bqx * 4, bqz * 4);
+                        }
                     }
                 }
             }
@@ -204,6 +223,7 @@ impl NoiseWorldGenerator {
             // 3. Trilinearly interpolate cell-by-cell with conservative uniform-cell fast paths
             blocks.clear();
             blocks.resize(16 * 16 * height, BlockMaterialRole::Air);
+            let mut col_max_non_air_iy = [0usize; 256];
             let max_wy = min_y + height as i32 - 1;
             let sea_level = self.settings.sea_level;
             let cell_cols = 16 / cw;
@@ -262,10 +282,15 @@ impl NoiseWorldGenerator {
                                 _ => None,
                             };
                             if let Some(fill_role) = solid_role {
+                                let top_iy = iy0 + ch - 1;
                                 for dx in 0..cw {
                                     for dz in 0..cw {
-                                        let base = ((lx0 + dx) * 16 + (lz0 + dz)) * height + iy0;
+                                        let col = (lx0 + dx) * 16 + (lz0 + dz);
+                                        let base = col * height + iy0;
                                         blocks[base..base + ch].fill(fill_role);
+                                        if top_iy > col_max_non_air_iy[col] {
+                                            col_max_non_air_iy[col] = top_iy;
+                                        }
                                     }
                                 }
                                 continue;
@@ -278,8 +303,10 @@ impl NoiseWorldGenerator {
                             for dz in 0..cw {
                                 let lz = lz0 + dz;
                                 let fz = dz as f64 / (cw as f64);
+                                let col = lx * 16 + lz;
                                 let biome = biome_cols[(lx / 4) * 4 + (lz / 4)];
-                                let col_base = (lx * 16 + lz) * height;
+                                let col_base = col * height;
+                                let mut col_top = col_max_non_air_iy[col];
                                 for dy in 0..ch {
                                     let iy = iy0 + dy;
                                     let fy = dy as f64 / (ch as f64);
@@ -331,22 +358,32 @@ impl NoiseWorldGenerator {
                                         BlockMaterialRole::Air
                                     };
                                     blocks[col_base + iy] = role;
+                                    if role != BlockMaterialRole::Air && iy > col_top {
+                                        col_top = iy;
+                                    }
                                 }
+                                col_max_non_air_iy[col] = col_top;
                             }
                         }
                     }
                 }
             }
 
-            // Surface top-down pass (Overworld grass/dirt/sand/snow — only applies at `wy >= sea_level - 2`)
+            // Surface top-down pass (Overworld grass/dirt/sand/snow — only applies down to `sea_level - 2`
+            // and never above `col_max_non_air_iy[col]`).
             if self.dim == DimensionKind::Overworld {
                 let iy_min_surface = (sea_level - 2 - min_y).max(0) as usize;
                 for lx in 0..16 {
                     for lz in 0..16 {
+                        let col = lx * 16 + lz;
+                        let max_iy = col_max_non_air_iy[col];
+                        if max_iy < iy_min_surface {
+                            continue;
+                        }
                         let biome = biome_cols[(lx / 4) * 4 + (lz / 4)];
-                        let col_base = (lx * 16 + lz) * height;
+                        let col_base = col * height;
                         let mut depth_below_air = 0i32;
-                        for iy in (iy_min_surface..height).rev() {
+                        for iy in (iy_min_surface..=max_iy).rev() {
                             let role = blocks[col_base + iy];
                             if role == BlockMaterialRole::Air {
                                 depth_below_air = 0;

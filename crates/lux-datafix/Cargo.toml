@@ -13,6 +13,7 @@ lux-nbt.workspace = true
 lux-data.workspace = true
 indexmap.workspace = true
 flate2.workspace = true
+lz4_flex.workspace = true
 
 [lints]
 workspace = true

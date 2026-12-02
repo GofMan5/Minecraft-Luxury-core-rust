@@ -1,56 +1,33 @@
 //! Luxury Core (`luxd`) multi-core Minecraft 26.3 dedicated server binary.
+//! Supports three launch interfaces: Standard Console (`--console`), Ratatui TUI (`--tui`),
+//! and Windows GPUI-CE Desktop App (`--gui`).
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+mod logging;
+mod ui;
+
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
 use lux_server::ThreadingMode;
+use lux_server::dedicated::dedicated_server::DedicatedServer;
 use lux_server::dedicated::dedicated_server_properties::DedicatedServerProperties;
 use lux_server::install::install_from_jar;
-use lux_server::main_loop::run_server;
-use tracing_subscriber::fmt::MakeWriter;
+use lux_server::ui_bridge::{ServerController, StdoutEcho};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[derive(Clone)]
-struct TeeLogWriter {
-    file: Arc<Mutex<File>>,
-}
-
-struct TeeGuard {
-    file: Arc<Mutex<File>>,
-}
-
-impl Write for TeeGuard {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let _ = io::stdout().write_all(buf);
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.write_all(buf);
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let _ = io::stdout().flush();
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.flush();
-        }
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for TeeLogWriter {
-    type Writer = TeeGuard;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        TeeGuard {
-            file: Arc::clone(&self.file),
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UiMode {
+    /// Classic terminal console (rich styled TTY output, clean plain logs when piped).
+    Console,
+    /// Full-screen interactive terminal dashboard (Ratatui).
+    Tui,
+    /// Native Windows GPU-accelerated desktop interface (GPUI-CE).
+    Gui,
 }
 
 fn ensure_eula(base_dir: &Path, agree_eula: bool) -> Result<bool> {
@@ -80,7 +57,11 @@ fn ensure_eula(base_dir: &Path, agree_eula: bool) -> Result<bool> {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "luxd", version, about = "Luxury Core Minecraft 26.3 server")]
+#[command(
+    name = "luxd",
+    version,
+    about = "Luxury Core Minecraft 26.3 multi-core server (Console / TUI / Windows GPUI-CE GUI)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -116,8 +97,24 @@ enum Commands {
         init_settings: bool,
         #[arg(long)]
         agree_eula: bool,
-        #[arg(long)]
+        /// Interface mode (`console`, `tui`, or `gui`).
+        #[arg(long, value_enum, alias = "ui")]
+        mode: Option<UiMode>,
+        /// Launch in Standard Console mode (default).
+        #[arg(long, conflicts_with_all = ["tui", "gui", "mode"])]
+        console: bool,
+        /// Launch in interactive Ratatui TUI dashboard mode.
+        #[arg(long, conflicts_with_all = ["console", "gui", "nogui", "mode"])]
+        tui: bool,
+        /// Launch in native Windows GPUI-CE desktop GUI mode.
+        #[arg(long, conflicts_with_all = ["console", "tui", "nogui", "mode"])]
+        gui: bool,
+        /// Force headless/standard console mode (Minecraft CLI compatibility).
+        #[arg(long, conflicts_with_all = ["tui", "gui"])]
         nogui: bool,
+        /// Disable ANSI styling in Standard Console mode.
+        #[arg(long)]
+        no_color: bool,
         #[arg(long)]
         bonus_chest: bool,
         #[arg(long)]
@@ -134,32 +131,29 @@ enum Commands {
     },
 }
 
-fn init_logging(logs_dir: Option<&Path>) {
-    if let Some(ld) = logs_dir
-        && std::fs::create_dir_all(ld).is_ok()
-        && let Ok(file) = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(ld.join("latest.log"))
-    {
-        let writer = TeeLogWriter {
-            file: Arc::new(Mutex::new(file)),
-        };
-        let _ = tracing_subscriber::fmt()
-            .with_writer(writer)
-            .with_ansi(false)
-            .try_init();
-        return;
+fn resolve_ui_mode(
+    mode: Option<UiMode>,
+    console: bool,
+    tui: bool,
+    gui: bool,
+    nogui: bool,
+) -> UiMode {
+    if nogui || console {
+        UiMode::Console
+    } else if tui {
+        UiMode::Tui
+    } else if gui {
+        UiMode::Gui
+    } else {
+        mode.unwrap_or(UiMode::Console)
     }
-    let _ = tracing_subscriber::fmt().try_init();
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Install { jar, dir } => {
-            init_logging(None);
+            let _logs = logging::init_log_bus(None, StdoutEcho::Plain);
             let count = install_from_jar(&jar, &dir)?;
             println!("Installed {count} vanilla assets into {}", dir.display());
             Ok(())
@@ -178,14 +172,38 @@ fn main() -> Result<()> {
             erase_cache,
             init_settings,
             agree_eula,
-            nogui: _,
+            mode,
+            console,
+            tui,
+            gui,
+            nogui,
+            no_color,
             bonus_chest: _,
             demo: _,
             safe_mode: _,
         } => {
+            let ui_mode = resolve_ui_mode(mode, console, tui, gui, nogui);
+            if ui_mode == UiMode::Tui
+                && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal())
+            {
+                bail!(
+                    "TUI mode requires an interactive terminal (pass --console or --nogui when stdin/stdout are redirected)."
+                );
+            }
+            #[cfg(not(target_os = "windows"))]
+            if ui_mode == UiMode::Gui {
+                bail!("GPUI-CE GUI mode is supported on Windows targets.");
+            }
+
             let base_dir = universe.unwrap_or(dir);
             std::fs::create_dir_all(&base_dir)?;
-            init_logging(Some(&base_dir.join("logs")));
+
+            let styled_console = ui::console::should_use_styled_console(no_color);
+            let initial_echo = match ui_mode {
+                UiMode::Console if !styled_console => StdoutEcho::Plain,
+                UiMode::Console | UiMode::Tui | UiMode::Gui => StdoutEcho::None,
+            };
+            let logs = logging::init_log_bus(Some(&base_dir.join("logs")), initial_echo);
 
             let mut props = DedicatedServerProperties::load_or_create(&base_dir)?;
             if let Some(w) = world {
@@ -200,11 +218,13 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if !ensure_eula(&base_dir, agree_eula)? {
-                tracing::error!(
-                    path = %base_dir.join("eula.txt").display(),
-                    "You need to agree to the EULA in order to run the server. Go to eula.txt or pass --agree-eula."
+                let eula_path = base_dir.join("eula.txt");
+                let msg = format!(
+                    "You need to agree to the EULA in order to run the server. Edit {} or pass --agree-eula.",
+                    eula_path.display()
                 );
-                return Ok(());
+                tracing::error!("{msg}");
+                bail!("{msg}");
             }
             if force_upgrade {
                 let world_dir = base_dir.join(&props.level_name);
@@ -235,7 +255,37 @@ fn main() -> Result<()> {
             if let Some(n) = io_threads {
                 props.io_threads = n;
             }
-            run_server(props, &base_dir)
+
+            let running = DedicatedServer::boot(&base_dir, props.clone())?;
+            let controller = ServerController::new(&running, &props, Arc::clone(&logs));
+
+            tracing::info!(
+                addr = %running.local_addr,
+                tick_workers = running.tick_workers,
+                compute_workers = running.compute_workers,
+                "Luxury Core multi-core server listening"
+            );
+            if !props.online_mode {
+                tracing::warn!("Server is running in offline/insecure mode (online-mode=false)");
+            }
+
+            match ui_mode {
+                UiMode::Console => {
+                    ui::console::run_standard_console(controller, running, styled_console);
+                    Ok(())
+                }
+                UiMode::Tui => ui::tui::run_tui(controller, running),
+                UiMode::Gui => {
+                    #[cfg(target_os = "windows")]
+                    {
+                        ui::gui::run_gui(controller, running)
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        unreachable!("checked above")
+                    }
+                }
+            }
         }
     }
 }

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use base64::Engine;
 use lux_game::server::network::connection::TaskQueue;
@@ -14,6 +15,19 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_HTTP_REQUEST_BYTES: usize = 1024 * 1024;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn const_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= usize::from(ba ^ bb);
+    }
+    std::hint::black_box(diff) == 0
+}
 
 pub async fn run_jsonrpc_listener(
     listener: TcpListener,
@@ -40,27 +54,60 @@ async fn handle_connection(
     tasks: TaskQueue,
     stop_flag: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    let mut buf = vec![0u8; 8192];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-    let Some((headers_part, body_part)) = req.split_once("\r\n\r\n") else {
-        return Ok(());
+    let mut raw_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if raw_buf.len() >= 16_384 {
+            return Ok(());
+        }
+        let Ok(Ok(n)) = tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp)).await else {
+            return Ok(());
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        raw_buf.extend_from_slice(&tmp[..n]);
     };
+    let headers_part = String::from_utf8_lossy(&raw_buf[..header_end - 4]).into_owned();
+    let content_len = headers_part
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+        .min(MAX_HTTP_REQUEST_BYTES);
+    while raw_buf.len() < header_end + content_len {
+        let Ok(Ok(n)) = tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp)).await else {
+            return Ok(());
+        };
+        if n == 0 {
+            break;
+        }
+        raw_buf.extend_from_slice(&tmp[..n]);
+        if raw_buf.len() > header_end + MAX_HTTP_REQUEST_BYTES {
+            return Ok(());
+        }
+    }
+    let body_end = (header_end + content_len).min(raw_buf.len());
+    let body_part = String::from_utf8_lossy(&raw_buf[header_end..body_end]).into_owned();
 
     // Bearer auth check when secret is non-empty
     if !secret.is_empty() {
+        let expected = format!("Bearer {secret}");
         let authorized = headers_part.lines().any(|line| {
-            let lower = line.to_ascii_lowercase();
-            if let Some(val) = lower.strip_prefix("authorization:") {
-                let raw_val = line[14..].trim();
-                let _ = val;
-                raw_val == format!("Bearer {secret}")
-            } else {
-                false
-            }
+            let Some((k, v)) = line.split_once(':') else {
+                return false;
+            };
+            k.trim().eq_ignore_ascii_case("authorization")
+                && const_time_eq(v.trim().as_bytes(), expected.as_bytes())
         });
         if !authorized {
             stream

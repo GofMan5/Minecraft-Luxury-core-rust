@@ -33,11 +33,11 @@ fn resolve_player_identity(src: &CommandSourceStack, name: &str) -> (Uuid, Strin
     if let Some(rt) = src.runtime() {
         if let Some(snap) = rt
             .entity_dir()
-            .all_sorted()
+            .all_players()
             .into_iter()
-            .find(|s| s.is_player && s.name.eq_ignore_ascii_case(name))
+            .find(|s| s.name.eq_ignore_ascii_case(name))
         {
-            return (snap.uuid, snap.name);
+            return (snap.uuid, snap.name.to_string());
         }
         if let Some(admin) = rt.admin()
             && let Some(uuid) = admin.read().resolve_uuid_by_name(name)

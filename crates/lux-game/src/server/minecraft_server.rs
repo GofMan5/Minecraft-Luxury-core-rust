@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
@@ -40,7 +40,7 @@ use crate::server::network::server_game_packet_listener_impl::monotonic_millis;
 use crate::server::network::signed_chat::SharedSignedChat;
 use crate::server::packs::vanilla_pack::{PackError, VanillaPack};
 use crate::server::players::admin_lists::SharedAdminState;
-use crate::server::players::player_list::{PlayerList, place_new_player};
+use crate::server::players::player_list::{PlayerList, place_new_player_in_dimensions};
 use crate::world::level::block::block_entities::BlockEntityDataModel;
 use crate::world::level::chunk::storage::region_file::CompressionMode;
 use crate::world::level::gamerules::SharedGameRules;
@@ -187,7 +187,7 @@ struct RuntimeBridge {
     dragon_fight:
         Arc<Mutex<Option<crate::world::level::dimension::end_dragon_fight::EndDragonFight>>>,
     global_tx: mpsc::Sender<GlobalEvent>,
-    scheduler: Mutex<Option<Arc<RegionScheduler>>>,
+    scheduler: OnceLock<Arc<RegionScheduler>>,
     stop_flag: Arc<AtomicBool>,
     admin: SharedAdminState,
     chat_sessions: SharedSignedChat,
@@ -196,6 +196,7 @@ struct RuntimeBridge {
     world_dir: Option<std::path::PathBuf>,
     region_compression: CompressionMode,
     precompress_chunks: bool,
+    network_compression_threshold: i32,
     world_spawn_pos: Vec3,
     operators: Vec<Uuid>,
     pvp_enabled: bool,
@@ -337,8 +338,8 @@ impl CommandRuntime for RuntimeBridge {
 
     fn set_player_game_mode(&self, uuid: Uuid, mode: GameType) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
-            if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+            if let Some(sched) = self.scheduler.get() {
                 sched.send_to_region(coord, RegionMsg::SetGameMode { uuid, mode });
             }
         }
@@ -346,8 +347,8 @@ impl CommandRuntime for RuntimeBridge {
 
     fn teleport_player(&self, uuid: Uuid, pos: Vec3, y_rot: f32, x_rot: f32) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
-            if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+            if let Some(sched) = self.scheduler.get() {
                 sched.send_to_region(
                     coord,
                     RegionMsg::TeleportPlayer {
@@ -363,8 +364,8 @@ impl CommandRuntime for RuntimeBridge {
 
     fn give_item(&self, target_uuid: Uuid, stack: ItemStack) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
-            if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+            if let Some(sched) = self.scheduler.get() {
                 sched.send_to_region(
                     coord,
                     RegionMsg::GiveItem {
@@ -384,8 +385,8 @@ impl CommandRuntime for RuntimeBridge {
         requester_conn: Option<ConnId>,
     ) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
-            if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+            if let Some(sched) = self.scheduler.get() {
                 sched.send_to_region(
                     coord,
                     RegionMsg::ClearInventory {
@@ -401,8 +402,8 @@ impl CommandRuntime for RuntimeBridge {
 
     fn replace_entity_slot(&self, target_uuid: Uuid, slot_name: String, stack: ItemStack) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
-            if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+            if let Some(sched) = self.scheduler.get() {
                 sched.send_to_region(
                     coord,
                     RegionMsg::ReplaceEntitySlot {
@@ -416,13 +417,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn broadcast_chunk_frame(&self, chunk_pos: ChunkPos, frame: PreparedFrame) {
-        let Some(sched) = self
-            .scheduler
-            .lock()
-            .expect("bridge lock")
-            .as_ref()
-            .cloned()
-        else {
+        let Some(sched) = self.scheduler.get() else {
             return;
         };
         let min_rx = (chunk_pos.x - self.view_distance) >> self.region_shift;
@@ -431,8 +426,8 @@ impl CommandRuntime for RuntimeBridge {
         let max_rz = (chunk_pos.z + self.view_distance) >> self.region_shift;
         for rx in min_rx..=max_rx {
             for rz in min_rz..=max_rz {
-                sched.send_to_region(
-                    RegionCoord { rx, rz },
+                sched.send_if_exists(
+                    RegionCoord::overworld(rx, rz),
                     RegionMsg::BroadcastChunkPacket {
                         chunk_pos,
                         frame: frame.clone(),
@@ -458,13 +453,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn schedule_neighbor_updates(&self, updates: Vec<(BlockPos, BlockPos)>) {
-        let Some(sched) = self
-            .scheduler
-            .lock()
-            .expect("bridge lock")
-            .as_ref()
-            .cloned()
-        else {
+        let Some(sched) = self.scheduler.get() else {
             return;
         };
         for (pos, from_pos) in updates {
@@ -475,13 +464,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn notify_block_placed(&self, pos: BlockPos, state: u16) {
-        let Some(sched) = self
-            .scheduler
-            .lock()
-            .expect("bridge lock")
-            .as_ref()
-            .cloned()
-        else {
+        let Some(sched) = self.scheduler.get() else {
             return;
         };
         let coord =
@@ -504,9 +487,9 @@ impl CommandRuntime for RuntimeBridge {
 
     fn set_entity_tag(&self, entity_id: i32, tag: String, add: bool) {
         if let Some(snap) = self.entity_dir.get(entity_id)
-            && let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
+            && let Some(sched) = self.scheduler.get()
         {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
             sched.send_to_region(
                 coord,
                 RegionMsg::ModifyEntityTag {
@@ -520,22 +503,18 @@ impl CommandRuntime for RuntimeBridge {
 
     fn merge_entity_nbt(&self, entity_id: i32, nbt: lux_nbt::CompoundTag) {
         if let Some(snap) = self.entity_dir.get(entity_id)
-            && let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
+            && let Some(sched) = self.scheduler.get()
         {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
             sched.send_to_region(coord, RegionMsg::MergeEntityNbt { entity_id, nbt });
         }
     }
 
     fn add_experience(&self, target_uuid: Uuid, amount: i32, levels: bool, set: bool) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == target_uuid && s.is_player)
-            && let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid)
+            && let Some(sched) = self.scheduler.get()
         {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
             sched.send_to_region(
                 coord,
                 RegionMsg::ModifyExperience {
@@ -564,15 +543,16 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn spawn_sim_entity(&self, entity: crate::world::entity::sim_entity::SimEntity) {
-        let coord = RegionCoord::from_chunk(entity.chunk_pos(), self.region_shift);
-        if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
+        let coord =
+            RegionCoord::from_chunk_dim(entity.dim_id, entity.chunk_pos(), self.region_shift);
+        if let Some(sched) = self.scheduler.get() {
             sched.send_to_region(coord, RegionMsg::SpawnSimEntity(Box::new(entity)));
         }
     }
 
     fn kill_entity(&self, snapshot: &crate::runtime::entity_dir::EntitySnapshot) {
-        let coord = RegionCoord::from_chunk(snapshot.chunk, self.region_shift);
-        if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
+        let coord = RegionCoord::from_chunk_dim(snapshot.dim_id, snapshot.chunk, self.region_shift);
+        if let Some(sched) = self.scheduler.get() {
             if snapshot.is_player {
                 sched.send_to_region(
                     coord,
@@ -602,8 +582,8 @@ impl CommandRuntime for RuntimeBridge {
         kind: crate::world::entity::damage_source::DamageKind,
         amount: f32,
     ) {
-        let coord = RegionCoord::from_chunk(snapshot.chunk, self.region_shift);
-        if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
+        let coord = RegionCoord::from_chunk_dim(snapshot.dim_id, snapshot.chunk, self.region_shift);
+        if let Some(sched) = self.scheduler.get()
             && snapshot.is_player
         {
             sched.send_to_region(
@@ -627,8 +607,8 @@ impl CommandRuntime for RuntimeBridge {
         clear: bool,
     ) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
-            if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+            if let Some(sched) = self.scheduler.get() {
                 sched.send_to_region(
                     coord,
                     RegionMsg::ApplyEffect {
@@ -650,8 +630,8 @@ impl CommandRuntime for RuntimeBridge {
         action: crate::commands::command_source_stack::AttributeAction,
     ) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
-            if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+            if let Some(sched) = self.scheduler.get() {
                 sched.send_to_region(
                     coord,
                     RegionMsg::ModifyAttribute {
@@ -670,9 +650,9 @@ impl CommandRuntime for RuntimeBridge {
 
     fn enchant_item(&self, target_uuid: Uuid, ench_id: i32, level: i32) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid)
-            && let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
+            && let Some(sched) = self.scheduler.get()
         {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
             sched.send_to_region(
                 coord,
                 RegionMsg::EnchantHeldItem {
@@ -693,9 +673,9 @@ impl CommandRuntime for RuntimeBridge {
         crit: Option<String>,
     ) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid)
-            && let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
+            && let Some(sched) = self.scheduler.get()
         {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
             sched.send_to_region(
                 coord,
                 RegionMsg::AdvancementOp {
@@ -711,9 +691,9 @@ impl CommandRuntime for RuntimeBridge {
 
     fn recipe_op(&self, target_uuid: Uuid, give: bool, recipe_id: Option<String>) {
         if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid)
-            && let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
+            && let Some(sched) = self.scheduler.get()
         {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
             sched.send_to_region(
                 coord,
                 RegionMsg::RecipeOp {
@@ -775,77 +755,98 @@ impl CommandRuntime for RuntimeBridge {
             .unwrap_or_else(|| lux_core::Identifier::vanilla("overworld"))
     }
 
+    fn set_player_dimension(&self, target_uuid: Uuid, dim: lux_core::Identifier) {
+        let mut dims = self.player_dimensions.lock().expect("dim lock");
+        if dim.path() == "overworld" {
+            dims.shift_remove(&target_uuid);
+        } else {
+            dims.insert(target_uuid, dim);
+        }
+    }
+
     fn teleport_dimension(&self, target_uuid: Uuid, dim: lux_core::Identifier, pos: Vec3) {
-        let store = {
-            let mut dims = self.dimensions.write().expect("dims lock");
-            if let Some(existing) = dims.get(&dim) {
-                Arc::clone(existing)
+        let (target_dim_id, store) = {
+            let store = if dim.path() == "overworld" {
+                Arc::clone(&self.chunks)
             } else {
-                let pack_guard = self.pack.read().expect("pack lock");
-                let biome_names: Vec<String> = pack_guard
-                    .synced_registries
-                    .iter()
-                    .find(|r| r.name.path() == "worldgen/biome")
-                    .map(|r| r.entries.iter().map(|e| e.name.to_string()).collect())
-                    .unwrap_or_default();
-                let biome_count = biome_names.len().max(1) as i32;
-                let (dkind, def_biome) = match dim.path() {
-                    "the_nether" => (
-                        lux_worldgen::DimensionKind::Nether,
-                        pack_guard
-                            .registry_id("minecraft:worldgen/biome", "minecraft:nether_wastes")
-                            .unwrap_or(0),
-                    ),
-                    "the_end" => (
-                        lux_worldgen::DimensionKind::End,
-                        pack_guard
-                            .registry_id("minecraft:worldgen/biome", "minecraft:the_end")
-                            .unwrap_or(0),
-                    ),
-                    _ => (
-                        lux_worldgen::DimensionKind::Overworld,
-                        pack_guard
-                            .registry_id("minecraft:worldgen/biome", "minecraft:plains")
-                            .unwrap_or(41),
-                    ),
-                };
-                let ng = Arc::new(
-                    crate::world::level::levelgen::noise_level_source::NoiseLevelSource::new(
-                        self.world_seed,
-                        dkind,
-                        def_biome,
-                        biome_count,
-                    ),
-                );
-                let dim_storage = self.world_dir.as_ref().map(|wd| {
-                    let sub = match dim.path() {
-                        "the_nether" => wd.join("DIM-1").join("region"),
-                        "the_end" => wd.join("DIM1").join("region"),
-                        other => wd
-                            .join("dimensions")
-                            .join("minecraft")
-                            .join(other)
-                            .join("region"),
-                    };
-                    let _ = std::fs::create_dir_all(&sub);
-                    Arc::new(
-                        crate::world::level::chunk::storage::region_file::RegionFileStorage::new(
-                            sub,
-                            self.region_compression,
+                let mut dims = self.dimensions.write().expect("dims lock");
+                if let Some(existing) = dims.get(&dim) {
+                    Arc::clone(existing)
+                } else {
+                    let pack_guard = self.pack.read().expect("pack lock");
+                    let biome_names: Vec<String> = pack_guard
+                        .synced_registries
+                        .iter()
+                        .find(|r| r.name.path() == "worldgen/biome")
+                        .map(|r| r.entries.iter().map(|e| e.name.to_string()).collect())
+                        .unwrap_or_default();
+                    let biome_count = biome_names.len().max(1) as i32;
+                    let (dkind, def_biome) = match dim.path() {
+                        "the_nether" => (
+                            lux_worldgen::DimensionKind::Nether,
+                            pack_guard
+                                .registry_id("minecraft:worldgen/biome", "minecraft:nether_wastes")
+                                .unwrap_or(0),
                         ),
-                    )
-                });
-                let s = Arc::new(ShardedChunkStore::new_noise(
-                    ng,
-                    self.precompress_chunks,
-                    dim_storage,
-                    biome_names,
-                ));
-                dims.insert(dim.clone(), Arc::clone(&s));
-                s
-            }
+                        "the_end" => (
+                            lux_worldgen::DimensionKind::End,
+                            pack_guard
+                                .registry_id("minecraft:worldgen/biome", "minecraft:the_end")
+                                .unwrap_or(0),
+                        ),
+                        _ => (
+                            lux_worldgen::DimensionKind::Overworld,
+                            pack_guard
+                                .registry_id("minecraft:worldgen/biome", "minecraft:plains")
+                                .unwrap_or(41),
+                        ),
+                    };
+                    let ng = Arc::new(
+                        crate::world::level::levelgen::noise_level_source::NoiseLevelSource::new(
+                            self.world_seed,
+                            dkind,
+                            def_biome,
+                            biome_count,
+                        ),
+                    );
+                    let dim_storage = self.world_dir.as_ref().map(|wd| {
+                        let sub = match dim.path() {
+                            "the_nether" => wd.join("DIM-1").join("region"),
+                            "the_end" => wd.join("DIM1").join("region"),
+                            other => wd
+                                .join("dimensions")
+                                .join("minecraft")
+                                .join(other)
+                                .join("region"),
+                        };
+                        let _ = std::fs::create_dir_all(&sub);
+                        Arc::new(
+                            crate::world::level::chunk::storage::region_file::RegionFileStorage::new(
+                                sub,
+                                self.region_compression,
+                            ),
+                        )
+                    });
+                    let s = Arc::new(ShardedChunkStore::new_noise(
+                        ng,
+                        self.precompress_chunks,
+                        dim_storage,
+                        biome_names,
+                    ));
+                    s.set_network_compression_threshold(self.network_compression_threshold);
+                    dims.insert(dim.clone(), Arc::clone(&s));
+                    s
+                }
+            };
+            let dim_id = self
+                .scheduler
+                .get()
+                .map(|sched| sched.register_dimension(dim.clone(), Arc::clone(&store)))
+                .unwrap_or(0);
+            (dim_id, store)
         };
 
+        let mut bossbar_frame = None;
         if dim.path() == "the_end" {
             crate::world::level::portal::build_end_obsidian_platform(&store);
             let mut df = self.dragon_fight.lock().expect("dragon lock");
@@ -869,7 +870,7 @@ impl CommandRuntime for RuntimeBridge {
             if let Some(boss_pkt) = pkt
                 && let Ok(frame) = PreparedFrame::new(&boss_pkt)
             {
-                self.send_packet_to_uuid(target_uuid, frame);
+                bossbar_frame = Some(frame);
             }
         } else if dim.path() == "the_nether" {
             let bp = lux_core::BlockPos::new(
@@ -880,10 +881,7 @@ impl CommandRuntime for RuntimeBridge {
             crate::world::level::portal::build_nether_portal_frame(&store, bp);
         }
 
-        self.player_dimensions
-            .lock()
-            .expect("dim lock")
-            .insert(target_uuid, dim.clone());
+        self.set_player_dimension(target_uuid, dim.clone());
 
         let dim_type = self
             .pack
@@ -891,57 +889,49 @@ impl CommandRuntime for RuntimeBridge {
             .expect("pack lock")
             .registry_id("minecraft:dimension_type", &dim.to_string())
             .unwrap_or(0);
-        let respawn = play::Respawn {
-            spawn_info: play::CommonPlayerSpawnInfo {
-                dimension_type: dim_type,
-                dimension: dim.clone(),
-                seed: crate::server::players::player_list::obfuscate_seed(self.world_seed),
-                game_type: GameType::Survival,
-                previous_game_type: lux_protocol::codec::OptionalVarInt(None),
-                is_debug: false,
-                is_flat: false,
-                last_death_location: None,
-                portal_cooldown: 300,
-                sea_level: if dim.path() == "the_nether" { 32 } else { 63 },
-            },
-            data_to_keep: 3,
-        };
-        if let Ok(f) = PreparedFrame::new(&respawn) {
-            self.send_packet_to_uuid(target_uuid, f);
-        }
-
+        let sea_level = if dim.path() == "the_nether" { 32 } else { 63 };
+        let obfuscated_seed = crate::server::players::player_list::obfuscate_seed(self.world_seed);
         let center_chunk = ChunkPos::new(
             lux_jcompat::mth::floor(pos.x) >> 4,
             lux_jcompat::mth::floor(pos.z) >> 4,
         );
-        if let Ok(f) = PreparedFrame::new(&play::SetChunkCacheCenter {
-            x: center_chunk.x,
-            z: center_chunk.z,
-        }) {
-            self.send_packet_to_uuid(target_uuid, f);
-        }
+        let precompress = store.precompress_chunks();
+        let thr = store.compression_threshold();
+        let mut pre_chunks = Vec::with_capacity(9);
         for dx in -1..=1 {
             for dz in -1..=1 {
-                let pc = store
-                    .get_or_build_sync(ChunkPos::new(center_chunk.x + dx, center_chunk.z + dz));
-                self.send_packet_to_uuid(target_uuid, pc.frame(store.precompress_chunks()).clone());
+                let cp = ChunkPos::new(center_chunk.x + dx, center_chunk.z + dz);
+                let pc = store.get_or_build_sync(cp);
+                pre_chunks.push((cp, pc.frame_with_threshold(precompress, thr).clone()));
             }
-        }
-        if let Ok(f) = PreparedFrame::new(&play::GameEvent {
-            event: 13,
-            param: 0.0,
-        }) {
-            self.send_packet_to_uuid(target_uuid, f);
         }
         let border_pkt = self
             .world_border
             .lock()
             .expect("border lock")
             .to_initialize_packet();
-        if let Ok(f) = PreparedFrame::new(&border_pkt) {
-            self.send_packet_to_uuid(target_uuid, f);
+        let border_frame = PreparedFrame::new(&border_pkt).ok();
+
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid)
+            && let Some(sched) = self.scheduler.get()
+        {
+            let old_coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+            sched.send_to_region(
+                old_coord,
+                RegionMsg::SwitchDimension {
+                    uuid: target_uuid,
+                    target_dim_id,
+                    target_dim: dim,
+                    dim_type,
+                    obfuscated_seed,
+                    sea_level,
+                    pos,
+                    bossbar_frame,
+                    pre_chunks,
+                    border_frame,
+                },
+            );
         }
-        self.teleport_player(target_uuid, pos, 0.0, 0.0);
     }
 
     fn emit_game_event(&self, pos: Vec3, kind: crate::world::level::gameevent::GameEventKind) {
@@ -975,14 +965,9 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn set_player_permission(&self, uuid: Uuid, level: u8) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_players()
-            .into_iter()
-            .find(|s| s.uuid == uuid)
-        {
-            let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
-            if let Some(sched) = self.scheduler.lock().expect("sched lock").as_ref() {
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
+            let coord = RegionCoord::from_chunk_dim(snap.dim_id, snap.chunk, self.region_shift);
+            if let Some(sched) = self.scheduler.get() {
                 sched.send_to_region(coord, RegionMsg::SetPermissionLevel { uuid, level });
             }
         }
@@ -1122,6 +1107,10 @@ impl MinecraftServer {
         } else {
             ServerLevel::new_flat(biome_id, biome_count, precompress)
         };
+        overworld
+            .chunk_source
+            .store
+            .set_network_compression_threshold(config.network_compression_threshold);
 
         let compute_threads = match config.threading.mode {
             ThreadingMode::Regional => config.threading.compute_threads.max(1),
@@ -1200,7 +1189,7 @@ impl MinecraftServer {
             dimensions,
             dragon_fight,
             global_tx: global_tx.clone(),
-            scheduler: Mutex::new(None),
+            scheduler: OnceLock::new(),
             stop_flag: Arc::clone(&stop_flag),
             admin: admin.clone(),
             chat_sessions: chat_sessions.clone(),
@@ -1209,6 +1198,7 @@ impl MinecraftServer {
             world_dir: config.world_dir.clone(),
             region_compression: config.region_compression,
             precompress_chunks: precompress,
+            network_compression_threshold: config.network_compression_threshold,
             world_spawn_pos: overworld.spawn_pos,
             operators: config.operators.clone(),
             pvp_enabled: config.pvp,
@@ -1241,7 +1231,7 @@ impl MinecraftServer {
             Arc::clone(&metrics),
             Arc::clone(&stop_flag),
         ));
-        *bridge.scheduler.lock().expect("bridge lock") = Some(Arc::clone(&scheduler));
+        let _ = bridge.scheduler.set(Arc::clone(&scheduler));
 
         // Run `#minecraft:load` datapack functions on startup
         {
@@ -1337,6 +1327,42 @@ impl MinecraftServer {
     /// Exposes the lock-free multi-region `CommandRuntime` handle for embedded/GameTest runners.
     pub fn command_runtime_arc(&self) -> Arc<dyn CommandRuntime> {
         Arc::clone(&self.command_runtime) as Arc<dyn CommandRuntime>
+    }
+
+    pub fn commands_arc(&self) -> Arc<Commands> {
+        Arc::clone(&self.commands)
+    }
+
+    pub fn scheduler_arc(&self) -> Arc<RegionScheduler> {
+        Arc::clone(&self.scheduler)
+    }
+
+    pub fn entity_dir_arc(&self) -> Arc<ShardedEntityDirectory> {
+        Arc::clone(&self.entity_dir)
+    }
+
+    pub fn compute_pool_arc(&self) -> Arc<ComputePool> {
+        Arc::clone(&self.compute_pool)
+    }
+
+    pub fn tick_rate_arc(&self) -> Arc<SharedTickRateManager> {
+        Arc::clone(&self.tick_rate)
+    }
+
+    pub fn autosave_enabled_arc(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.autosave_enabled)
+    }
+
+    pub fn game_time_arc(&self) -> Arc<AtomicI64> {
+        Arc::clone(&self.game_time_atomic)
+    }
+
+    pub fn day_time_arc(&self) -> Arc<AtomicI64> {
+        Arc::clone(&self.day_time_atomic)
+    }
+
+    pub fn admin_handle(&self) -> SharedAdminState {
+        self.admin.clone()
     }
 
     // port: net.minecraft.server.MinecraftServer#runServer h=c13d0a15
@@ -1436,6 +1462,7 @@ impl MinecraftServer {
 
     // port: net.minecraft.server.MinecraftServer#tickServer h=c1cabee3
     pub fn tick_server(&mut self, net: &mut dyn NetworkTick, _have_time: &dyn Fn() -> bool) {
+        let tick_start = Instant::now();
         if self.stop_flag.load(Ordering::Acquire) {
             self.state = ServerState::Stopping;
         }
@@ -1609,6 +1636,18 @@ impl MinecraftServer {
                 self.config.gamemode,
                 self.config.difficulty,
             );
+            let extra_stores: Vec<_> = self
+                .command_runtime
+                .dimensions
+                .read()
+                .expect("dims lock")
+                .iter()
+                .filter(|(id, _)| id.path() != "overworld")
+                .map(|(_, s)| Arc::clone(s))
+                .collect();
+            for s in extra_stores {
+                s.flush_dirty_chunks(self.overworld.clock.game_time, &self.compute_pool);
+            }
         }
 
         // Periodic unticketed chunk eviction every ~1s to keep long-flight/worldgen RAM flat.
@@ -1630,9 +1669,15 @@ impl MinecraftServer {
                     .is_ok()
                 {
                     let guard = Arc::clone(&self.unload_in_flight);
-                    self.compute_pool.spawn(move || {
+                    let pool = Arc::clone(&self.compute_pool);
+                    self.compute_pool.spawn_priority(move || {
+                        let batch_pool = if pool.worker_count() <= 1 {
+                            None
+                        } else {
+                            Some(pool.as_ref())
+                        };
                         for store in stores {
-                            let _ = store.unload_unticketed(game_time);
+                            let _ = store.unload_unticketed_with_pool(game_time, batch_pool);
                         }
                         guard.store(false, Ordering::Release);
                     });
@@ -1664,15 +1709,23 @@ impl MinecraftServer {
                 }
             }
         }
+        self.metrics
+            .coordinator_ticks_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .coordinator_tick_nanos
+            .store(tick_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     fn drain_global_events(&mut self) {
+        let mut status_dirty = false;
         while let Ok(ev) = self.global_rx.try_recv() {
             match ev {
                 GlobalEvent::BroadcastChat {
                     sender_name,
                     message,
                 } => {
+                    tracing::info!(target: "chat", "<{sender_name}> {message}");
                     if let Ok(frame) = PreparedFrame::new(&SystemChat {
                         content: Component::literal(format!("<{sender_name}> {message}")),
                         overlay: false,
@@ -1694,6 +1747,9 @@ impl MinecraftServer {
                     entity_id,
                     name,
                 } => {
+                    if self.player_list.count() <= 256 {
+                        tracing::info!(player = %name, entity_id, "Player left the game");
+                    }
                     self.player_list
                         .remove_for_conn(Some(conn_id), uuid, entity_id, &name);
                     if !self.player_list.players.contains_key(&uuid) {
@@ -1702,9 +1758,9 @@ impl MinecraftServer {
                             .player_dimensions
                             .lock()
                             .expect("dims lock")
-                            .shift_remove(&uuid);
+                            .swap_remove(&uuid);
                     }
-                    self.refresh_status_snapshot();
+                    status_dirty = true;
                 }
                 GlobalEvent::SavePlayerData { uuid, data } => {
                     if let Some(ps) = &self.overworld.player_storage {
@@ -1771,6 +1827,7 @@ impl MinecraftServer {
                         s.flush_dirty_chunks(self.overworld.clock.game_time, &self.compute_pool);
                     }
                     self.admin.write().save_usercache_if_dirty();
+                    tracing::info!("Saved the game");
                 }
                 GlobalEvent::ReconfigurePlayer(conn_id) => {
                     if let Some((uuid, entity_id, profile, conn, allows_listing)) = self
@@ -1788,10 +1845,10 @@ impl MinecraftServer {
                             )
                         })
                     {
-                        if let Some((rx, rz)) = conn.common().region() {
+                        if let Some((dim_id, rx, rz)) = conn.common().region_dim() {
                             self.scheduler.send_to_region(
-                                RegionCoord { rx, rz },
-                                RegionMsg::RemovePlayer(conn_id),
+                                RegionCoord::new(dim_id, rx, rz),
+                                RegionMsg::RemovePlayerForReconfigure(conn_id),
                             );
                             conn.common().clear_region();
                         }
@@ -1857,6 +1914,12 @@ impl MinecraftServer {
                 }
             }
         }
+        if status_dirty
+            && (self.player_list.count() <= 64
+                || self.last_status_rebuild.elapsed() >= Duration::from_millis(250))
+        {
+            self.refresh_status_snapshot();
+        }
     }
 
     fn poll_pending_reload(&mut self) {
@@ -1898,6 +1961,7 @@ impl MinecraftServer {
                 self.player_list
                     .broadcast_all(&new_arc.play_frames.recipe_book_add);
                 self.pack = new_arc;
+                tracing::info!("Reloaded datapacks");
             }
             Ok(Err(err)) => {
                 tracing::warn!(%err, "failed to reload datapacks");
@@ -1991,14 +2055,14 @@ impl MinecraftServer {
                 } else {
                     false
                 };
-                if finished && let Some(sess) = self.configuring.shift_remove(&cid) {
+                if finished && let Some(sess) = self.configuring.swap_remove(&cid) {
                     self.finish_configuration_into_play(sess);
                 }
             }
             ServerboundPacket::Play(play_pkt) => {
-                if let Some((rx, rz)) = conn.common().region() {
+                if let Some((dim_id, rx, rz)) = conn.common().region_dim() {
                     self.scheduler.send_to_region(
-                        RegionCoord { rx, rz },
+                        RegionCoord::new(dim_id, rx, rz),
                         RegionMsg::Packet {
                             conn_id: conn.id(),
                             seq: 0,
@@ -2017,9 +2081,9 @@ impl MinecraftServer {
         packet: ServerboundPacket,
         _received_millis: i64,
     ) {
-        if let Some((rx, rz)) = conn.common().region() {
+        if let Some((dim_id, rx, rz)) = conn.common().region_dim() {
             self.scheduler.send_to_region(
-                RegionCoord { rx, rz },
+                RegionCoord::new(dim_id, rx, rz),
                 RegionMsg::Packet {
                     conn_id: conn.id(),
                     seq,
@@ -2063,7 +2127,98 @@ impl MinecraftServer {
             motd: Component::literal(&self.config.motd),
             icon_bytes: self.config.status_favicon_bytes.clone(),
         };
-        place_new_player(
+        let rt = &self.command_runtime;
+        let sched_ref = &self.scheduler;
+        let profile_id = profile.id;
+        let resolve_join_dim = |raw_dim: &str| {
+            let dim = lux_core::Identifier::parse(raw_dim)
+                .unwrap_or_else(|_| lux_core::Identifier::vanilla("overworld"));
+            if dim.path() == "overworld" {
+                rt.set_player_dimension(profile_id, dim.clone());
+                return (0u16, dim, 0, -63, true);
+            }
+            let store = {
+                let mut dims = rt.dimensions.write().expect("dims lock");
+                if let Some(existing) = dims.get(&dim) {
+                    Arc::clone(existing)
+                } else {
+                    let pack_guard = rt.pack.read().expect("pack lock");
+                    let biome_names: Vec<String> = pack_guard
+                        .synced_registries
+                        .iter()
+                        .find(|r| r.name.path() == "worldgen/biome")
+                        .map(|r| r.entries.iter().map(|e| e.name.to_string()).collect())
+                        .unwrap_or_default();
+                    let biome_count = biome_names.len().max(1) as i32;
+                    let (dkind, def_biome) = match dim.path() {
+                        "the_nether" => (
+                            lux_worldgen::DimensionKind::Nether,
+                            pack_guard
+                                .registry_id("minecraft:worldgen/biome", "minecraft:nether_wastes")
+                                .unwrap_or(0),
+                        ),
+                        "the_end" => (
+                            lux_worldgen::DimensionKind::End,
+                            pack_guard
+                                .registry_id("minecraft:worldgen/biome", "minecraft:the_end")
+                                .unwrap_or(0),
+                        ),
+                        _ => (
+                            lux_worldgen::DimensionKind::Overworld,
+                            pack_guard
+                                .registry_id("minecraft:worldgen/biome", "minecraft:plains")
+                                .unwrap_or(41),
+                        ),
+                    };
+                    let ng = Arc::new(
+                        crate::world::level::levelgen::noise_level_source::NoiseLevelSource::new(
+                            rt.world_seed,
+                            dkind,
+                            def_biome,
+                            biome_count,
+                        ),
+                    );
+                    let dim_storage = rt.world_dir.as_ref().map(|wd| {
+                        let sub = match dim.path() {
+                            "the_nether" => wd.join("DIM-1").join("region"),
+                            "the_end" => wd.join("DIM1").join("region"),
+                            other => wd
+                                .join("dimensions")
+                                .join("minecraft")
+                                .join(other)
+                                .join("region"),
+                        };
+                        let _ = std::fs::create_dir_all(&sub);
+                        Arc::new(
+                            crate::world::level::chunk::storage::region_file::RegionFileStorage::new(
+                                sub,
+                                rt.region_compression,
+                            ),
+                        )
+                    });
+                    let s = Arc::new(ShardedChunkStore::new_noise(
+                        ng,
+                        rt.precompress_chunks,
+                        dim_storage,
+                        biome_names,
+                    ));
+                    s.set_network_compression_threshold(rt.network_compression_threshold);
+                    dims.insert(dim.clone(), Arc::clone(&s));
+                    s
+                }
+            };
+            let dim_id = sched_ref.register_dimension(dim.clone(), Arc::clone(&store));
+            let dim_type = rt
+                .pack
+                .read()
+                .expect("pack lock")
+                .registry_id("minecraft:dimension_type", &dim.to_string())
+                .unwrap_or(0);
+            let sea_level = if dim.path() == "the_nether" { 32 } else { 63 };
+            rt.set_player_dimension(profile_id, dim.clone());
+            (dim_id, dim, dim_type, sea_level, false)
+        };
+        place_new_player_in_dimensions(
             &mut self.player_list,
             &self.scheduler,
             self.config.threading.region_shift,
@@ -2087,29 +2242,36 @@ impl MinecraftServer {
             &self.pack,
             Some(&server_data),
             self.overworld.player_storage.as_deref(),
+            Some(&resolve_join_dim),
         );
-        self.refresh_status_snapshot();
+        if self.player_list.count() <= 64
+            || self.last_status_rebuild.elapsed() >= Duration::from_millis(250)
+        {
+            self.refresh_status_snapshot();
+        }
     }
 
     /// `Connection#tick` → `PacketListener#tick` for one connection.
     pub fn tick_listener(&mut self, conn: &ConnRef) {
         let now_ms = monotonic_millis();
-        if let Some((rx, rz)) = conn.common().region() {
+        if let Some((dim_id, rx, rz)) = conn.common().region_dim() {
             crate::server::network::server_common_packet_listener_impl::keep_connection_alive(
                 conn, now_ms, true,
             );
-            let _ = (rx, rz);
+            let _ = (dim_id, rx, rz);
         }
     }
 
     /// `PacketListener#onDisconnect`, delivered through the FIFO.
     pub fn handle_disconnection(&mut self, conn: &ConnRef, _reason: Component) {
         let cid = conn.id();
-        self.configuring.shift_remove(&cid);
-        if let Some((rx, rz)) = conn.common().region() {
+        self.configuring.swap_remove(&cid);
+        if let Some((dim_id, rx, rz)) = conn.common().region_dim() {
             conn.common().clear_region();
-            self.scheduler
-                .send_to_region(RegionCoord { rx, rz }, RegionMsg::RemovePlayer(cid));
+            self.scheduler.send_to_region(
+                RegionCoord::new(dim_id, rx, rz),
+                RegionMsg::RemovePlayer(cid),
+            );
         } else if let Some(listed) = self.player_list.get_by_conn(cid).cloned() {
             self.player_list.remove_for_conn(
                 Some(cid),
@@ -2125,9 +2287,13 @@ impl MinecraftServer {
                     .player_dimensions
                     .lock()
                     .expect("dims lock")
-                    .shift_remove(&listed.profile.id);
+                    .swap_remove(&listed.profile.id);
             }
-            self.refresh_status_snapshot();
+            if self.player_list.count() <= 64
+                || self.last_status_rebuild.elapsed() >= Duration::from_millis(250)
+            {
+                self.refresh_status_snapshot();
+            }
         }
     }
 

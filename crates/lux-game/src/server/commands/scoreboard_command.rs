@@ -510,14 +510,14 @@ fn run_score_operation(
                             if sv == 0 {
                                 tv
                             } else {
-                                tv.div_euclid(sv)
+                                tv.checked_div_euclid(sv).unwrap_or(tv)
                             }
                         }
                         ScoreOperation::Modulo => {
                             if sv == 0 {
                                 tv
                             } else {
-                                tv.rem_euclid(sv)
+                                tv.checked_rem_euclid(sv).unwrap_or(0)
                             }
                         }
                         ScoreOperation::Min => tv.min(sv),

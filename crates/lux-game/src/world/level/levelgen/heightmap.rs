@@ -36,11 +36,17 @@ impl Heightmap {
         self.data.get(Self::index(x, z)) + self.min_y
     }
 
-    /// Updates heightmap when setting block at `(x, y, z)` (`opaque` = blocks heightmap).
-    pub fn update(&mut self, x: usize, y: i32, z: usize, opaque: bool) {
+    /// Updates heightmap when setting block at `(x, y, z)` (`blocks` = blocks heightmap).
+    /// Returns `true` when the highest blocking block was cleared and a column downward rescan is needed.
+    pub fn update(&mut self, x: usize, y: i32, z: usize, blocks: bool) -> bool {
         let current = self.get_first_available(x, z);
-        if opaque && y + 1 > current {
-            self.set_height(x, z, y + 1);
+        if blocks {
+            if y + 1 > current {
+                self.set_height(x, z, y + 1);
+            }
+            false
+        } else {
+            y + 1 >= current
         }
     }
 

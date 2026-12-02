@@ -10,6 +10,7 @@ use lux_worldgen::DimensionKind;
 
 use crate::world::level::block_state_props::{default_state_by_name, is_air};
 use crate::world::level::chunk::level_chunk::LevelChunk;
+use crate::world::level::levelgen::carver::CarverTarget;
 
 macro_rules! cached_state {
     ($name:literal) => {{
@@ -22,23 +23,25 @@ macro_rules! cached_state {
     }};
 }
 
-pub fn decorate_chunk(seed: i64, dim: DimensionKind, chunk: &mut LevelChunk, primary_biome: &str) {
+pub fn make_feature_rng(seed: i64, chunk_x: i32, chunk_z: i32) -> LegacyRandomSource {
     let fseed = seed
-        ^ (i64::from(chunk.x).wrapping_mul(63_641_362_238_467_930))
-        ^ (i64::from(chunk.z).wrapping_mul(14_426_950_408_889_634));
-    let mut rng = LegacyRandomSource::new(fseed);
+        ^ (i64::from(chunk_x).wrapping_mul(63_641_362_238_467_930))
+        ^ (i64::from(chunk_z).wrapping_mul(14_426_950_408_889_634));
+    LegacyRandomSource::new(fseed)
+}
 
+pub fn place_dimension_ores<T: CarverTarget>(
+    rng: &mut LegacyRandomSource,
+    dim: DimensionKind,
+    target: &mut T,
+) {
     match dim {
-        DimensionKind::Overworld => {
-            place_overworld_ores(&mut rng, chunk);
-            place_amethyst_geode(&mut rng, chunk);
-            place_surface_trees_and_plants(&mut rng, chunk, primary_biome);
-        }
+        DimensionKind::Overworld => place_overworld_ores(rng, target),
         DimensionKind::Nether => {
             let netherrack = cached_state!("minecraft:netherrack");
             place_ore_vein_states(
-                &mut rng,
-                chunk,
+                rng,
+                target,
                 cached_state!("minecraft:nether_quartz_ore"),
                 10,
                 115,
@@ -47,8 +50,8 @@ pub fn decorate_chunk(seed: i64, dim: DimensionKind, chunk: &mut LevelChunk, pri
                 netherrack,
             );
             place_ore_vein_states(
-                &mut rng,
-                chunk,
+                rng,
+                target,
                 cached_state!("minecraft:nether_gold_ore"),
                 10,
                 115,
@@ -57,8 +60,8 @@ pub fn decorate_chunk(seed: i64, dim: DimensionKind, chunk: &mut LevelChunk, pri
                 netherrack,
             );
             place_ore_vein_states(
-                &mut rng,
-                chunk,
+                rng,
+                target,
                 cached_state!("minecraft:ancient_debris"),
                 8,
                 24,
@@ -71,12 +74,30 @@ pub fn decorate_chunk(seed: i64, dim: DimensionKind, chunk: &mut LevelChunk, pri
     }
 }
 
-fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
+pub fn place_post_ore_features(
+    rng: &mut LegacyRandomSource,
+    dim: DimensionKind,
+    chunk: &mut LevelChunk,
+    primary_biome: &str,
+) {
+    if dim == DimensionKind::Overworld {
+        place_amethyst_geode(rng, chunk);
+        place_surface_trees_and_plants(rng, chunk, primary_biome);
+    }
+}
+
+pub fn decorate_chunk(seed: i64, dim: DimensionKind, chunk: &mut LevelChunk, primary_biome: &str) {
+    let mut rng = make_feature_rng(seed, chunk.x, chunk.z);
+    place_dimension_ores(&mut rng, dim, chunk);
+    place_post_ore_features(&mut rng, dim, chunk, primary_biome);
+}
+
+fn place_overworld_ores<T: CarverTarget>(rng: &mut LegacyRandomSource, target: &mut T) {
     let stone = cached_state!("minecraft:stone");
     let deepslate = cached_state!("minecraft:deepslate");
     place_ore_vein_states(
         rng,
-        chunk,
+        target,
         cached_state!("minecraft:coal_ore"),
         0,
         192,
@@ -86,7 +107,7 @@ fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
     );
     place_ore_vein_states(
         rng,
-        chunk,
+        target,
         cached_state!("minecraft:copper_ore"),
         -16,
         112,
@@ -96,7 +117,7 @@ fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
     );
     place_ore_vein_states(
         rng,
-        chunk,
+        target,
         cached_state!("minecraft:iron_ore"),
         -56,
         72,
@@ -106,7 +127,7 @@ fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
     );
     place_ore_vein_states(
         rng,
-        chunk,
+        target,
         cached_state!("minecraft:deepslate_iron_ore"),
         -56,
         0,
@@ -116,7 +137,7 @@ fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
     );
     place_ore_vein_states(
         rng,
-        chunk,
+        target,
         cached_state!("minecraft:gold_ore"),
         -56,
         32,
@@ -126,7 +147,7 @@ fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
     );
     place_ore_vein_states(
         rng,
-        chunk,
+        target,
         cached_state!("minecraft:deepslate_gold_ore"),
         -56,
         0,
@@ -136,7 +157,7 @@ fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
     );
     place_ore_vein_states(
         rng,
-        chunk,
+        target,
         cached_state!("minecraft:redstone_ore"),
         -56,
         16,
@@ -146,7 +167,7 @@ fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
     );
     place_ore_vein_states(
         rng,
-        chunk,
+        target,
         cached_state!("minecraft:lapis_ore"),
         -48,
         32,
@@ -156,7 +177,7 @@ fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
     );
     place_ore_vein_states(
         rng,
-        chunk,
+        target,
         cached_state!("minecraft:deepslate_diamond_ore"),
         -60,
         12,
@@ -167,9 +188,9 @@ fn place_overworld_ores(rng: &mut LegacyRandomSource, chunk: &mut LevelChunk) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn place_ore_vein_states(
+fn place_ore_vein_states<T: CarverTarget>(
     rng: &mut LegacyRandomSource,
-    chunk: &mut LevelChunk,
+    target: &mut T,
     ore_st: u16,
     min_y: i32,
     max_y: i32,
@@ -180,8 +201,8 @@ fn place_ore_vein_states(
     if ore_st == 0 || target_st == 0 {
         return;
     }
-    let lo = min_y.max(chunk.min_y + 1);
-    let hi = max_y.min(chunk.min_y + chunk.height - 2);
+    let lo = min_y.max(target.min_y() + 1);
+    let hi = max_y.min(target.min_y() + target.height() - 2);
     if lo >= hi {
         return;
     }
@@ -191,9 +212,9 @@ fn place_ore_vein_states(
         let mut z = rng.next_int_bounded(16);
         for _ in 0..size {
             if (0..16).contains(&x) && (0..16).contains(&z) && y >= lo && y <= hi {
-                let cur = chunk.get_block_state(x as usize, y, z as usize);
+                let cur = target.get_state(x as usize, y, z as usize);
                 if cur == target_st {
-                    chunk.set_block_state_raw(x as usize, y, z as usize, ore_st);
+                    target.set_state(x as usize, y, z as usize, ore_st);
                 }
             }
             x += rng.next_int_between_inclusive(-1, 1);
@@ -292,20 +313,25 @@ fn place_surface_trees_and_plants(
         ),
     };
 
+    let mut surfaces = compute_surface_heights(chunk);
+
     for _ in 0..tree_count {
         let lx = rng.next_int_between_inclusive(2, 13) as usize;
         let lz = rng.next_int_between_inclusive(2, 13) as usize;
-        if let Some(sy) = find_surface_y(chunk, lx, lz)
+        if let Some(sy) = surfaces[lx * 16 + lz]
             && chunk.get_block_state(lx, sy, lz) == grass_block
         {
-            place_simple_tree(rng, chunk, lx, sy + 1, lz, log_st, leaves_st);
+            let h = place_simple_tree(rng, chunk, lx, sy + 1, lz, log_st, leaves_st);
+            if h > 0 {
+                surfaces[lx * 16 + lz] = Some(sy + h);
+            }
         }
     }
 
     for _ in 0..8 {
         let lx = rng.next_int_bounded(16) as usize;
         let lz = rng.next_int_bounded(16) as usize;
-        if let Some(sy) = find_surface_y(chunk, lx, lz) {
+        if let Some(sy) = surfaces[lx * 16 + lz] {
             let ground = chunk.get_block_state(lx, sy, lz);
             if ground == grass_block && is_air(chunk.get_block_state(lx, sy + 1, lz)) {
                 let plant = match rng.next_int_bounded(6) {
@@ -314,12 +340,14 @@ fn place_surface_trees_and_plants(
                     _ => short_grass,
                 };
                 chunk.set_block_state_raw(lx, sy + 1, lz, plant);
+                surfaces[lx * 16 + lz] = Some(sy + 1);
             } else if ground == sand && biome == "minecraft:desert" && rng.next_int_bounded(6) == 0
             {
                 let h = rng.next_int_between_inclusive(1, 3);
                 for dy in 1..=h {
                     if is_air(chunk.get_block_state(lx, sy + dy, lz)) {
                         chunk.set_block_state_raw(lx, sy + dy, lz, cactus);
+                        surfaces[lx * 16 + lz] = Some(sy + dy);
                     }
                 }
             }
@@ -327,10 +355,15 @@ fn place_surface_trees_and_plants(
     }
 }
 
-fn find_surface_y(chunk: &LevelChunk, lx: usize, lz: usize) -> Option<i32> {
+fn compute_surface_heights(chunk: &LevelChunk) -> [Option<i32>; 256] {
     let min_allowed = chunk.min_y + 1;
     let max_allowed = chunk.min_y + chunk.height - 9;
+    let mut surfaces = [None; 256];
+    let mut remaining = 256usize;
     for (sec_idx, sec) in chunk.sections.iter().enumerate().rev() {
+        if remaining == 0 {
+            break;
+        }
         if sec.has_only_air() {
             continue;
         }
@@ -340,14 +373,24 @@ fn find_surface_y(chunk: &LevelChunk, lx: usize, lz: usize) -> Option<i32> {
         if top_ly < bot_ly {
             continue;
         }
-        for ly in (bot_ly..=top_ly).rev() {
-            let st = sec.get_block_state(lx as u32, ly as u32, lz as u32);
-            if !is_air(st) {
-                return Some(sec_base_y + ly);
+        for lx in 0..16usize {
+            let col_base = lx * 16;
+            for lz in 0..16usize {
+                if surfaces[col_base + lz].is_some() {
+                    continue;
+                }
+                for ly in (bot_ly..=top_ly).rev() {
+                    let st = sec.get_block_state(lx as u32, ly as u32, lz as u32);
+                    if !is_air(st) {
+                        surfaces[col_base + lz] = Some(sec_base_y + ly);
+                        remaining -= 1;
+                        break;
+                    }
+                }
             }
         }
     }
-    None
+    surfaces
 }
 
 fn place_simple_tree(
@@ -358,9 +401,9 @@ fn place_simple_tree(
     lz: usize,
     log: u16,
     leaves: u16,
-) {
+) -> i32 {
     if log == 0 || leaves == 0 {
-        return;
+        return 0;
     }
     let h = rng.next_int_between_inclusive(4, 6);
     for dy in 0..h {
@@ -384,4 +427,5 @@ fn place_simple_tree(
             }
         }
     }
+    h + 1
 }

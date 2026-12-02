@@ -50,7 +50,11 @@ impl SimpleBitStorage {
         size: i32,
         data: Option<Vec<i64>>,
     ) -> Result<SimpleBitStorage, String> {
-        check(1, 32, i64::from(bits));
+        if !(1..=32).contains(&bits) {
+            return Err(format!(
+                "Invalid storage bit width {bits} (expected 1..=32)"
+            ));
+        }
         // deviation: vanilla accepts a negative size when it rounds to a valid length.
         if size < 0 {
             return Err(format!("Negative storage size {size}"));

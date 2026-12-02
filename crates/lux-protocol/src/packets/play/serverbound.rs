@@ -438,6 +438,7 @@ pub struct GameRuleEntry {
 #[derive(Debug, Clone, PartialEq, Eq, crate::Encode, crate::Decode, crate::Packet)]
 #[packet(id = lux_data::packets::play::serverbound::SET_GAME_RULE, name = "minecraft:set_game_rule", state = Play, flow = Serverbound)]
 pub struct SetGameRule {
+    #[max_len = 256]
     pub entries: Vec<GameRuleEntry>,
 }
 

@@ -66,10 +66,40 @@ pub struct BlockActionEffects {
     pub actor_conn: Option<u64>,
 }
 
+impl BlockActionEffects {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunk_broadcasts.is_empty()
+            && self.light_updates.is_empty()
+            && self.world_drops.is_empty()
+            && self.neighbor_updates.is_empty()
+            && self.spawn_tnt.is_empty()
+            && self.placed_blocks.is_empty()
+            && self.toggled_blocks.is_empty()
+            && self.broken_blocks.is_empty()
+    }
+}
+
 impl ServerPlayerGameMode {
     pub fn tick(
         &mut self,
         sp: &mut ServerPlayer,
+        chunks: &ShardedChunkStore,
+    ) -> BlockActionEffects {
+        let held = sp.player.held_item();
+        self.tick_state(
+            sp.entity_id(),
+            held,
+            sp.player.living.entity.on_ground,
+            chunks,
+        )
+    }
+
+    pub fn tick_state(
+        &mut self,
+        entity_id: i32,
+        held: &ItemStack,
+        on_ground: bool,
         chunks: &ShardedChunkStore,
     ) -> BlockActionEffects {
         let mut eff = BlockActionEffects::default();
@@ -79,9 +109,7 @@ impl ServerPlayerGameMode {
             if is_air(state) {
                 self.is_destroying_block = false;
             } else {
-                let held = sp.player.held_item().clone();
-                let delta =
-                    destroy_progress(state, &held, sp.player.living.entity.on_ground, false);
+                let delta = destroy_progress(state, held, on_ground, false);
                 let elapsed = (self.game_ticks - self.destroy_progress_start + 1).max(1) as f32;
                 let total = delta * elapsed;
                 let stage = if total >= 1.0 {
@@ -92,7 +120,7 @@ impl ServerPlayerGameMode {
                 if stage != self.last_sent_state {
                     self.last_sent_state = stage;
                     if let Ok(f) = PreparedFrame::new(&BlockDestruction {
-                        id: sp.entity_id(),
+                        id: entity_id,
                         pos: self.destroy_pos,
                         progress: stage.clamp(0, 9) as u8,
                     }) {
@@ -120,7 +148,7 @@ impl ServerPlayerGameMode {
         pkt: &PlayerAction,
         chunks: &ShardedChunkStore,
         loot: Option<&LootLibrary>,
-        enchant_ids: Option<&indexmap::IndexMap<String, i32>>,
+        enchant_ids: Option<&std::sync::Arc<indexmap::IndexMap<String, i32>>>,
         world_seed: i64,
     ) -> BlockActionEffects {
         let mut eff = BlockActionEffects {
@@ -426,6 +454,28 @@ impl ServerPlayerGameMode {
                                 None
                             }
                         }
+                        BlockScreenKind::Hopper => {
+                            let model = match chunks.get_block_entity_model(pos) {
+                                Some(m @ BlockEntityDataModel::Hopper { .. }) => m,
+                                _ => {
+                                    let m =
+                                        BlockEntityDataModel::default_for_block(target_state, pos)
+                                            .unwrap_or_else(|| BlockEntityDataModel::Hopper {
+                                                pos,
+                                                facing: lux_core::Direction::Down,
+                                                items: std::array::from_fn(|_| ItemStack::empty()),
+                                                transfer_cooldown: 0,
+                                            });
+                                    chunks.put_block_entity_model(&m);
+                                    m
+                                }
+                            };
+                            if let BlockEntityDataModel::Hopper { items, .. } = model {
+                                Some(OpenMenuKind::Hopper { pos, items })
+                            } else {
+                                None
+                            }
+                        }
                         BlockScreenKind::Stonecutter => Some(OpenMenuKind::Stonecutter {
                             pos,
                             items: std::array::from_fn(|_| ItemStack::empty()),
@@ -537,7 +587,7 @@ impl ServerPlayerGameMode {
         pos: BlockPos,
         chunks: &ShardedChunkStore,
         loot: Option<&LootLibrary>,
-        enchant_ids: Option<&indexmap::IndexMap<String, i32>>,
+        enchant_ids: Option<&std::sync::Arc<indexmap::IndexMap<String, i32>>>,
         world_seed: i64,
         eff: &mut BlockActionEffects,
     ) {
@@ -582,7 +632,9 @@ impl ServerPlayerGameMode {
                 if !has_correct_tool_for_drops(old_state, &held) {
                     Vec::new()
                 } else {
-                    let ench_map = enchant_ids.cloned().unwrap_or_default();
+                    let ench_map = enchant_ids
+                        .map(std::sync::Arc::clone)
+                        .unwrap_or_else(|| std::sync::Arc::new(indexmap::IndexMap::new()));
                     let enchs = read_enchantments_from_stack(&held);
                     let silk_id = ench_map.get("minecraft:silk_touch").copied();
                     let fort_id = ench_map.get("minecraft:fortune").copied();
@@ -676,7 +728,7 @@ impl ServerPlayerGameMode {
     }
 }
 
-fn within_reach(player_pos: Vec3, block_pos: BlockPos) -> bool {
+pub fn within_reach(player_pos: Vec3, block_pos: BlockPos) -> bool {
     let dx = player_pos.x - (f64::from(block_pos.x) + 0.5);
     let dy = (player_pos.y + 1.5) - (f64::from(block_pos.y) + 0.5);
     let dz = player_pos.z - (f64::from(block_pos.z) + 0.5);

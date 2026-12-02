@@ -170,3 +170,49 @@ fn transformation_polar_decomposition_and_explosion_raycast() {
     assert_eq!(res.entity_hits.len(), 1);
     assert!(res.entity_hits[0].damage > 1.0);
 }
+
+#[test]
+fn mob_jump_apex_clears_one_block_and_diagonal_step_up() {
+    use lux_game::world::entity::mob::{MobState, lookup_mob_species};
+    use lux_game::world::level::poi::PoiManager;
+
+    let chunks: Arc<_> = ServerLevel::new_flat(41, 64, false).chunk_source.store;
+    let sp = lookup_mob_species("zombie").unwrap();
+    let mut zombie = MobState::new(77, Uuid::new_v4(), Vec3::new(0.5, -60.0, 0.5), sp, 123);
+    zombie.living.entity.on_ground = true;
+    zombie.living.entity.delta_movement.y = 0.42;
+
+    let mut poi = PoiManager::default();
+    let mut max_y = -60.0f64;
+    for _ in 0..15 {
+        let _ = zombie.tick(&chunks, &mut poi, 18000, &[], &[]);
+        max_y = max_y.max(zombie.living.entity.pos.y);
+    }
+    assert!(
+        max_y - (-60.0) > 1.24,
+        "mob jump must sweep before gravity to clear > 1.24 blocks, reached {}",
+        max_y - (-60.0)
+    );
+
+    // Diagonal step-up onto a bottom slab (z dominant -> dx_first == true) must preserve X alignment
+    let slab = with_state_property(
+        default_state_by_name("minecraft:oak_slab").unwrap(),
+        "type",
+        "bottom",
+    )
+    .unwrap();
+    chunks.apply_block_batch(&[(BlockPos::new(10, -60, 11), slab, None)]);
+    let mut walker = Entity::new(78, Uuid::new_v4(), Vec3::new(10.5, -60.0, 10.5));
+    walker.on_ground = true;
+    let moved = walker.move_colliding(Vec3::new(0.05, 0.0, 0.45), 0.6, 1.8, 0.6, &chunks);
+    assert!(
+        (moved.x - 0.05).abs() < 1.0e-5,
+        "diagonal step-up should keep X delta 0.05, got {:?}",
+        moved
+    );
+    assert!(
+        (walker.pos.y - (-59.5)).abs() < 1.0e-5,
+        "walker should land cleanly at slab top -59.5, pos={:?}",
+        walker.pos
+    );
+}

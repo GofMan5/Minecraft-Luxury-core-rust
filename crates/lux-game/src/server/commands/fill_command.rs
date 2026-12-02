@@ -101,9 +101,11 @@ fn execute_fill(
         return Ok(0);
     }
 
-    let vol =
-        i64::from(max_x - min_x + 1) * i64::from(max_y - min_y + 1) * i64::from(max_z - min_z + 1);
-    if vol > MAX_FILL_VOLUME {
+    let dx = i128::from(max_x) - i128::from(min_x) + 1;
+    let dy = i128::from(max_y) - i128::from(min_y) + 1;
+    let dz = i128::from(max_z) - i128::from(min_z) + 1;
+    let vol = dx.saturating_mul(dy).saturating_mul(dz);
+    if vol > i128::from(MAX_FILL_VOLUME) {
         src.send_failure(Component::literal(format!(
             "Too many blocks in the specified area (maximum {MAX_FILL_VOLUME}, specified {vol})"
         )));

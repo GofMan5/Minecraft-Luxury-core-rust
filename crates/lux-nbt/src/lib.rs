@@ -14,6 +14,6 @@ mod tag;
 pub use accounter::NbtAccounter;
 pub use compound::CompoundTag;
 pub use error::NbtError;
-pub use io::{read_network, write_network};
+pub use io::{read_network, write_network, write_network_compound};
 pub use list::ListTag;
 pub use tag::Tag;

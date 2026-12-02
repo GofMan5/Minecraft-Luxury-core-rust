@@ -9,5 +9,6 @@ pub mod main_loop;
 pub mod network;
 pub mod query;
 pub mod rcon;
+pub mod ui_bridge;
 
 pub use lux_game::runtime::region::ThreadingMode;

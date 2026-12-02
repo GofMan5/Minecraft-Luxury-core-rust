@@ -55,7 +55,7 @@ impl SignedChatState {
     }
 
     pub fn remove_session(&mut self, player_uuid: &Uuid) {
-        self.sessions.shift_remove(player_uuid);
+        self.sessions.swap_remove(player_uuid);
     }
 
     pub fn ack_offset(&mut self, player_uuid: &Uuid, offset: i32) {

@@ -1,7 +1,7 @@
 //! port: net.minecraft.world.level.redstone.NeighborUpdater @26.3
 //! port: net.minecraft.world.level.redstone.CollectingNeighborUpdater @26.3
 
-use lux_core::{BlockPos, Direction};
+use lux_core::{BlockPos, Direction, ItemStack};
 
 use crate::world::level::block::block_entities::BlockEntityDataModel;
 use crate::world::level::block_state_props::{block_name, block_registry_id, is_air};
@@ -49,6 +49,14 @@ pub trait RedstoneWorld {
     fn queue_block_event(&mut self, pos: BlockPos, block_reg_id: i32, b0: u8, b1: u8);
     fn record_torch_toggle(&mut self, pos: BlockPos, when: u64) -> bool;
     fn ignite_tnt(&mut self, pos: BlockPos);
+    fn dispense_item(
+        &mut self,
+        _pos: BlockPos,
+        _facing: Direction,
+        _stack: ItemStack,
+        _is_arrow: bool,
+    ) {
+    }
     fn has_entity_at(&self, pos: BlockPos) -> bool;
     fn emit_level_event(&mut self, event_type: i32, pos: BlockPos, data: i32);
     fn is_pos_local(&self, pos: BlockPos) -> bool;
@@ -354,6 +362,18 @@ pub fn execute_neighbor_change(
         "dispenser" | "dropper" => {
             components::on_dispenser_neighbor_changed(world, pos, state);
         }
+        "hopper" => {
+            let powered = super::signals::has_neighbor_signal(world, pos, true);
+            let target = if powered { "false" } else { "true" };
+            if crate::world::level::block_state_props::get_state_property(state, "enabled")
+                != Some(target)
+                && let Some(next) = crate::world::level::block_state_props::with_state_property(
+                    state, "enabled", target,
+                )
+            {
+                world.set_block_state(pos, next, None);
+            }
+        }
         _ if bare.ends_with("_door")
             || bare.ends_with("_trapdoor")
             || bare.ends_with("_fence_gate") =>
@@ -393,6 +413,9 @@ pub fn run_scheduled_block_tick(
         }
         "redstone_lamp" => {
             components::tick_lamp(world, updater, pos, state);
+        }
+        "dispenser" | "dropper" => {
+            components::tick_dispenser(world, updater, pos, state);
         }
         _ if bare.ends_with("_button") => {
             components::tick_button(world, updater, pos, state);

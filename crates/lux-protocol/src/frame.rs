@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::codec::{DecodeError, read_varint, varint_size, write_varint};
-use crate::compression::{decompress, deflate};
+use crate::compression::{decompress_tls, deflate, deflate_fast};
 use crate::crypto::{Cfb8Dec, Cfb8Enc, cipher_pair};
 use crate::{EncodeError, Packet};
 
@@ -96,12 +96,12 @@ impl FrameReader {
         }
         self.buf.advance(header);
         let body = self.buf.split_to(len).freeze();
-        if self.buf.is_empty() && self.buf.capacity() > 65_536 {
+        if self.buf.is_empty() && self.buf.capacity() > 4_096 {
             self.buf = BytesMut::new();
         }
         match self.threshold {
             None => Ok(Some(body)),
-            Some(t) => decompress(body, t).map(Some),
+            Some(t) => decompress_tls(body, t).map(Some),
         }
     }
 
@@ -123,6 +123,7 @@ pub struct PreparedFrame {
 
 struct PreparedFrameInner {
     payload: FramePayload,
+    cached_wire: OnceLock<(Option<u32>, Bytes)>,
 }
 
 enum FramePayload {
@@ -139,7 +140,7 @@ enum FramePayload {
 
 impl PreparedFrame {
     pub fn new<P: Packet>(p: &P) -> Result<Self, EncodeError> {
-        let mut w = BytesMut::new();
+        let mut w = BytesMut::with_capacity(64);
         write_varint(&mut w, P::ID);
         p.encode(&mut w)?;
         Ok(PreparedFrame {
@@ -148,6 +149,7 @@ impl PreparedFrame {
                     body: w.freeze(),
                     compressed: OnceLock::new(),
                 },
+                cached_wire: OnceLock::new(),
             }),
         })
     }
@@ -155,14 +157,71 @@ impl PreparedFrame {
     /// Encodes `p` and drops the uncompressed body buffer immediately when compression
     /// applies (`raw_len >= threshold`), saving dozens of kilobytes per chunk in RAM.
     pub fn new_compact<P: Packet>(p: &P, threshold: Option<u32>) -> Result<Self, EncodeError> {
-        let mut w = BytesMut::new();
+        Self::new_compact_inner(p, threshold, false)
+    }
+
+    /// Fast-compression variant (`level 2` Zlib) for high-throughput bulk streaming packets
+    /// such as `LevelChunkWithLight`.
+    pub fn new_compact_fast<P: Packet>(p: &P, threshold: Option<u32>) -> Result<Self, EncodeError> {
+        Self::new_compact_inner(p, threshold, true)
+    }
+
+    fn new_compact_inner<P: Packet>(
+        p: &P,
+        threshold: Option<u32>,
+        fast: bool,
+    ) -> Result<Self, EncodeError> {
+        std::thread_local! {
+            static COMPACT_ENCODE_SCRATCH: std::cell::RefCell<BytesMut> =
+                std::cell::RefCell::new(BytesMut::with_capacity(32_768));
+        }
+
+        if fast && let Some(t) = threshold {
+            return COMPACT_ENCODE_SCRATCH.with(|cell| {
+                let mut w = cell.borrow_mut();
+                w.clear();
+                write_varint(&mut w, P::ID);
+                p.encode(&mut w)?;
+                let out = if w.len() >= t as usize {
+                    let raw_len = w.len();
+                    let compressed = deflate_fast(&w);
+                    PreparedFrame {
+                        inner: Arc::new(PreparedFrameInner {
+                            payload: FramePayload::Compact {
+                                raw_len,
+                                compressed,
+                                uncompressed: OnceLock::new(),
+                            },
+                            cached_wire: OnceLock::new(),
+                        }),
+                    }
+                } else {
+                    PreparedFrame {
+                        inner: Arc::new(PreparedFrameInner {
+                            payload: FramePayload::Raw {
+                                body: Bytes::copy_from_slice(&w),
+                                compressed: OnceLock::new(),
+                            },
+                            cached_wire: OnceLock::new(),
+                        }),
+                    }
+                };
+                if w.capacity() > 262_144 {
+                    *w = BytesMut::with_capacity(32_768);
+                }
+                Ok(out)
+            });
+        }
+
+        let cap = if fast { 16_384 } else { 256 };
+        let mut w = BytesMut::with_capacity(cap);
         write_varint(&mut w, P::ID);
         p.encode(&mut w)?;
         if let Some(t) = threshold
             && w.len() >= t as usize
         {
             let raw_len = w.len();
-            let compressed = deflate(&w);
+            let compressed = if fast { deflate_fast(&w) } else { deflate(&w) };
             return Ok(PreparedFrame {
                 inner: Arc::new(PreparedFrameInner {
                     payload: FramePayload::Compact {
@@ -170,6 +229,7 @@ impl PreparedFrame {
                         compressed,
                         uncompressed: OnceLock::new(),
                     },
+                    cached_wire: OnceLock::new(),
                 }),
             });
         }
@@ -179,16 +239,17 @@ impl PreparedFrame {
                     body: w.freeze(),
                     compressed: OnceLock::new(),
                 },
+                cached_wire: OnceLock::new(),
             }),
         })
     }
 
-    /// Uncompressed length estimate (without forcing inflation on compact precompressed frames).
+    /// Wire length estimate without forcing decompression on compact precompressed frames.
     #[inline]
     pub fn approx_wire_len(&self) -> usize {
         match &self.inner.payload {
             FramePayload::Raw { body, .. } => body.len() + 8,
-            FramePayload::Compact { raw_len, .. } => *raw_len + 8,
+            FramePayload::Compact { compressed, .. } => compressed.len() + 12,
         }
     }
 
@@ -227,6 +288,28 @@ impl PreparedFrame {
 
     // port: net.minecraft.network.Varint21LengthFieldPrepender#encode h=0ae54f1b
     fn write_into(&self, threshold: Option<u32>, out: &mut BytesMut) -> Result<(), FrameError> {
+        if let Some((cached_thr, wire)) = self.inner.cached_wire.get()
+            && *cached_thr == threshold
+        {
+            out.put_slice(wire);
+            return Ok(());
+        }
+        let start = out.len();
+        self.write_into_uncached(threshold, out)?;
+        if Arc::strong_count(&self.inner) > 1 && self.inner.cached_wire.get().is_none() {
+            let _ = self
+                .inner
+                .cached_wire
+                .set((threshold, Bytes::copy_from_slice(&out[start..])));
+        }
+        Ok(())
+    }
+
+    fn write_into_uncached(
+        &self,
+        threshold: Option<u32>,
+        out: &mut BytesMut,
+    ) -> Result<(), FrameError> {
         if let FramePayload::Compact {
             raw_len,
             compressed,

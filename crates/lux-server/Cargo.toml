@@ -10,9 +10,12 @@ description = "Dedicated server: tokio networking, login, status, main loop, pac
 [dependencies]
 lux-jcompat.workspace = true
 lux-core.workspace = true
+lux-nbt.workspace = true
 lux-data.workspace = true
 lux-protocol.workspace = true
+lux-brigadier.workspace = true
 lux-game.workspace = true
+sysinfo.workspace = true
 bytes.workspace = true
 tokio.workspace = true
 flate2.workspace = true

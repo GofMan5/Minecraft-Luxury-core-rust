@@ -25,6 +25,9 @@ pub trait Connection: Send + Sync {
     fn send(&self, frame: PreparedFrame);
     fn setup_inbound_protocol(&self, protocol: ConnectionProtocol);
     fn setup_outbound_protocol(&self, protocol: ConnectionProtocol);
+    fn is_outbound_play(&self) -> bool {
+        true
+    }
     /// Flushes what is queued, sends the protocol's disconnect packet and closes.
     fn disconnect(&self, reason: Component);
     fn is_connected(&self) -> bool;
@@ -41,6 +44,10 @@ pub trait NetworkTick {
     fn process_queued_packets(&mut self, server: &mut MinecraftServer);
     /// `ServerConnectionListener#tick`: ticks every connection's listener, then reaps closed ones.
     fn tick_connections(&mut self, server: &mut MinecraftServer);
+    /// Approximate queued outbound bytes across active network connections (diagnostic).
+    fn outbound_backlog_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// A serverbound packet in a game-handled protocol.
@@ -94,19 +101,32 @@ impl CommonShared {
 
     #[inline]
     pub fn set_region(&self, rx: i32, rz: i32) {
-        let hi = u64::from((rx as u32) & 0x7FFF_FFFF) << 32;
-        let lo = u64::from(rz as u32);
-        let packed = (1u64 << 63) | hi | lo;
+        self.set_region_dim(0, rx, rz);
+    }
+
+    /// Packs `valid=1` (bit 63), `dim_id` (bits 48..63), and signed 24-bit `rx`/`rz` (`±8M` regions).
+    #[inline]
+    pub fn set_region_dim(&self, dim_id: u16, rx: i32, rz: i32) {
+        let d = u64::from(dim_id & 0x7FFF) << 48;
+        let hi = u64::from((rx as u32) & 0x00FF_FFFF) << 24;
+        let lo = u64::from((rz as u32) & 0x00FF_FFFF);
+        let packed = (1u64 << 63) | d | hi | lo;
         self.region_packed.store(packed, Ordering::Release);
     }
 
     #[inline]
     pub fn region(&self) -> Option<(i32, i32)> {
+        self.region_dim().map(|(_, rx, rz)| (rx, rz))
+    }
+
+    #[inline]
+    pub fn region_dim(&self) -> Option<(u16, i32, i32)> {
         let packed = self.region_packed.load(Ordering::Acquire);
         if (packed >> 63) != 0 {
-            let rx = (((packed << 1) as i64) >> 33) as i32;
-            let rz = (packed as u32) as i32;
-            Some((rx, rz))
+            let dim_id = ((packed >> 48) & 0x7FFF) as u16;
+            let rx = (((packed << 16) as i64) >> 40) as i32;
+            let rz = (((packed << 40) as i64) >> 40) as i32;
+            Some((dim_id, rx, rz))
         } else {
             None
         }

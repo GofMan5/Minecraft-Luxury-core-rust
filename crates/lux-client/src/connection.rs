@@ -35,6 +35,7 @@ pub struct BotStream {
     pub record_transcript: bool,
     pub transcript: Vec<TranscriptEntry>,
     tmp: [u8; 8192],
+    send_buf: BytesMut,
 }
 
 impl BotStream {
@@ -52,6 +53,7 @@ impl BotStream {
             record_transcript,
             transcript: Vec::new(),
             tmp: [0u8; 8192],
+            send_buf: BytesMut::with_capacity(512),
         })
     }
 
@@ -84,9 +86,9 @@ impl BotStream {
                 body: frame.body().clone(),
             });
         }
-        let mut out = BytesMut::new();
-        self.writer.write_prepared(&frame, &mut out)?;
-        self.stream.write_all(&out).await?;
+        self.send_buf.clear();
+        self.writer.write_prepared(&frame, &mut self.send_buf)?;
+        self.stream.write_all(&self.send_buf).await?;
         self.stream.flush().await?;
         Ok(())
     }
@@ -97,7 +99,8 @@ impl BotStream {
             if let Some(body) = self.reader.next_frame()? {
                 let mut slice = &body[..];
                 let id = read_varint(&mut slice)?;
-                let rest = Bytes::copy_from_slice(slice);
+                let consumed = body.len() - slice.len();
+                let rest = body.slice(consumed..);
                 if self.record_transcript {
                     self.transcript.push(TranscriptEntry {
                         direction: TranscriptDirection::ServerToClient,

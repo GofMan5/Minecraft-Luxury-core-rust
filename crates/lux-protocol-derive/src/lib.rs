@@ -36,7 +36,7 @@ enum Kind {
     Plain,
     VarInt,
     VarLong,
-    Limited(Expr),
+    Limited(Box<Expr>),
 }
 
 fn kind(f: &Field) -> Result<Kind> {
@@ -49,7 +49,7 @@ fn kind(f: &Field) -> Result<Kind> {
             a.meta.require_path_only()?;
             Kind::VarLong
         } else if a.path().is_ident("max_len") {
-            Kind::Limited(a.meta.require_name_value()?.value.clone())
+            Kind::Limited(Box::new(a.meta.require_name_value()?.value.clone()))
         } else {
             continue;
         };

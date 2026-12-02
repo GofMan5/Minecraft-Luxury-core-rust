@@ -274,7 +274,7 @@ impl EntitySelector {
             if let Some(ref sb) = sb_guard {
                 if !self.opts.teams.is_empty() {
                     let member_key = if e.is_player {
-                        e.name.clone()
+                        e.name.to_string()
                     } else {
                         e.uuid.to_string()
                     };
@@ -297,7 +297,7 @@ impl EntitySelector {
                 }
                 if !self.opts.scores.is_empty() {
                     let member_key = if e.is_player {
-                        e.name.clone()
+                        e.name.to_string()
                     } else {
                         e.uuid.to_string()
                     };

@@ -1,7 +1,7 @@
 //! port: net.minecraft.server.commands.FunctionCommand @26.3
 //! Includes `/function`, `/return`, and `/schedule`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use lux_brigadier::arguments::{greedy_string, integer};
 use lux_brigadier::{ArgumentBuilder, CommandDispatcher, argument, literal};
@@ -21,6 +21,21 @@ use crate::server::commands::data_command::{read_target_nbt, resolve_data_target
 
 thread_local! {
     static RETURN_STACK: RefCell<Vec<Option<i32>>> = const { RefCell::new(Vec::new()) };
+    static FUNCTION_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static FUNCTION_EXECUTED: Cell<usize> = const { Cell::new(0) };
+}
+
+struct FunctionBudgetGuard {
+    is_root: bool,
+}
+
+impl Drop for FunctionBudgetGuard {
+    fn drop(&mut self) {
+        FUNCTION_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if self.is_root {
+            FUNCTION_EXECUTED.with(|e| e.set(0));
+        }
+    }
 }
 
 pub fn execute_function_list(
@@ -35,7 +50,18 @@ pub fn execute_function_list(
         return 0;
     };
     let max_len = rt.gamerules().get_int("max_command_sequence_length").max(1) as usize;
-    let mut executed = 0usize;
+    let prev_depth = FUNCTION_DEPTH.with(Cell::get);
+    if prev_depth >= 512 {
+        return 0;
+    }
+    let is_root = prev_depth == 0;
+    if is_root {
+        FUNCTION_EXECUTED.with(|e| e.set(0));
+    }
+    FUNCTION_DEPTH.with(|d| d.set(prev_depth + 1));
+    let _guard = FunctionBudgetGuard { is_root };
+
+    let mut local_executed = 0usize;
     for f in funcs {
         let Ok(lines) = f.instantiate(args) else {
             src.send_failure(Component::literal(format!(
@@ -47,10 +73,12 @@ pub fn execute_function_list(
         RETURN_STACK.with(|s| s.borrow_mut().push(None));
         let inner_src = src.clone().with_suppressed_output();
         for cmd in lines {
-            if executed >= max_len {
+            let total = FUNCTION_EXECUTED.with(Cell::get);
+            if total >= max_len {
                 break;
             }
-            executed += 1;
+            FUNCTION_EXECUTED.with(|e| e.set(total + 1));
+            local_executed += 1;
             disp.perform_command(inner_src.clone(), &cmd);
             let early = RETURN_STACK.with(|s| s.borrow().last().copied().flatten());
             if let Some(rv) = early {
@@ -62,10 +90,10 @@ pub fn execute_function_list(
         RETURN_STACK.with(|s| s.borrow_mut().pop());
     }
     src.send_success(Component::literal(format!(
-        "Executed {executed} command(s) from {} function(s)",
+        "Executed {local_executed} command(s) from {} function(s)",
         funcs.len()
     )));
-    executed as i32
+    local_executed as i32
 }
 
 pub fn register(dispatcher: &CommandDispatcher<CommandSourceStack>) {

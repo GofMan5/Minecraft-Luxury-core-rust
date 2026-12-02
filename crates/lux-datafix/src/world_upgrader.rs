@@ -17,6 +17,7 @@ use crate::types::DataFixType;
 const SECTOR_BYTES: usize = 4096;
 const HEADER_SECTORS: usize = 2;
 const HEADER_BYTES: usize = SECTOR_BYTES * HEADER_SECTORS;
+const MAX_CHUNK_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WorldUpgradeReport {
@@ -172,24 +173,44 @@ fn upgrade_mca_file(
 
         let raw_nbt = match mode {
             1 => {
-                let mut dec = MultiGzDecoder::new(&compressed[..]);
+                let mut dec =
+                    MultiGzDecoder::new(&compressed[..]).take(MAX_CHUNK_DECOMPRESSED_BYTES + 1);
                 let mut out = Vec::new();
                 dec.read_to_end(&mut out)?;
+                if (out.len() as u64) > MAX_CHUNK_DECOMPRESSED_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "gzip chunk exceeds max decompressed size",
+                    ));
+                }
                 out
             }
             2 => {
-                let mut dec = ZlibDecoder::new(&compressed[..]);
+                let mut dec =
+                    ZlibDecoder::new(&compressed[..]).take(MAX_CHUNK_DECOMPRESSED_BYTES + 1);
                 let mut out = Vec::new();
                 dec.read_to_end(&mut out)?;
+                if (out.len() as u64) > MAX_CHUNK_DECOMPRESSED_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "zlib chunk exceeds max decompressed size",
+                    ));
+                }
                 out
             }
             3 => compressed,
+            4 => {
+                decode_lz4_block_stream_limited(&compressed, MAX_CHUNK_DECOMPRESSED_BYTES as usize)?
+            }
             _ => continue,
         };
 
         let mut cursor = io::Cursor::new(&raw_nbt);
-        let mut root =
-            read_nbt(&mut cursor, &mut NbtAccounter::unlimited_heap()).map_err(io::Error::other)?;
+        let mut root = read_nbt(
+            &mut cursor,
+            &mut NbtAccounter::create(MAX_CHUNK_DECOMPRESSED_BYTES),
+        )
+        .map_err(io::Error::other)?;
         let from = DataFixer::read_data_version(&root);
         if from < target_version || erase_cache {
             fixer.update(fix_type, &mut root, from, target_version);
@@ -210,6 +231,10 @@ fn upgrade_mca_file(
                 3 => {
                     out_comp = nbt_buf;
                     3u8
+                }
+                4 => {
+                    out_comp = encode_lz4_block_stream(&nbt_buf);
+                    4u8
                 }
                 _ => {
                     let mut enc = ZlibEncoder::new(&mut out_comp, Compression::default());
@@ -291,6 +316,148 @@ fn frame_chunk_bytes(comp_id: u8, payload: &[u8]) -> Vec<u8> {
     out.push(comp_id);
     out.extend_from_slice(payload);
     out
+}
+
+fn encode_lz4_block_stream(input: &[u8]) -> Vec<u8> {
+    const MAGIC: &[u8; 8] = b"LZ4Block";
+    const BLOCK_SIZE: usize = 65_536;
+    let mut out = Vec::with_capacity(input.len() + 64);
+    let comp_level = 6u8;
+    for chunk in input.chunks(BLOCK_SIZE) {
+        let compressed = lz4_flex::block::compress(chunk);
+        let check = xxhash32_lz4(chunk);
+        let (method, payload) = if compressed.len() < chunk.len() {
+            (0x20 | comp_level, compressed.as_slice())
+        } else {
+            (0x10 | comp_level, chunk)
+        };
+        out.extend_from_slice(MAGIC);
+        out.push(method);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(&check.to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+    out.extend_from_slice(MAGIC);
+    out.push(0x10 | comp_level);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+fn decode_lz4_block_stream_limited(mut input: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
+    const MAGIC: &[u8; 8] = b"LZ4Block";
+    const HEADER_LEN: usize = 21;
+    let mut out = Vec::new();
+    while !input.is_empty() {
+        if input.len() < HEADER_LEN || &input[..8] != MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid LZ4Block header",
+            ));
+        }
+        let token = input[8];
+        let method = token & 0xF0;
+        let comp_len = u32::from_le_bytes(input[9..13].try_into().unwrap()) as usize;
+        let decomp_len = u32::from_le_bytes(input[13..17].try_into().unwrap()) as usize;
+        let checksum = u32::from_le_bytes(input[17..21].try_into().unwrap());
+        input = &input[HEADER_LEN..];
+        if comp_len == 0 && decomp_len == 0 {
+            break;
+        }
+        if decomp_len > max_bytes || out.len().saturating_add(decomp_len) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "lz4 chunk exceeds max decompressed size",
+            ));
+        }
+        if input.len() < comp_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated LZ4Block payload",
+            ));
+        }
+        let payload = &input[..comp_len];
+        input = &input[comp_len..];
+        let block = match method {
+            0x10 => payload.to_vec(),
+            0x20 => lz4_flex::block::decompress(payload, decomp_len)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown LZ4Block method",
+                ));
+            }
+        };
+        if xxhash32_lz4(&block) != checksum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LZ4Block checksum mismatch",
+            ));
+        }
+        out.extend_from_slice(&block);
+    }
+    Ok(out)
+}
+
+fn xxhash32_lz4(data: &[u8]) -> u32 {
+    const P1: u32 = 0x9E37_79B1;
+    const P2: u32 = 0x85EB_CA77;
+    const P3: u32 = 0xC2B2_AE3D;
+    const P4: u32 = 0x27D4_EB2F;
+    const P5: u32 = 0x1656_67B1;
+    const SEED: u32 = 0x9747_b28c;
+
+    let mut pos = 0usize;
+    let mut h32 = if data.len() >= 16 {
+        let mut v1 = SEED.wrapping_add(P1).wrapping_add(P2);
+        let mut v2 = SEED.wrapping_add(P2);
+        let mut v3 = SEED;
+        let mut v4 = SEED.wrapping_sub(P1);
+        while pos + 16 <= data.len() {
+            let step = |v: &mut u32, idx: usize| {
+                let k = u32::from_le_bytes(data[idx..idx + 4].try_into().unwrap());
+                *v = v
+                    .wrapping_add(k.wrapping_mul(P2))
+                    .rotate_left(13)
+                    .wrapping_mul(P1);
+            };
+            step(&mut v1, pos);
+            step(&mut v2, pos + 4);
+            step(&mut v3, pos + 8);
+            step(&mut v4, pos + 12);
+            pos += 16;
+        }
+        v1.rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18))
+    } else {
+        SEED.wrapping_add(P5)
+    };
+    h32 = h32.wrapping_add(data.len() as u32);
+    while pos + 4 <= data.len() {
+        let k = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        h32 = h32
+            .wrapping_add(k.wrapping_mul(P3))
+            .rotate_left(17)
+            .wrapping_mul(P4);
+        pos += 4;
+    }
+    while pos < data.len() {
+        h32 = h32
+            .wrapping_add(u32::from(data[pos]).wrapping_mul(P5))
+            .rotate_left(11)
+            .wrapping_mul(P1);
+        pos += 1;
+    }
+    h32 ^= h32 >> 15;
+    h32 = h32.wrapping_mul(P2);
+    h32 ^= h32 >> 13;
+    h32 = h32.wrapping_mul(P3);
+    (h32 ^ (h32 >> 16)) & 0x0FFF_FFFF
 }
 
 pub fn upgrade_nbt_compound(

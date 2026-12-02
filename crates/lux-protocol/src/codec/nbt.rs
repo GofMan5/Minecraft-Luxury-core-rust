@@ -15,10 +15,37 @@ use super::{Decode, DecodeError, Encode};
 /// encoded bytes (vanilla's `EncoderException`).
 // port: net.minecraft.network.FriendlyByteBuf#writeNbt(ByteBuf,Tag) h=c46c2764
 pub fn write_nbt(w: &mut BytesMut, tag: Option<&Tag>) -> Result<(), EncodeError> {
-    let mut out = Vec::new();
-    lux_nbt::write_network(tag.unwrap_or(&Tag::End), &mut out)?;
-    w.put_slice(&out);
-    Ok(())
+    std::thread_local! {
+        static NBT_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(Vec::with_capacity(512));
+    }
+    NBT_SCRATCH.with(|cell| {
+        let mut out = cell.borrow_mut();
+        out.clear();
+        lux_nbt::write_network(tag.unwrap_or(&Tag::End), &mut out)?;
+        w.put_slice(&out);
+        if out.capacity() > 65_536 {
+            *out = Vec::with_capacity(512);
+        }
+        Ok(())
+    })
+}
+
+fn write_compound_nbt(w: &mut BytesMut, tag: &CompoundTag) -> Result<(), EncodeError> {
+    std::thread_local! {
+        static COMPOUND_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(Vec::with_capacity(512));
+    }
+    COMPOUND_SCRATCH.with(|cell| {
+        let mut out = cell.borrow_mut();
+        out.clear();
+        lux_nbt::write_network_compound(tag, &mut out)?;
+        w.put_slice(&out);
+        if out.capacity() > 65_536 {
+            *out = Vec::with_capacity(512);
+        }
+        Ok(())
+    })
 }
 
 /// `FriendlyByteBuf.readNbt(ByteBuf, NbtAccounter)`: End reads as `None`.
@@ -68,8 +95,7 @@ impl Decode for Tag {
 
 impl Encode for CompoundTag {
     fn encode(&self, w: &mut BytesMut) -> Result<(), EncodeError> {
-        write_nbt(w, Some(&Tag::Compound(self.clone())))?;
-        Ok(())
+        write_compound_nbt(w, self)
     }
 }
 

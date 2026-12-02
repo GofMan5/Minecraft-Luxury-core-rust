@@ -532,3 +532,76 @@ fn m6_piston_quasiconnectivity_slime_honey_and_zero_tick_drop() {
     );
     let _ = reg;
 }
+
+#[test]
+fn m6_wire_bfs_turn_off_and_dispenser_dropper_hopper() {
+    let mut w = MockWorld::new();
+    let stone = default_state_by_name("minecraft:stone").unwrap();
+    let wire = default_state_by_name("minecraft:redstone_wire").unwrap();
+    let rb = default_state_by_name("minecraft:redstone_block").unwrap();
+
+    // Support stone floor + 10-block redstone wire line
+    for x in 0..12 {
+        w.place_raw(BlockPos::new(x, 9, 0), stone);
+    }
+    for x in 1..=10 {
+        w.place_and_notify(BlockPos::new(x, 10, 0), wire);
+    }
+    // Power wire at x = 1 via redstone_block at x = 0 -> whole 10-block wire updates immediately
+    w.place_and_notify(BlockPos::new(0, 10, 0), rb);
+    assert_eq!(
+        get_state_property(w.state(BlockPos::new(1, 10, 0)), "power"),
+        Some("15")
+    );
+    assert_eq!(
+        get_state_property(w.state(BlockPos::new(10, 10, 0)), "power"),
+        Some("6")
+    );
+
+    // Remove power source -> entire connected line drops back to 0 in a single BFS pass
+    w.place_and_notify(BlockPos::new(0, 10, 0), w.air);
+    assert_eq!(
+        get_state_property(w.state(BlockPos::new(1, 10, 0)), "power"),
+        Some("0")
+    );
+    assert_eq!(
+        get_state_property(w.state(BlockPos::new(10, 10, 0)), "power"),
+        Some("0")
+    );
+
+    // Dropper scheduled redstone tick transfers 1 item into facing Chest!
+    let dropper_east = state_prop("minecraft:dropper", "facing", "east");
+    let chest = default_state_by_name("minecraft:chest").unwrap();
+    let dropper_pos = BlockPos::new(20, 10, 0);
+    let chest_pos = BlockPos::new(21, 10, 0);
+    w.place_and_notify(chest_pos, chest);
+    w.place_and_notify(dropper_pos, dropper_east);
+    if let Some(mut be) = w.get_block_entity(dropper_pos) {
+        if let BlockEntityDataModel::Dispenser { ref mut items, .. } = be {
+            items[0] = ItemStack::new(lux_core::Identifier::vanilla("diamond"), 3);
+        }
+        w.set_block_entity(be);
+    }
+    w.place_and_notify(BlockPos::new(19, 10, 0), rb);
+    w.step_ticks(5);
+    let chest_count = match w.get_block_entity(chest_pos) {
+        Some(BlockEntityDataModel::Chest { items, .. }) => items[0].count(),
+        _ => 0,
+    };
+    assert_eq!(
+        chest_count, 1,
+        "dropper must transfer 1 diamond into facing chest"
+    );
+
+    // Hopper comparator analog signal non-zero when holding items
+    let hopper_pos = BlockPos::new(30, 10, 0);
+    let mut hopper_items: [ItemStack; 5] = std::array::from_fn(|_| ItemStack::empty());
+    hopper_items[0] = ItemStack::new(lux_core::Identifier::vanilla("iron_ingot"), 16);
+    let hopper_be = BlockEntityDataModel::Hopper {
+        pos: hopper_pos,
+        facing: lux_core::Direction::Down,
+        items: hopper_items,
+        transfer_cooldown: 0,
+    };
+    assert!(hopper_be.comparator_analog_output() > 0);
+}

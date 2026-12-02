@@ -102,9 +102,13 @@ impl DataLayer {
     pub fn collapse_if_uniform(&mut self) {
         if let Some(buf) = &self.data {
             let first = buf[0];
-            if (first & 0x0F) == (first >> 4) && buf.iter().all(|&b| b == first) {
-                self.default_value = first & 0x0F;
-                self.data = None;
+            if (first & 0x0F) == (first >> 4) {
+                let word = u64::from_ne_bytes([first; 8]);
+                let (chunks, _) = buf.as_chunks::<8>();
+                if chunks.iter().all(|c| u64::from_ne_bytes(*c) == word) {
+                    self.default_value = first & 0x0F;
+                    self.data = None;
+                }
             }
         }
     }
@@ -117,7 +121,11 @@ impl DataLayer {
     pub fn is_empty(&self) -> bool {
         match &self.data {
             None => self.default_value == 0,
-            Some(buf) => buf.iter().all(|&b| b == 0),
+            Some(buf) => buf
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .all(|c| u64::from_ne_bytes(*c) == 0),
         }
     }
 

@@ -55,6 +55,42 @@ fn cfb8_vector_and_chunking() {
 }
 
 #[test]
+fn cfb8_matches_reference_cfb8_crate_across_all_lengths() {
+    use aes::cipher::KeyIvInit;
+    for key_seed in [0x00u8, 0x3A, 0xFF] {
+        let key: [u8; 16] =
+            core::array::from_fn(|i| key_seed.wrapping_add((i as u8).wrapping_mul(17)));
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 64, 129, 513] {
+            let plain: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+            let mut ref_ct = plain.clone();
+            let mut ref_enc =
+                <cfb8::Encryptor<aes::Aes128> as KeyIvInit>::new(&key.into(), &key.into());
+            ref_enc.encrypt(&mut ref_ct);
+            let mut our_ct = plain.clone();
+            let (mut our_enc, mut our_dec) = cipher_pair(&key);
+            our_enc.encrypt(&mut our_ct);
+            assert_eq!(our_ct, ref_ct, "encrypt mismatch at len={len}");
+
+            let mut our_pt = our_ct.clone();
+            our_dec.decrypt(&mut our_pt);
+            assert_eq!(our_pt, plain, "whole decrypt mismatch at len={len}");
+
+            // Also verify split-chunk streaming across unaligned & aligned boundaries
+            let (mut our_enc2, mut our_dec2) = cipher_pair(&key);
+            let mut split_ct = plain.clone();
+            for ch in split_ct.chunks_mut(19) {
+                our_enc2.encrypt(ch);
+            }
+            assert_eq!(split_ct, ref_ct);
+            for ch in split_ct.chunks_mut(23) {
+                our_dec2.decrypt(ch);
+            }
+            assert_eq!(split_ct, plain);
+        }
+    }
+}
+
+#[test]
 fn rsa_roundtrip() {
     let kp = ServerKeyPair::generate();
     let der = kp.public_der();

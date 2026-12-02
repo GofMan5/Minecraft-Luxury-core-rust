@@ -22,9 +22,15 @@ use crate::network::connection::ConnHandle;
 use crate::network::packet_processor::{Inbound, PacketProcessor};
 use crate::network::server_connection_listener::LoginThrottle;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum LoginStep {
     Continue,
+    DecryptAndAuth {
+        key_bytes: bytes::Bytes,
+        encrypted_challenge: bytes::Bytes,
+        challenge: [u8; 4],
+        name: String,
+    },
     EnterConfig,
     Failed,
 }
@@ -133,76 +139,13 @@ impl LoginHandler {
                     fail_generic(conn, "Protocol error");
                     return LoginStep::Failed;
                 }
-                let Ok(chal) = ctx.key_pair.decrypt(&key_pkt.encrypted_challenge) else {
-                    fail_generic(conn, "Protocol error");
-                    return LoginStep::Failed;
-                };
-                if chal.as_slice() != self.challenge {
-                    fail_generic(conn, "Protocol error");
-                    return LoginStep::Failed;
-                }
-                let Ok(secret_vec) = ctx.key_pair.decrypt(&key_pkt.key_bytes) else {
-                    fail_generic(conn, "Protocol error");
-                    return LoginStep::Failed;
-                };
-                let Ok(secret): Result<[u8; 16], _> = secret_vec.try_into() else {
-                    fail_generic(conn, "Protocol error");
-                    return LoginStep::Failed;
-                };
-
-                let hash = server_hash("", &secret, ctx.key_pair.public_der());
-                conn.enable_encryption(secret);
                 self.state = State::Authenticating;
-
-                let yggdrasil = ctx.yggdrasil.clone();
-                let name = self.requested_name.clone();
-                let ip = self
-                    .prevent_proxy_connections
-                    .then(|| conn.remote_address().ip());
-                let conn_clone = Arc::clone(conn);
-                let threshold = self.compression_threshold;
-                let session_id = ctx.session_id;
-                let tasks = ctx.tasks.clone();
-                let ready = Arc::clone(&self.ready_for_ack);
-                let verified = Arc::clone(&self.verified_profile);
-
-                tokio::spawn(async move {
-                    match yggdrasil.has_joined(&name, &hash, ip).await {
-                        Ok(Some(profile)) => {
-                            let addr = conn_clone.remote_address();
-                            tasks.execute(move |srv: &mut MinecraftServer| {
-                                match srv.verify_login(&profile, addr) {
-                                    Ok(()) => send_compression_and_finish(
-                                        &conn_clone,
-                                        profile,
-                                        threshold,
-                                        session_id,
-                                        &ready,
-                                        &verified,
-                                    ),
-                                    Err(reason) => conn_clone.disconnect(*reason),
-                                }
-                            });
-                        }
-                        Ok(None) => {
-                            conn_clone.disconnect(Component::translatable(
-                                "multiplayer.disconnect.unverified_username",
-                                None,
-                                vec![],
-                            ));
-                        }
-                        Err(AuthError::Unavailable(_)) => {
-                            conn_clone.disconnect(Component::translatable(
-                                "multiplayer.disconnect.authservers_down",
-                                None,
-                                vec![],
-                            ));
-                        }
-                    }
-                });
-
-                self.state = State::ProtocolSwitching;
-                LoginStep::Continue
+                LoginStep::DecryptAndAuth {
+                    key_bytes: key_pkt.key_bytes,
+                    encrypted_challenge: key_pkt.encrypted_challenge,
+                    challenge: self.challenge,
+                    name: self.requested_name.clone(),
+                }
             }
             Serverbound::LoginAcknowledged(_) => {
                 if self.state != State::ProtocolSwitching
@@ -275,6 +218,67 @@ impl LoginHandler {
         });
         LoginStep::Continue
     }
+
+    pub fn start_online_auth(
+        &mut self,
+        conn: &Arc<ConnHandle>,
+        ctx: &LoginContext,
+        name: String,
+        secret: [u8; 16],
+    ) {
+        let hash = server_hash("", &secret, ctx.key_pair.public_der());
+        let yggdrasil = ctx.yggdrasil.clone();
+        let ip = self
+            .prevent_proxy_connections
+            .then(|| conn.remote_address().ip());
+        let conn_clone = Arc::clone(conn);
+        let threshold = self.compression_threshold;
+        let session_id = ctx.session_id;
+        let tasks = ctx.tasks.clone();
+        let ready = Arc::clone(&self.ready_for_ack);
+        let verified = Arc::clone(&self.verified_profile);
+
+        tokio::spawn(async move {
+            match yggdrasil.has_joined(&name, &hash, ip).await {
+                Ok(Some(profile)) => {
+                    let addr = conn_clone.remote_address();
+                    tasks.execute(move |srv: &mut MinecraftServer| {
+                        match srv.verify_login(&profile, addr) {
+                            Ok(()) => send_compression_and_finish(
+                                &conn_clone,
+                                profile,
+                                threshold,
+                                session_id,
+                                &ready,
+                                &verified,
+                            ),
+                            Err(reason) => conn_clone.disconnect(*reason),
+                        }
+                    });
+                }
+                Ok(None) => {
+                    conn_clone.disconnect(Component::translatable(
+                        "multiplayer.disconnect.unverified_username",
+                        None,
+                        vec![],
+                    ));
+                }
+                Err(AuthError::Unavailable(_)) => {
+                    conn_clone.disconnect(Component::translatable(
+                        "multiplayer.disconnect.authservers_down",
+                        None,
+                        vec![],
+                    ));
+                }
+            }
+        });
+
+        self.state = State::ProtocolSwitching;
+    }
+}
+
+pub fn fail_login_protocol_error(conn: &ConnHandle) {
+    fail_generic(conn, "Protocol error");
 }
 
 /// Sends `login_compression` (uncompressed if threshold >= 0), enables compression, and sends

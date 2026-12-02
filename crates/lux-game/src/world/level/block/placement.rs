@@ -38,6 +38,7 @@ pub enum BlockScreenKind {
     EnchantingTable,
     Anvil,
     BrewingStand,
+    Hopper,
     Stonecutter,
     SmithingTable,
 }
@@ -199,6 +200,11 @@ pub fn compute_placement(
     if !face_handled && get_state_property(st, "facing").is_some() {
         let dir = if bare == "observer" {
             nearest_looking_direction(player_yaw, player_pitch)
+        } else if bare == "hopper" {
+            match face.get_opposite() {
+                Direction::Up => Direction::Down,
+                d => d,
+            }
         } else if matches!(
             bare,
             "dispenser" | "dropper" | "piston" | "sticky_piston" | "barrel"
@@ -274,6 +280,10 @@ pub fn interact_existing_block(pos: BlockPos, state: u16, held: &ItemStack) -> I
         },
         "brewing_stand" => InteractOutcome::OpenScreen {
             kind: BlockScreenKind::BrewingStand,
+            pos,
+        },
+        "hopper" => InteractOutcome::OpenScreen {
+            kind: BlockScreenKind::Hopper,
             pos,
         },
         "stonecutter" => InteractOutcome::OpenScreen {

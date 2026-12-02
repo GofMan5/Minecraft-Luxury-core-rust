@@ -156,10 +156,11 @@ fn sharded_store_and_entity_dir_multithread_safety() {
                     entity_id: eid,
                     conn_id: eid as u64,
                     uuid: Uuid::from_u128(eid as u128),
-                    name: format!("P{eid}"),
+                    name: std::borrow::Cow::Owned(format!("P{eid}")),
                     is_player: true,
                     entity_type_id: 0,
                     extra_data: 0,
+                    dim_id: 0,
                     chunk: ChunkPos::new(cx, cz),
                     pos: Vec3::new(f64::from(cx * 16), -60.0, f64::from(cz * 16)),
                     delta_movement: Vec3::ZERO,
@@ -176,8 +177,10 @@ fn sharded_store_and_entity_dir_multithread_safety() {
                     experience_level: 0,
                     tags: Vec::new(),
                     custom_name: None,
-                    sim_data: Vec::new(),
+                    sim_data: std::sync::Arc::from([]),
+                    sim_data_version: 0,
                     conn: Some(Arc::new(DummyConn::new(eid as u64, 0))),
+                    pairing_packets: std::sync::OnceLock::new(),
                 });
             }
         }));
@@ -200,15 +203,15 @@ fn sharded_store_and_entity_dir_multithread_safety() {
     // Region coordinate boundaries
     assert_eq!(
         RegionCoord::from_chunk(ChunkPos::new(15, 0), 4),
-        RegionCoord { rx: 0, rz: 0 }
+        RegionCoord::overworld(0, 0)
     );
     assert_eq!(
         RegionCoord::from_chunk(ChunkPos::new(16, 0), 4),
-        RegionCoord { rx: 1, rz: 0 }
+        RegionCoord::overworld(1, 0)
     );
     assert_eq!(
         RegionCoord::from_chunk(ChunkPos::new(-1, 0), 4),
-        RegionCoord { rx: -1, rz: 0 }
+        RegionCoord::overworld(-1, 0)
     );
 }
 

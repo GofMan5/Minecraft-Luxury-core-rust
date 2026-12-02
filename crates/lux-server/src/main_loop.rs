@@ -1,14 +1,22 @@
 //! Server bootstrap, multi-threaded Tokio IO runtime, and coordinator thread (`>= 8 MiB` stack).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 
 use anyhow::Result;
-use lux_game::server::minecraft_server::MinecraftServer;
+use lux_game::commands::command_source_stack::CommandRuntime;
+use lux_game::commands::commands::Commands;
+use lux_game::commands::tick_rate::SharedTickRateManager;
+use lux_game::runtime::chunk_store::ShardedChunkStore;
+use lux_game::runtime::compute_pool::ComputePool;
+use lux_game::runtime::entity_dir::ShardedEntityDirectory;
+use lux_game::runtime::scheduler::RegionScheduler;
+use lux_game::server::minecraft_server::{MinecraftServer, ServerConfig, StatusSnapshot};
 use lux_game::server::network::connection::TaskQueue;
-use tokio::net::TcpListener;
+use lux_game::server::players::admin_lists::SharedAdminState;
+use tokio::net::{TcpListener, TcpSocket};
 
 use crate::authlib::yggdrasil::Yggdrasil;
 use crate::dedicated::dedicated_server_properties::DedicatedServerProperties;
@@ -27,6 +35,24 @@ pub struct ManagementConfig {
     pub max_tick_time_ms: i64,
 }
 
+/// Lock-free / concurrent read handles cloned from [`MinecraftServer`] for dashboards and UIs.
+#[derive(Clone)]
+pub struct ServerObserveHandles {
+    pub config: ServerConfig,
+    pub entity_dir: Arc<ShardedEntityDirectory>,
+    pub chunk_store: Arc<ShardedChunkStore>,
+    pub scheduler: Arc<RegionScheduler>,
+    pub compute_pool: Arc<ComputePool>,
+    pub status_cache: Arc<RwLock<StatusSnapshot>>,
+    pub tick_rate: Arc<SharedTickRateManager>,
+    pub autosave_enabled: Arc<AtomicBool>,
+    pub game_time: Arc<AtomicI64>,
+    pub day_time: Arc<AtomicI64>,
+    pub commands: Arc<Commands>,
+    pub command_runtime: Arc<dyn CommandRuntime>,
+    pub admin: SharedAdminState,
+}
+
 /// Live running server handle (used both by `luxd` and in-process `lux-testkit` scenarios).
 pub struct RunningServer {
     pub local_addr: SocketAddr,
@@ -36,6 +62,7 @@ pub struct RunningServer {
     pub tasks: TaskQueue,
     pub stop_flag: Arc<AtomicBool>,
     pub metrics: Arc<lux_game::runtime::region::ServerMetrics>,
+    pub observe: ServerObserveHandles,
     pub tick_workers: usize,
     pub compute_workers: usize,
     coord_handle: Option<JoinHandle<()>>,
@@ -115,6 +142,21 @@ pub fn start_server_with_management(
     let last_tick_epoch_ms = Arc::clone(&server.last_tick_epoch_ms);
     let status_cache = server.status_handle();
     let level_name = server.config.level_name.clone();
+    let observe = ServerObserveHandles {
+        config: server.config.clone(),
+        entity_dir: server.entity_dir_arc(),
+        chunk_store: Arc::clone(server.chunk_store()),
+        scheduler: server.scheduler_arc(),
+        compute_pool: server.compute_pool_arc(),
+        status_cache: Arc::clone(&status_cache),
+        tick_rate: server.tick_rate_arc(),
+        autosave_enabled: server.autosave_enabled_arc(),
+        game_time: server.game_time_arc(),
+        day_time: server.day_time_arc(),
+        commands: server.commands_arc(),
+        command_runtime: server.command_runtime_arc(),
+        admin: server.admin_handle(),
+    };
 
     #[derive(Debug)]
     struct BoundAddrs {
@@ -160,7 +202,18 @@ pub fn start_server_with_management(
                 .expect("tokio multi-thread runtime");
 
             rt.block_on(async move {
-                match TcpListener::bind(bind_addr).await {
+                let listener_res = (|| -> std::io::Result<TcpListener> {
+                    let sock = if bind_addr.is_ipv6() {
+                        TcpSocket::new_v6()?
+                    } else {
+                        TcpSocket::new_v4()?
+                    };
+                    #[cfg(unix)]
+                    sock.set_reuseaddr(true)?;
+                    sock.bind(bind_addr)?;
+                    sock.listen(4096)
+                })();
+                match listener_res {
                     Ok(listener) => match listener.local_addr() {
                         Ok(main) => {
                             let mut rcon_addr = None;
@@ -206,6 +259,17 @@ pub fn start_server_with_management(
                                 query: query_addr,
                                 jsonrpc: jsonrpc_addr,
                             }));
+                            let sig_tasks = mgmt_tasks.clone();
+                            let sig_stop = Arc::clone(&mgmt_stop);
+                            tokio::spawn(async move {
+                                wait_for_shutdown_signal().await;
+                                if !sig_stop.swap(true, Ordering::AcqRel) {
+                                    tracing::warn!(
+                                        "Shutdown signal received — saving worlds and stopping..."
+                                    );
+                                    sig_tasks.execute(|srv| srv.halt());
+                                }
+                            });
                             tokio::select! {
                                 _ = accept_loop(listener, accept_cfg) => {}
                                 _ = shut_rx => {}
@@ -251,6 +315,7 @@ pub fn start_server_with_management(
         tasks,
         stop_flag,
         metrics,
+        observe,
         tick_workers,
         compute_workers,
         coord_handle: Some(coord_handle),
@@ -273,6 +338,10 @@ impl lux_game::server::network::connection::NetworkTick for PacketProcessorHandl
     fn tick_connections(&mut self, server: &mut MinecraftServer) {
         self.0.tick_all(server);
     }
+
+    fn outbound_backlog_bytes(&self) -> usize {
+        self.0.outbound_backlog_bytes()
+    }
 }
 
 pub fn run_server(props: DedicatedServerProperties, server_dir: &std::path::Path) -> Result<()> {
@@ -286,4 +355,49 @@ pub fn run_server(props: DedicatedServerProperties, server_dir: &std::path::Path
     crate::console::spawn_console_reader(running.tasks.clone(), Arc::clone(&running.stop_flag));
     running.wait();
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(windows)]
+    {
+        let mut ctrl_c = tokio::signal::windows::ctrl_c().ok();
+        let mut ctrl_break = tokio::signal::windows::ctrl_break().ok();
+        let mut ctrl_close = tokio::signal::windows::ctrl_close().ok();
+        let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
+
+        tokio::select! {
+            _ = async {
+                if let Some(ref mut sig) = ctrl_c {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut sig) = ctrl_break {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut sig) = ctrl_close {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut sig) = ctrl_shutdown {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
