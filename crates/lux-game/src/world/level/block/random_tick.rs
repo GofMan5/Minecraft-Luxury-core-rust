@@ -35,7 +35,7 @@ pub fn tick_chunk_random(
     let max_y = chunk.min_y + chunk.height - 1;
 
     for (sec_idx, sec) in chunk.sections.iter().enumerate() {
-        if sec.has_only_air() {
+        if sec.has_only_air() || !sec.any_block_state_matches(is_random_ticking) {
             continue;
         }
         let base_y = chunk.min_y + (sec_idx as i32) * 16;

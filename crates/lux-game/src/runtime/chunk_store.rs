@@ -248,6 +248,9 @@ impl ShardedChunkStore {
     /// Generates or loads `pos` synchronously if missing, deduplicating concurrent builds for
     /// the same chunk and never overwriting already-mutated `Ready` chunks.
     pub fn get_or_build_sync(&self, pos: ChunkPos) -> Arc<PreparedChunk> {
+        if let Some(ready) = self.get_ready(pos) {
+            return ready;
+        }
         let key = pos.as_long();
         let idx = Self::shard_idx(key);
         loop {
@@ -282,7 +285,7 @@ impl ShardedChunkStore {
                         slot: &slot,
                         committed: false,
                     };
-                    let prepared = self.build_one(pos);
+                    let prepared = self.build_one_inner(pos, false);
                     let mut shard = self.shards[idx].write().expect("chunk shard poisoned");
                     let out = if matches!(shard.get(&key), Some(ChunkSlot::Ready(_))) {
                         if let Some(ChunkSlot::Ready(existing)) = shard.get(&key) {
@@ -326,16 +329,20 @@ impl ShardedChunkStore {
             }
         }
 
-        for (pos, key, slot) in to_build {
+        if to_build.is_empty() {
+            return;
+        }
+
+        let jobs = to_build.into_iter().map(|(pos, key, slot)| {
             let store = Arc::clone(self);
-            pool.spawn(move || {
+            move || {
                 let mut guard = GeneratingGuard {
                     store: &store,
                     key,
                     slot: &slot,
                     committed: false,
                 };
-                let prepared = store.build_one(pos);
+                let prepared = store.build_one_inner(pos, true);
                 let mut shard = store.shards[Self::shard_idx(key)]
                     .write()
                     .expect("chunk shard poisoned");
@@ -345,8 +352,9 @@ impl ShardedChunkStore {
                     shard.insert(key, ChunkSlot::Ready(prepared));
                 }
                 guard.committed = true;
-            });
-        }
+            }
+        });
+        pool.spawn_batch(jobs);
     }
 
     /// Sets `new_state` at `pos` (in `pos`'s owning chunk) and runs multi-chunk incremental sky +
@@ -801,22 +809,35 @@ impl ShardedChunkStore {
         }
 
         let biome_names = self.biome_names.clone();
-        let tasks = dirty_list.iter().map(|(cp, chunk)| {
+        let write_ok: Arc<Vec<std::sync::atomic::AtomicBool>> = Arc::new(
+            (0..count)
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
+        );
+        let tasks = dirty_list.iter().enumerate().map(|(idx, (cp, chunk))| {
             let cp = *cp;
             let chunk = Arc::clone(chunk);
             let st = Arc::clone(storage);
             let bnames = biome_names.clone();
+            let flags = Arc::clone(&write_ok);
             move || {
                 let tag = serialize_chunk(&chunk, game_time, &bnames);
                 if let Err(err) = st.write_chunk(cp, &tag) {
                     tracing::warn!(chunk_x = cp.x, chunk_z = cp.z, %err, "failed to save Anvil chunk");
+                } else {
+                    flags[idx].store(true, std::sync::atomic::Ordering::Release);
                 }
             }
         });
         pool.scope_batch(tasks);
         let _ = storage.flush_all();
 
-        for (cp, saved_arc) in dirty_list {
+        let mut flushed = 0usize;
+        for (idx, (cp, saved_arc)) in dirty_list.into_iter().enumerate() {
+            if !write_ok[idx].load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            flushed += 1;
             let key = cp.as_long();
             let mut shard = self.shards[Self::shard_idx(key)]
                 .write()
@@ -831,7 +852,7 @@ impl ShardedChunkStore {
                 shard.insert(key, ChunkSlot::Ready(Arc::new(updated)));
             }
         }
-        count
+        flushed
     }
 
     pub fn add_ticket(&self, pos: ChunkPos) {
@@ -882,14 +903,26 @@ impl ShardedChunkStore {
             return 0;
         }
 
+        let mut evictable = Vec::with_capacity(candidates.len());
         if let Some(storage) = &self.storage {
-            for (cp, chunk) in &candidates {
+            for (cp, chunk) in candidates {
                 if chunk.dirty {
-                    let tag = serialize_chunk(chunk, game_time, &self.biome_names);
-                    let _ = storage.write_chunk(*cp, &tag);
+                    let tag = serialize_chunk(&chunk, game_time, &self.biome_names);
+                    if let Err(err) = storage.write_chunk(cp, &tag) {
+                        tracing::warn!(
+                            chunk_x = cp.x,
+                            chunk_z = cp.z,
+                            %err,
+                            "failed to save chunk before unload; keeping in memory"
+                        );
+                        continue;
+                    }
                 }
+                evictable.push((cp, chunk));
             }
             let _ = storage.flush_all();
+        } else {
+            evictable = candidates;
         }
 
         // Strict lock order: `distance_manager` -> `shards` (avoids AB-BA deadlock).
@@ -898,7 +931,7 @@ impl ShardedChunkStore {
             .lock()
             .expect("distance_manager poisoned");
         let mut unloaded = 0usize;
-        for (cp, arc) in candidates {
+        for (cp, arc) in evictable {
             if dm.has_ticket(cp) {
                 continue;
             }
@@ -929,7 +962,7 @@ impl ShardedChunkStore {
         total
     }
 
-    fn build_one(&self, pos: ChunkPos) -> Arc<PreparedChunk> {
+    fn build_one_inner(&self, pos: ChunkPos, eager_frame: bool) -> Arc<PreparedChunk> {
         let default_biome = self.generator.biome_id();
         let biome_count = self.generator.biome_count();
 
@@ -943,7 +976,11 @@ impl ShardedChunkStore {
                 init_chunk_light(&mut loaded);
                 loaded.dirty = true;
             }
-            return self.package_chunk(loaded);
+            return if eager_frame {
+                self.package_chunk(loaded)
+            } else {
+                PreparedChunk::lazy(loaded)
+            };
         }
 
         let mut chunk = LevelChunk::with_biome_count(pos.x, pos.z, default_biome, biome_count);
@@ -957,7 +994,11 @@ impl ShardedChunkStore {
             // Fresh deterministic chunks without persistence can evict freely once unticketed.
             chunk.dirty = false;
         }
-        self.package_chunk(chunk)
+        if eager_frame {
+            self.package_chunk(chunk)
+        } else {
+            PreparedChunk::lazy(chunk)
+        }
     }
 }
 

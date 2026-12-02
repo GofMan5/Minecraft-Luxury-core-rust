@@ -126,13 +126,23 @@ impl RegionCoord {
     }
 }
 
-/// Atomic telemetry counters updated by IO, compute, and region tick threads.
 #[derive(Debug, Default)]
+#[repr(align(64))]
+struct CachePad;
+
+/// Atomic telemetry counters updated by IO, compute, and region tick threads.
+/// Each hot atomic occupies its own 64-byte cache line to avoid cross-core false sharing.
+#[derive(Debug, Default)]
+#[repr(C)]
 pub struct ServerMetrics {
     pub region_ticks_total: AtomicU64,
+    _pad0: CachePad,
     pub cross_region_handoffs: AtomicU64,
+    _pad1: CachePad,
     pub active_tick_workers: AtomicUsize,
+    _pad2: CachePad,
     pub packets_routed: AtomicU64,
+    _pad3: CachePad,
     pub last_tick_nanos: AtomicU64,
 }
 
@@ -146,6 +156,7 @@ impl ServerMetrics {
 pub enum RegionMsg {
     Packet {
         conn_id: ConnId,
+        seq: u64,
         packet: ServerboundPacket,
     },
     SpawnPlayer(Box<ServerPlayer>),
@@ -352,6 +363,9 @@ pub enum GlobalEvent {
 /// events without holding any lock on other regions.
 pub trait RegionRouter: Send + Sync {
     fn send_to_region(&self, coord: RegionCoord, msg: RegionMsg);
+    /// Enqueues `msg` only if `coord` is already registered in the scheduler (avoids creating
+    /// empty phantom `RegionWorld` instances during neighbor chunk/entity broadcasts).
+    fn send_if_exists(&self, coord: RegionCoord, msg: RegionMsg);
     fn emit_global(&self, event: GlobalEvent);
 }
 
@@ -384,6 +398,10 @@ pub struct RegionWorld {
     pub command_runtime: Arc<dyn CommandRuntime>,
     pub recipes: Arc<RwLock<Arc<RecipeBook>>>,
     pub pack: Arc<RwLock<Arc<VanillaPack>>>,
+    pub pack_epoch: Arc<AtomicU64>,
+    pub cached_pack_epoch: u64,
+    pub cached_pack: Option<Arc<VanillaPack>>,
+    pub cached_recipes: Option<Arc<RecipeBook>>,
     pub maps: Arc<SharedMapStorage>,
     pub router: Arc<dyn RegionRouter>,
     pub metrics: Arc<ServerMetrics>,
@@ -393,6 +411,25 @@ pub struct RegionWorld {
 impl RegionWorld {
     pub fn player_count(&self) -> usize {
         self.players.len()
+    }
+
+    #[inline]
+    fn ensure_pack_cached(&mut self) -> (Arc<VanillaPack>, Arc<RecipeBook>) {
+        let ep = self.pack_epoch.load(Ordering::Acquire);
+        if ep != self.cached_pack_epoch
+            || self.cached_pack.is_none()
+            || self.cached_recipes.is_none()
+        {
+            self.cached_pack = Some(Arc::clone(&self.pack.read().expect("pack lock poisoned")));
+            self.cached_recipes = Some(Arc::clone(
+                &self.recipes.read().expect("recipes lock poisoned"),
+            ));
+            self.cached_pack_epoch = ep;
+        }
+        (
+            Arc::clone(self.cached_pack.as_ref().expect("pack cached")),
+            Arc::clone(self.cached_recipes.as_ref().expect("recipes cached")),
+        )
     }
 
     /// Runs one 20 TPS tick for this spatial region with exclusive ownership (`&mut self`).
@@ -427,7 +464,7 @@ impl RegionWorld {
             .command_runtime
             .gamerules()
             .get_bool("natural_regeneration");
-        let pack_snap = Arc::clone(&self.pack.read().expect("pack lock poisoned"));
+        let (pack_snap, recipes) = self.ensure_pack_cached();
         for cid in &conn_ids {
             if let Some(p) = self.players.get_mut(cid) {
                 if p.portal_cooldown > 0 {
@@ -539,31 +576,47 @@ impl RegionWorld {
         // 3b. Tick simulated non-player entities, process interactions, & handoff across region borders
         let day_time = self.command_runtime.world_time().1;
         if !self.entities.is_empty() {
+            let mut need_hit_targets = false;
+            let mut need_monster_targets = false;
+            for e in self.entities.values() {
+                match &e.kind {
+                    SimEntityKind::Mob(m) => {
+                        if m.species.id == "iron_golem" || m.hurt_by_entity_id.is_some() {
+                            need_monster_targets = true;
+                        }
+                    }
+                    _ => {
+                        need_hit_targets = true;
+                    }
+                }
+                if need_hit_targets && need_monster_targets {
+                    break;
+                }
+            }
+
             let mut hit_targets: Vec<SimHitTarget> = Vec::new();
-            let mut ai_targets: Vec<AiTargetCandidate> = Vec::new();
+            let mut ai_targets: Vec<AiTargetCandidate> = Vec::with_capacity(self.players.len());
             let mut breed_mates: Vec<AiBreedCandidate> = Vec::new();
             let mut player_positions: Vec<Vec3> = Vec::with_capacity(self.players.len());
             for p in self.players.values() {
                 player_positions.push(p.position());
                 if !p.player.living.dead {
-                    hit_targets.push(SimHitTarget {
-                        entity_id: p.entity_id(),
-                        conn_id: Some(p.conn.id()),
-                        is_player: true,
-                        aabb: p.player.living.entity.bounding_box(),
-                        pos: p.position(),
-                    });
+                    if need_hit_targets {
+                        hit_targets.push(SimHitTarget {
+                            entity_id: p.entity_id(),
+                            conn_id: Some(p.conn.id()),
+                            is_player: true,
+                            aabb: p.player.living.entity.bounding_box(),
+                            pos: p.position(),
+                        });
+                    }
                     let held = p.player.held_item();
                     let holding_bare = if held.is_empty() {
                         None
+                    } else if held.id.namespace() == lux_core::identifier::DEFAULT_NAMESPACE {
+                        Some(held.id.path().to_string())
                     } else {
-                        Some(
-                            held.id
-                                .to_string()
-                                .strip_prefix("minecraft:")
-                                .unwrap_or("")
-                                .to_string(),
-                        )
+                        Some(String::new())
                     };
                     ai_targets.push(AiTargetCandidate {
                         entity_id: p.entity_id(),
@@ -577,31 +630,49 @@ impl RegionWorld {
                     });
                 }
             }
-            for e in self.entities.values() {
-                let (w, h) = e.dimensions();
-                if w > 0.0 {
-                    hit_targets.push(SimHitTarget {
-                        entity_id: e.entity.id,
-                        conn_id: None,
-                        is_player: false,
-                        aabb: e.entity.bounding_box_with_size(w, h),
-                        pos: e.entity.pos,
-                    });
-                }
-                if let SimEntityKind::Mob(m) = &e.kind {
-                    if m.species.category == MobCategory::Monster {
-                        ai_targets.push(AiTargetCandidate {
-                            entity_id: e.entity.id,
-                            conn_id: None,
-                            pos: e.entity.pos,
-                            is_player: false,
-                            is_monster: true,
-                            game_mode: GameType::Survival,
-                            holding_bare: None,
-                            dead: m.living.dead,
-                        });
+            if need_hit_targets || need_monster_targets {
+                for e in self.entities.values() {
+                    if need_hit_targets {
+                        let (w, h) = e.dimensions();
+                        if w > 0.0 {
+                            hit_targets.push(SimHitTarget {
+                                entity_id: e.entity.id,
+                                conn_id: None,
+                                is_player: false,
+                                aabb: e.entity.bounding_box_with_size(w, h),
+                                pos: e.entity.pos,
+                            });
+                        }
                     }
-                    if m.in_love > 0 && m.age == 0 {
+                    if let SimEntityKind::Mob(m) = &e.kind {
+                        if need_monster_targets && m.species.category == MobCategory::Monster {
+                            ai_targets.push(AiTargetCandidate {
+                                entity_id: e.entity.id,
+                                conn_id: None,
+                                pos: e.entity.pos,
+                                is_player: false,
+                                is_monster: true,
+                                game_mode: GameType::Survival,
+                                holding_bare: None,
+                                dead: m.living.dead,
+                            });
+                        }
+                        if m.in_love > 0 && m.age == 0 {
+                            breed_mates.push(AiBreedCandidate {
+                                entity_id: e.entity.id,
+                                pos: e.entity.pos,
+                                species_id: m.species.id,
+                                in_love: true,
+                            });
+                        }
+                    }
+                }
+            } else {
+                for e in self.entities.values() {
+                    if let SimEntityKind::Mob(m) = &e.kind
+                        && m.in_love > 0
+                        && m.age == 0
+                    {
                         breed_mates.push(AiBreedCandidate {
                             entity_id: e.entity.id,
                             pos: e.entity.pos,
@@ -716,7 +787,6 @@ impl RegionWorld {
                     &self.entity_dir,
                 );
                 p.viewer_tracker = tracker;
-                p.conn.resume_flushing();
             }
         }
         for eff in pending_tick_effects {
@@ -728,7 +798,6 @@ impl RegionWorld {
 
         // 5. Region-local random block ticks & furnace block-entity smelting (zero global locks)
         if !owned_active_chunks.is_empty() {
-            let recipes = Arc::clone(&self.recipes.read().expect("recipes lock poisoned"));
             let active_chunk_vec: Vec<ChunkPos> = owned_active_chunks.iter().copied().collect();
             for cp in owned_active_chunks {
                 let (changed_blocks, light_updates, ticked_furnaces) = self
@@ -816,6 +885,9 @@ impl RegionWorld {
 
             self.tick_raids();
         }
+        for p in self.players.values() {
+            p.conn.resume_flushing();
+        }
     }
 
     fn tick_raids(&mut self) {
@@ -892,7 +964,7 @@ impl RegionWorld {
                         }
                     }
                 } else {
-                    self.router.send_to_region(
+                    self.router.send_if_exists(
                         coord,
                         RegionMsg::BroadcastChunkPacket {
                             chunk_pos,
@@ -918,7 +990,7 @@ impl RegionWorld {
                     }
                     _ => return,
                 };
-                self.router.send_to_region(coord, cloned);
+                self.router.send_if_exists(coord, cloned);
             }
         }
     }
@@ -968,7 +1040,7 @@ impl RegionWorld {
         if let Some(cid) = actor_conn
             && (!eff.broken_blocks.is_empty() || !eff.placed_blocks.is_empty())
         {
-            let pack_snap = Arc::clone(&self.pack.read().expect("pack lock poisoned"));
+            let pack_snap = self.ensure_pack_cached().0;
             if let Some(pl) = self.players.get_mut(&cid) {
                 for (_, old_state) in &eff.broken_blocks {
                     let bname = block_name(*old_state);
@@ -1165,23 +1237,29 @@ impl RegionWorld {
                     self.cleanup_removed_player(player);
                     return;
                 }
+                let conn_id = player.conn.id();
                 player.received_position_this_client_tick = false;
                 player
                     .conn
                     .common()
                     .set_region(self.coord.rx, self.coord.rz);
                 self.entity_dir.upsert(player.snapshot());
-                self.players.insert(player.conn.id(), *player);
+                self.players.insert(conn_id, *player);
+                while let Some(next_pkt) = self
+                    .players
+                    .get_mut(&conn_id)
+                    .and_then(|p| p.reordered_packets.remove(&p.next_play_seq))
+                {
+                    if let Some(p) = self.players.get_mut(&conn_id) {
+                        p.next_play_seq += 1;
+                    }
+                    self.execute_play_packet(conn_id, next_pkt);
+                }
             }
             RegionMsg::RemovePlayer(conn_id) => {
                 if let Some(player) = self.players.shift_remove(&conn_id) {
                     self.cleanup_removed_player(Box::new(player));
-                } else if let Some(snap) = self
-                    .entity_dir
-                    .all_players()
-                    .into_iter()
-                    .find(|s| s.conn_id == conn_id)
-                {
+                } else if let Some(snap) = self.entity_dir.find_player_by_conn(conn_id) {
                     let target = RegionCoord::from_chunk(snap.chunk, self.region_shift);
                     if target != self.coord {
                         self.router
@@ -1383,8 +1461,12 @@ impl RegionWorld {
                     }
                 }
             }
-            RegionMsg::Packet { conn_id, packet } => {
-                self.handle_packet(conn_id, packet);
+            RegionMsg::Packet {
+                conn_id,
+                seq,
+                packet,
+            } => {
+                self.handle_packet(conn_id, seq, packet);
             }
             RegionMsg::SpawnSimEntity(ent) => {
                 self.spawn_sim_entity_local(*ent);
@@ -1598,11 +1680,15 @@ impl RegionWorld {
                         if let Some(lux_nbt::Tag::Int(age)) = nbt.get("Age") {
                             m.age = *age;
                         }
-                        if let Some(lux_nbt::Tag::Float(hp)) = nbt.get("Health") {
+                        if let Some(lux_nbt::Tag::Float(hp)) = nbt.get("Health")
+                            && hp.is_finite()
+                        {
                             m.living.health = (*hp).clamp(0.0, m.living.max_health);
                         }
                     }
-                    self.entity_dir.upsert(ent.to_snapshot());
+                    let snap = Arc::new(ent.to_snapshot());
+                    self.entity_dir.upsert_arc(Arc::clone(&snap));
+                    ent.cached_snapshot = Some(snap);
                 }
                 for p in self.players.values_mut() {
                     if p.entity_id() == entity_id {
@@ -1764,31 +1850,64 @@ impl RegionWorld {
         }
     }
 
-    fn handle_packet(&mut self, conn_id: ConnId, packet: ServerboundPacket) {
+    fn handle_packet(&mut self, conn_id: ConnId, seq: u64, packet: ServerboundPacket) {
+        let ServerboundPacket::Play(pkt) = packet else {
+            return;
+        };
         let Some(player) = self.players.get_mut(&conn_id) else {
-            // Player migrated while packet was in flight: forward to current owning region.
-            if let Some(snap) = self
-                .entity_dir
-                .all_players()
-                .into_iter()
-                .find(|s| s.conn_id == conn_id)
-            {
+            // Player migrated while packet was in flight: forward to current owning region,
+            // preserving `seq` so target region executes packets in exact client FIFO order.
+            if let Some(snap) = self.entity_dir.find_player_by_conn(conn_id) {
                 let target = RegionCoord::from_chunk(snap.chunk, self.region_shift);
                 if target != self.coord {
-                    self.router
-                        .send_to_region(target, RegionMsg::Packet { conn_id, packet });
+                    self.router.send_to_region(
+                        target,
+                        RegionMsg::Packet {
+                            conn_id,
+                            seq,
+                            packet: ServerboundPacket::Play(pkt),
+                        },
+                    );
                 }
             }
             return;
         };
 
-        let ServerboundPacket::Play(pkt) = packet else {
+        if seq == 0 {
+            self.execute_play_packet(conn_id, *pkt);
+            return;
+        }
+        if seq < player.next_play_seq {
+            return;
+        }
+        if seq > player.next_play_seq {
+            player.reordered_packets.entry(seq).or_insert(*pkt);
+            return;
+        }
+
+        let mut cur = Some(*pkt);
+        while let Some(next_pkt) = cur {
+            if let Some(p) = self.players.get_mut(&conn_id) {
+                p.next_play_seq += 1;
+            } else {
+                break;
+            }
+            self.execute_play_packet(conn_id, next_pkt);
+            cur = self
+                .players
+                .get_mut(&conn_id)
+                .and_then(|p| p.reordered_packets.remove(&p.next_play_seq));
+        }
+    }
+
+    fn execute_play_packet(&mut self, conn_id: ConnId, pkt: play::Serverbound) {
+        let Some(player) = self.players.get_mut(&conn_id) else {
             return;
         };
 
         self.metrics.packets_routed.fetch_add(1, Ordering::Relaxed);
 
-        match *pkt {
+        match pkt {
             play::Serverbound::AcceptTeleportation(p) => player.handle_accept_teleportation(p),
             play::Serverbound::MovePlayerPos(p) => {
                 let fall_dmg = player.handle_move(
@@ -2781,17 +2900,18 @@ impl RegionWorld {
                     if target != self.coord
                         && let Some(moved) = self.players.shift_remove(&conn_id)
                     {
-                        moved.conn.common().set_region(target.rx, target.rz);
+                        let conn = moved.conn.clone();
                         self.metrics
                             .cross_region_handoffs
                             .fetch_add(1, Ordering::Relaxed);
                         self.router
                             .send_to_region(target, RegionMsg::HandoffPlayer(Box::new(moved)));
+                        conn.common().set_region(target.rx, target.rz);
                     }
                 }
             }
             play::Serverbound::ContainerButtonClick(p) => {
-                let pack_snap = Arc::clone(&self.pack.read().expect("pack lock poisoned"));
+                let pack_snap = self.ensure_pack_cached().0;
                 if let Some(pl) = self.players.get_mut(&conn_id) {
                     let ctx = MenuEvalContext {
                         recipes: &pack_snap.recipes,
@@ -3697,20 +3817,16 @@ impl RegionWorld {
                 if target != self.coord
                     && let Some(moved) = self.players.shift_remove(&cid)
                 {
-                    moved.conn.common().set_region(target.rx, target.rz);
+                    let conn = moved.conn.clone();
                     self.metrics
                         .cross_region_handoffs
                         .fetch_add(1, Ordering::Relaxed);
                     self.router
                         .send_to_region(target, RegionMsg::HandoffPlayer(Box::new(moved)));
+                    conn.common().set_region(target.rx, target.rz);
                 }
             }
-        } else if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == uuid && s.is_player)
-        {
+        } else if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
             let target = RegionCoord::from_chunk(snap.chunk, self.region_shift);
             if target != self.coord {
                 let msg = match damage {
@@ -3742,12 +3858,7 @@ impl RegionWorld {
     ) {
         if self.players.values().any(|p| p.uuid() == uuid) {
             self.teleport_and_damage_local(uuid, land_pos, 0.0, 0.0, Some((DamageKind::Fall, 5.0)));
-        } else if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == uuid && s.is_player)
-        {
+        } else if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
             let owner_region = RegionCoord::from_chunk(snap.chunk, self.region_shift);
             self.router.send_to_region(
                 owner_region,

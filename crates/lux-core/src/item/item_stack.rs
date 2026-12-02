@@ -30,8 +30,11 @@ impl ItemStack {
     }
 
     // port: net.minecraft.world.item.ItemStack#isEmpty h=18f38449
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.id == Identifier::vanilla("air") || self.count <= 0
+        self.count <= 0
+            || (self.id.namespace() == crate::identifier::DEFAULT_NAMESPACE
+                && self.id.path() == "air")
     }
 
     // port: net.minecraft.world.item.ItemStack#getCount h=162ee894

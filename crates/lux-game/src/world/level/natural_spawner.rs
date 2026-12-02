@@ -9,7 +9,7 @@ use lux_jcompat::random::{LegacyRandomSource, RandomSource};
 
 use crate::runtime::chunk_store::ShardedChunkStore;
 use crate::world::entity::mob::{MobCategory, MobState, lookup_mob_species};
-use crate::world::level::block_state_props::{block_name, collision_shape, is_air};
+use crate::world::level::block_state_props::{block_name, collision_boxes, is_air};
 
 pub struct NaturalSpawner {
     pub rng: LegacyRandomSource,
@@ -131,16 +131,19 @@ pub fn should_despawn(mob: &MobState, player_positions: &[Vec3]) -> bool {
 }
 
 fn find_surface_spawn(chunks: &ShardedChunkStore, wx: i32, wz: i32) -> Option<BlockPos> {
+    let cp = ChunkPos::new(wx >> 4, wz >> 4);
+    let pc = chunks.get_ready(cp)?;
+    let lx = (wx & 15) as usize;
+    let lz = (wz & 15) as usize;
     for y in (-63..=120).rev() {
-        let pos = BlockPos::new(wx, y, wz);
-        let below = chunks.get_block_state_at(pos.offset(0, -1, 0));
-        if collision_shape(below).is_empty() {
+        let below = pc.chunk.get_block_state(lx, y - 1, lz);
+        if collision_boxes(below).is_empty() {
             continue;
         }
-        let feet = chunks.get_block_state_at(pos);
-        let head = chunks.get_block_state_at(pos.offset(0, 1, 0));
+        let feet = pc.chunk.get_block_state(lx, y, lz);
+        let head = pc.chunk.get_block_state(lx, y + 1, lz);
         if is_air(feet) && is_air(head) {
-            return Some(pos);
+            return Some(BlockPos::new(wx, y, wz));
         }
     }
     None

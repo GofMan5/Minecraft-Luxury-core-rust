@@ -28,35 +28,38 @@ pub struct CubicSpline {
     pub points: Vec<SplinePoint>,
 }
 
+fn eval_spline_points(points: &[SplinePoint], x: f64) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    if x <= points[0].location {
+        let p = &points[0];
+        return p.value + p.derivative * (x - p.location);
+    }
+    let last = &points[points.len() - 1];
+    if x >= last.location {
+        return last.value + last.derivative * (x - last.location);
+    }
+    let idx = points
+        .partition_point(|p| p.location <= x)
+        .saturating_sub(1);
+    let p0 = &points[idx];
+    let p1 = &points[idx + 1];
+    let span = (p1.location - p0.location).max(1.0e-9);
+    let t = (x - p0.location) / span;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    h00 * p0.value + h10 * span * p0.derivative + h01 * p1.value + h11 * span * p1.derivative
+}
+
 impl CubicSpline {
     pub fn eval(&self, ctx: FunctionContext) -> f64 {
         let x = self.coordinate.compute(ctx);
-        if self.points.is_empty() {
-            return 0.0;
-        }
-        if x <= self.points[0].location {
-            let p = &self.points[0];
-            return p.value + p.derivative * (x - p.location);
-        }
-        let last = &self.points[self.points.len() - 1];
-        if x >= last.location {
-            return last.value + last.derivative * (x - last.location);
-        }
-        let idx = self
-            .points
-            .partition_point(|p| p.location <= x)
-            .saturating_sub(1);
-        let p0 = &self.points[idx];
-        let p1 = &self.points[idx + 1];
-        let span = (p1.location - p0.location).max(1.0e-9);
-        let t = (x - p0.location) / span;
-        let t2 = t * t;
-        let t3 = t2 * t;
-        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
-        let h10 = t3 - 2.0 * t2 + t;
-        let h01 = -2.0 * t3 + 3.0 * t2;
-        let h11 = t3 - t2;
-        h00 * p0.value + h10 * span * p0.derivative + h01 * p1.value + h11 * span * p1.derivative
+        eval_spline_points(&self.points, x)
     }
 }
 
@@ -216,6 +219,21 @@ impl DensityFunction {
 }
 
 #[derive(Debug, Clone)]
+struct OverworldFast {
+    temp_n: Arc<NormalNoise>,
+    veg_n: Arc<NormalNoise>,
+    cont_n: Arc<NormalNoise>,
+    ero_n: Arc<NormalNoise>,
+    ridge_n: Arc<NormalNoise>,
+    shift_x_n: Arc<NormalNoise>,
+    shift_z_n: Arc<NormalNoise>,
+    detail_n: Arc<NormalNoise>,
+    cave_n: Arc<NormalNoise>,
+    offset_points: Vec<SplinePoint>,
+    expected_final: Arc<DensityFunction>,
+}
+
+#[derive(Debug, Clone)]
 pub struct NoiseRouter {
     pub barrier_noise: Arc<DensityFunction>,
     pub fluid_level_floodedness_noise: Arc<DensityFunction>,
@@ -229,6 +247,7 @@ pub struct NoiseRouter {
     pub ridges: Arc<DensityFunction>,
     pub initial_density_without_jaggedness: Arc<DensityFunction>,
     pub final_density: Arc<DensityFunction>,
+    overworld_fast: Option<Arc<OverworldFast>>,
 }
 
 impl NoiseRouter {
@@ -294,13 +313,46 @@ impl NoiseRouter {
             &[1.0, 0.0, 1.0],
         ));
 
+        let offset_points = vec![
+            SplinePoint {
+                location: -1.1,
+                value: 0.044,
+                derivative: 0.0,
+            },
+            SplinePoint {
+                location: -0.455,
+                value: -0.5,
+                derivative: 0.0,
+            },
+            SplinePoint {
+                location: -0.15,
+                value: -0.12,
+                derivative: 0.6,
+            },
+            SplinePoint {
+                location: 0.0,
+                value: 0.04,
+                derivative: 0.25,
+            },
+            SplinePoint {
+                location: 0.35,
+                value: 0.14,
+                derivative: 0.2,
+            },
+            SplinePoint {
+                location: 0.85,
+                value: 0.36,
+                derivative: 0.05,
+            },
+        ];
+
         let shift_x = Arc::new(DensityFunction::Noise {
-            noise: shift_x_n,
+            noise: Arc::clone(&shift_x_n),
             xz_scale: 0.25,
             y_scale: 0.0,
         });
         let shift_z = Arc::new(DensityFunction::Noise {
-            noise: shift_z_n,
+            noise: Arc::clone(&shift_z_n),
             xz_scale: 0.25,
             y_scale: 0.0,
         });
@@ -312,7 +364,7 @@ impl NoiseRouter {
             shift_z: Arc::clone(&shift_z),
             xz_scale: 0.25,
             y_scale: 0.0,
-            noise: temp_n,
+            noise: Arc::clone(&temp_n),
         });
         let vegetation = Arc::new(DensityFunction::ShiftedNoise {
             shift_x: Arc::clone(&shift_x),
@@ -320,7 +372,7 @@ impl NoiseRouter {
             shift_z: Arc::clone(&shift_z),
             xz_scale: 0.25,
             y_scale: 0.0,
-            noise: veg_n,
+            noise: Arc::clone(&veg_n),
         });
         let continents = Arc::new(DensityFunction::ShiftedNoise {
             shift_x: Arc::clone(&shift_x),
@@ -328,7 +380,7 @@ impl NoiseRouter {
             shift_z: Arc::clone(&shift_z),
             xz_scale: 0.25,
             y_scale: 0.0,
-            noise: cont_n,
+            noise: Arc::clone(&cont_n),
         });
         let erosion = Arc::new(DensityFunction::ShiftedNoise {
             shift_x,
@@ -336,10 +388,10 @@ impl NoiseRouter {
             shift_z,
             xz_scale: 0.25,
             y_scale: 0.0,
-            noise: ero_n,
+            noise: Arc::clone(&ero_n),
         });
         let ridges = Arc::new(DensityFunction::Noise {
-            noise: ridge_n,
+            noise: Arc::clone(&ridge_n),
             xz_scale: 0.25,
             y_scale: 0.0,
         });
@@ -352,38 +404,7 @@ impl NoiseRouter {
 
         let offset_spline = Arc::new(DensityFunction::Spline(CubicSpline {
             coordinate: Arc::clone(&continents),
-            points: vec![
-                SplinePoint {
-                    location: -1.1,
-                    value: 0.044,
-                    derivative: 0.0,
-                },
-                SplinePoint {
-                    location: -0.455,
-                    value: -0.5,
-                    derivative: 0.0,
-                },
-                SplinePoint {
-                    location: -0.15,
-                    value: -0.12,
-                    derivative: 0.6,
-                },
-                SplinePoint {
-                    location: 0.0,
-                    value: 0.04,
-                    derivative: 0.25,
-                },
-                SplinePoint {
-                    location: 0.35,
-                    value: 0.14,
-                    derivative: 0.2,
-                },
-                SplinePoint {
-                    location: 0.85,
-                    value: 0.36,
-                    derivative: 0.05,
-                },
-            ],
+            points: offset_points.clone(),
         }));
 
         let ridge_lift = Arc::new(DensityFunction::Mul(
@@ -396,7 +417,7 @@ impl NoiseRouter {
         ));
         let jagged = Arc::new(DensityFunction::Mul(
             Arc::new(DensityFunction::Noise {
-                noise: detail_n,
+                noise: Arc::clone(&detail_n),
                 xz_scale: 1.0,
                 y_scale: 0.5,
             }),
@@ -407,7 +428,7 @@ impl NoiseRouter {
         // Carve underground cheese caves softly below y=56
         let cave_term = Arc::new(DensityFunction::Add(
             Arc::new(DensityFunction::Square(Arc::new(DensityFunction::Noise {
-                noise: cave_n,
+                noise: Arc::clone(&cave_n),
                 xz_scale: 1.0,
                 y_scale: 1.5,
             }))),
@@ -432,6 +453,20 @@ impl NoiseRouter {
             when_out_of_range: Arc::clone(&initial_density),
         });
 
+        let overworld_fast = Some(Arc::new(OverworldFast {
+            temp_n,
+            veg_n,
+            cont_n,
+            ero_n,
+            ridge_n,
+            shift_x_n,
+            shift_z_n,
+            detail_n,
+            cave_n,
+            offset_points,
+            expected_final: Arc::clone(&final_density),
+        }));
+
         Self {
             barrier_noise: Arc::clone(&zero),
             fluid_level_floodedness_noise: Arc::new(DensityFunction::Noise {
@@ -449,6 +484,7 @@ impl NoiseRouter {
             ridges,
             initial_density_without_jaggedness: initial_density,
             final_density,
+            overworld_fast,
         }
     }
 
@@ -517,6 +553,7 @@ impl NoiseRouter {
             ridges: zero,
             initial_density_without_jaggedness: Arc::clone(&final_density),
             final_density,
+            overworld_fast: None,
         }
     }
 
@@ -536,6 +573,94 @@ impl NoiseRouter {
             ridges: zero,
             initial_density_without_jaggedness: Arc::clone(&final_density),
             final_density,
+            overworld_fast: None,
         }
+    }
+
+    /// Computes both the `nx * nz * ny` corner density grid and the 16 (`4x4`) biome climate points
+    /// for an unmodified Overworld `NoiseRouter`, evaluating pure-2D `NormalNoise` terms once per
+    /// `(cx, cz)` column instead of 49+ times across Y and biome sampling.
+    pub(crate) fn try_sample_overworld_columns(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        settings: &crate::noise_chunk::NoiseSettings,
+        grid: &mut [f64],
+    ) -> Option<[crate::biome::ClimatePoint; 16]> {
+        let fast = self.overworld_fast.as_ref()?;
+        let cw = settings.cell_width;
+        let ch = settings.cell_height;
+        let nx = 16 / cw + 1;
+        let nz = 16 / cw + 1;
+        let ny = (settings.height as usize) / ch + 1;
+        if !Arc::ptr_eq(&self.final_density, &fast.expected_final) || cw != 4 || nx < 4 || nz < 4 {
+            return None;
+        }
+        let min_y = settings.min_y;
+        let climate_depth = mth::clamped_map(64.0, -64.0, 320.0, 1.5, -1.5);
+        let mut climates = [crate::biome::ClimatePoint {
+            temperature: 0.0,
+            humidity: 0.0,
+            continentalness: 0.0,
+            erosion: 0.0,
+            depth: climate_depth,
+            weirdness: 0.0,
+        }; 16];
+
+        for cx in 0..nx {
+            let wx = chunk_x * 16 + (cx * cw) as i32;
+            let qx = f64::from(wx) * 0.25;
+            for cz in 0..nz {
+                let wz = chunk_z * 16 + (cz * cw) as i32;
+                let qz = f64::from(wz) * 0.25;
+
+                // Evaluate 2D terrain & shift terms once per column (bit-exact with y_scale == 0.0).
+                let sx = fast.shift_x_n.get_value(qx, 0.0, qz);
+                let sz = fast.shift_z_n.get_value(qx, 0.0, qz);
+                let sx_coord = qx + sx;
+                let sz_coord = qz + sz;
+                let cont = fast.cont_n.get_value(sx_coord, 0.0, sz_coord);
+                let offset = eval_spline_points(&fast.offset_points, cont);
+                let ridge = fast.ridge_n.get_value(qx, 0.0, qz);
+                let col_term = offset + (ridge.abs() * 0.18);
+
+                if cx < 4 && cz < 4 {
+                    let temp = fast.temp_n.get_value(sx_coord, 0.0, sz_coord);
+                    let veg = fast.veg_n.get_value(sx_coord, 0.0, sz_coord);
+                    let ero = fast.ero_n.get_value(sx_coord, 0.0, sz_coord);
+                    climates[cx * 4 + cz] = crate::biome::ClimatePoint {
+                        temperature: temp,
+                        humidity: veg,
+                        continentalness: cont,
+                        erosion: ero,
+                        depth: climate_depth,
+                        weirdness: ridge,
+                    };
+                }
+
+                let col_off = (cx * nz + cz) * ny;
+                let wxf = f64::from(wx);
+                let wzf = f64::from(wz);
+                for cy in 0..ny {
+                    let wy = min_y + (cy * ch) as i32;
+                    let wyf = f64::from(wy);
+                    let depth = mth::clamped_map(wyf, -64.0, 320.0, 1.5, -1.5);
+                    let base_height = depth + col_term;
+                    let jagged = fast.detail_n.get_value(wxf, wyf * 0.5, wzf) * 0.18;
+                    let initial_density = base_height + jagged;
+                    let rc_in = mth::clamped_map(wyf, -64.0, 60.0, 0.0, 1.0);
+                    let d = if (0.05..0.95).contains(&rc_in) {
+                        let c_n = fast.cave_n.get_value(wxf, wyf * 1.5, wzf);
+                        let cave_val = ((c_n * c_n) + -0.08) * 2.0;
+                        initial_density.min(cave_val)
+                    } else {
+                        initial_density
+                    };
+                    grid[col_off + cy] = d;
+                }
+            }
+        }
+
+        Some(climates)
     }
 }

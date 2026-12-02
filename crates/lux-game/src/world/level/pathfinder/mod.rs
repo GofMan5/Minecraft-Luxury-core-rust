@@ -347,7 +347,7 @@ impl PathFinder {
                 cur = nodes[i].3;
             }
             rev.reverse();
-            if rev.len() <= 1 && rev.first().copied() != Some(target) {
+            if rev.is_empty() {
                 return None;
             }
             let end_pos = *rev.last()?;

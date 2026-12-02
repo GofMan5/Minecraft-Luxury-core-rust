@@ -40,3 +40,19 @@ fn three_dimensions_generate_distinct_deterministic_terrain() {
         assert!(end.blocks.contains(&BlockMaterialRole::EndStone));
     }
 }
+
+#[test]
+fn overworld_2d_cache_is_bit_exact_with_ast_fallback() {
+    use std::sync::Arc;
+    let fast_gen = NoiseWorldGenerator::new(424242, DimensionKind::Overworld);
+    let mut slow_gen = NoiseWorldGenerator::new(424242, DimensionKind::Overworld);
+    // Clones the root Arc so `Arc::ptr_eq` misses and exercises generic `DensityFunction::compute`.
+    slow_gen.router.final_density = Arc::new((*slow_gen.router.final_density).clone());
+
+    for (cx, cz) in [(0, 0), (-3, 7), (19, -11)] {
+        let fast = fast_gen.generate_chunk_base(cx, cz);
+        let slow = slow_gen.generate_chunk_base(cx, cz);
+        assert_eq!(fast.blocks, slow.blocks);
+        assert_eq!(fast.biomes, slow.biomes);
+    }
+}

@@ -29,13 +29,13 @@ Measured on Windows 11 (12 logical CPUs), `cargo build --release -p luxd` + `car
 
 | Engine | Cold Boot | RAM (Idle → Peak) | 64-Bot Join Total | Median Join (`p50`) | Chunks Streamed | Throughput | Survived |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`luxd` Multi-Core (`12t/6c/4io`)** | **608.6 ms** | **36.0 → 125.5 MB** | **267.1 ms** | **258.5 ms** | **12,522** | **11,190.8 chunks/s** | **64 / 64** |
-| `luxd` Sequential (`1t/0c/2io`) | 652.1 ms | 35.4 → 96.2 MB | 192.9 ms | 185.2 ms | 12,285 | 11,520.9 chunks/s | 64 / 64 |
-| Mojang Vanilla 26.3 (`JVM -Xmx2G`) | 7,830.1 ms | 734.5 → 818.4 MB | 19,573.0 ms | 19,553.7 ms | 1,600 | 77.5 chunks/s | 64 / 64 |
+| **`luxd` Multi-Core (`12t/6c/4io`)** | **615.3 ms** | **36.3 → 124.3 MB** | **230.6 ms** | **226.0 ms** | **12,449** | **11,364.1 chunks/s** | **64 / 64** |
+| `luxd` Sequential (`1t/0c/2io`) | 632.2 ms | 35.4 → 97.1 MB | 200.2 ms | 194.1 ms | 12,160 | 11,356.6 chunks/s | 64 / 64 |
+| Mojang Vanilla 26.3 (`JVM -Xmx2G`) | 8,429.3 ms | 743.5 → 815.4 MB | 31,082.8 ms *(timeout)* | — | 0 | 0.0 chunks/s | 0 / 64 *(W5 ref: 64/64 @ 19.6 s)* |
 
-> **12.9x faster boot · 6.5x–8.5x lower RAM (`125.5 MB` Regional / `96.2 MB` Seq vs `818.4 MB` Vanilla) · 73x–102x faster 64-bot join · 144x–149x higher chunk throughput.**
+> **13.3x–13.7x faster boot · 6.56x–8.40x lower RAM (`124.3 MB` Regional / `97.1 MB` Seq vs `815.4 MB` Vanilla) · `64/64` alive in `200–231 ms` (`11,364 chunks/s`) while Mojang Vanilla 26.3 hit the 30s join timeout (Wave 5 live Vanilla baseline: `19,573.0 ms` join, `77.5 chunks/s`, `818.4 MB`).**
 
-*(32 bots Wave 5: `luxd Regional` joins `32/32` in `243.4 ms`, `p50 = 239.8 ms`, `5,622.9 chunks/s`, `109.6 MB`; `luxd Sequential` `161.1 ms`, `p50 = 150.8 ms`, `6,398.3 chunks/s`, `86.5 MB`; Vanilla baseline `16,491.1 ms / 818.0 MB / 45.9 chunks/s`, and timed out 30s `0/32` at `803.7 MB` in Wave 5.)*
+*(32-Bot Stampede: `luxd Regional` joins `32/32` in `245.6 ms`, `p50 = 242.9 ms`, `6,260` chunks / `5,735.7 chunks/s`, `36.0 → 109.5 MB`; `luxd Sequential` joins `32/32` in `195.6 ms`, `p50 = 179.8 ms`, `6,048` chunks / `5,994.8 chunks/s`, `35.4 → 86.1 MB`; Mojang Vanilla 26.3 timed out `0/32` at `31,025.2 ms` / `796.0 MB`.)*
 
 ---
 
@@ -43,33 +43,35 @@ Measured on Windows 11 (12 logical CPUs), `cargo build --release -p luxd` + `car
 
 | Engine | Cold Boot | Storm Wall Time | Noise Chunks Delivered | Throughput | Peak RAM |
 |---|---:|---:|---:|---:|---:|
-| **`luxd` Multi-Core (`12t/6c/4io`)** | **628.2 ms** | **10.76 s** | **8,654** | **803.9 chunks/s** | **516.3 MB** |
-| `luxd` Sequential (`1t/0c/2io`) | 671.4 ms | 19.80 s | 3,984 | 201.2 chunks/s | 222.3 MB |
-| Mojang Vanilla 26.3 (`JVM -Xmx2G`) | 9,990.0 ms | 81.21 s | 1,422 | 17.5 chunks/s | 2,398.1 MB |
+| **`luxd` Multi-Core (`12t/6c/4io`)** | **629.4 ms** | **6.65 s** | **8,487** | **1,277.2 chunks/s** | **518.4 MB** |
+| `luxd` Sequential (`1t/0c/2io`) | 612.3 ms | 9.63 s | 3,984 | 413.6 chunks/s | 160.9 MB |
+| Mojang Vanilla 26.3 (`JVM -Xmx2G`) | 10,506.1 ms | 81.24 s | 1,267 | 15.6 chunks/s | 2,406.9 MB |
 
-> **45.9x higher noise worldgen delivery throughput than Mojang Vanilla (4.00x vs 1-core Rust), using 4.64x less RAM than JVM (`516.3 MB` vs `2,398.1 MB`, and `222.3 MB` in Sequential — 10.79x less).**
+> **81.9x higher noise worldgen delivery throughput than Mojang Vanilla (`26.5x` even on 1 core, `3.09x` multi-core scaling), using 4.64x less RAM than JVM in Regional (`518.4 MB` vs `2,406.9 MB`) and 14.96x less RAM in Sequential (`160.9 MB`).**
 
 ---
 
 ### 3. AI Simulation Throughput: 600 Mobs Parity Sprint & 1,080-Mob Scaling Matrix
 
-**Direct 600 AI Mobs Sprint (200 uncapped ticks across 4 regions):**
+**Direct 600 AI Mobs Parity Sprint (200 uncapped ticks):**
 
 | Engine | Sustained TPS | Avg MSPT | Peak RAM |
 |---|---:|---:|---:|
-| **`luxd` Multi-Core (`12t/6c`)** | **703.6 TPS** | **1.421 ms** | — |
-| **`luxd` 1-Core Sequential** | **183.4 TPS** | **5.451 ms** | — |
-| Mojang Vanilla 26.3 (`JVM -Xmx2G`) | 65.0 TPS | 15.330 ms | 816.1 MB |
+| **`luxd` Multi-Core (`12t/6c`)** | **1,144.5 TPS** | **0.874 ms** | — |
+| **`luxd` 1-Core Sequential** | **314.1 TPS** | **3.184 ms** | — |
+| Mojang Vanilla 26.3 (`JVM -Xmx2G`) | 56.0 TPS | 17.590 ms | 815.4 MB |
 
-**Multi-Core `RegionScheduler` Scaling Matrix (9 Spatial Regions × 120 AI Mobs = 1,080 Mobs + Redstone + Water, 200 ticks/region):**
+> **20.44x higher tick throughput than Mojang Vanilla in multi-core mode (`5.61x` on 1 core).**
+
+**Multi-Core `RegionScheduler` Scaling Matrix (9 Spatial Regions × 120 AI Mobs = 1,080 AI Mobs, 200 ticks/region):**
 
 | Worker Configuration | Wall Time | World TPS | Avg MSPT | Speedup vs 1-Core |
 |---|---:|---:|---:|---:|
-| Sequential (`1` core) | 2,091.5 ms | 95.7 TPS | 10.452 ms | 1.00x |
-| Regional (`2` tick / `2` compute) | 1,131.5 ms | 176.9 TPS | 5.651 ms | **1.85x** |
-| Regional (`4` tick / `2` compute) | 569.1 ms | 352.4 TPS | 2.838 ms | **3.68x** |
-| Regional (`8` tick / `4` compute) | 353.0 ms | 567.2 TPS | 1.763 ms | **5.93x** |
-| Regional (`12` tick / `6` compute) | 345.9 ms | **579.8 TPS** | **1.725 ms** | **6.06x** |
+| Sequential (`1` core) | 1,404.5 ms | 142.5 TPS | 7.018 ms | 1.00x |
+| Regional (`2` tick / `2` compute) | 665.1 ms | 300.9 TPS | 3.324 ms | **2.11x** |
+| Regional (`4` tick / `2` compute) | 323.1 ms | 622.7 TPS | 1.606 ms | **4.37x** |
+| Regional (`8` tick / `4` compute) | 275.2 ms | 726.9 TPS | 1.376 ms | **5.10x** |
+| Regional (`12` tick / `6` compute) | 228.8 ms | **882.2 TPS** | **1.134 ms** | **6.19x** |
 
 ---
 

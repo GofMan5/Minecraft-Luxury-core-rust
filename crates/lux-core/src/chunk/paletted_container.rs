@@ -242,10 +242,10 @@ impl<T: Copy + Eq + Debug> PalettedContainer<T> {
     // port: net.minecraft.world.level.chunk.PalettedContainer#onResize h=5fa799a4
     fn on_resize(&mut self, bits: i32, value: T) -> i32 {
         let configuration = self.strategy.configuration_for_bit_count(bits);
-        let old = self.data.clone();
-        if configuration != old.configuration {
-            self.data = Self::fresh_data(&self.strategy, configuration);
-        }
+        let old = std::mem::replace(
+            &mut self.data,
+            Self::fresh_data(&self.strategy, configuration),
+        );
         self.data.copy_from(&old, self.strategy.global_map());
         no_resize(
             self.data.palette.id_for(value, self.strategy.global_map()),

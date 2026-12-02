@@ -147,10 +147,12 @@ impl ConnHandle {
             .out_tx
             .send(OutMsg::Close(Box::new(Component::literal("closed"))));
         self.common.closed.store(true, Ordering::Release);
+        let _ = self.inbound_tx.send(None);
     }
 
     pub fn send_legacy_and_close(&self, bytes: Vec<u8>) {
         self.common.closed.store(true, Ordering::Release);
+        let _ = self.inbound_tx.send(None);
         let _ = self.out_tx.send(OutMsg::RawBytes(bytes));
         let _ = self.out_tx.send(OutMsg::Flush);
         let _ = self
@@ -160,6 +162,7 @@ impl ConnHandle {
 
     pub fn close_silent(&self) {
         self.common.closed.store(true, Ordering::Release);
+        let _ = self.inbound_tx.send(None);
         let _ = self
             .out_tx
             .send(OutMsg::Close(Box::new(Component::literal("closed"))));
@@ -214,6 +217,7 @@ impl ConnHandle {
             return;
         }
         self.common.closed.store(true, Ordering::Release);
+        let _ = self.inbound_tx.send(None);
         let proto = proto_from_u8(self.outbound_protocol.load(Ordering::Acquire));
         let pkt = match proto {
             ConnectionProtocol::Login => PreparedFrame::new(&login::LoginDisconnect {
@@ -347,9 +351,10 @@ async fn writer_loop(
                     approx_len,
                     flush,
                 } => {
-                    conn.pending_bytes.fetch_sub(
-                        approx_len.min(conn.pending_bytes.load(Ordering::Relaxed)),
+                    let _ = conn.pending_bytes.try_update(
                         Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |cur| Some(cur.saturating_sub(approx_len)),
                     );
                     if let Err(e) = writer.write_prepared(&frame, &mut buf) {
                         tracing::debug!(
@@ -452,10 +457,13 @@ async fn reader_loop(
             break;
         }
 
-        // Wait if terminal packet cleared the inbound protocol until the listener installs the next one.
+        // Wait if terminal packet cleared the inbound protocol until the listener installs the next one
+        // or the connection closes.
         loop {
-            let cur = *inbound_rx.borrow();
-            if cur.is_some() {
+            if !conn.is_connected() {
+                break 'outer;
+            }
+            if inbound_rx.borrow().is_some() {
                 break;
             }
             if inbound_rx.changed().await.is_err() {
@@ -582,7 +590,9 @@ async fn reader_loop(
                     if pkt.is_terminal() {
                         let _ = conn.inbound_tx.send(None);
                     }
-                    // In Regional mode, route Play packets straight to the owning RegionInbox!
+                    // Assign a strict per-connection Play sequence so cross-region packet
+                    // forwarding can never overtake directly routed packets out of order.
+                    let seq = conn.common().next_play_seq();
                     if params.threading_mode == ThreadingMode::Regional
                         && let Some((rx, rz)) = conn.common().region()
                     {
@@ -590,6 +600,7 @@ async fn reader_loop(
                             RegionCoord { rx, rz },
                             RegionMsg::Packet {
                                 conn_id: conn.id(),
+                                seq,
                                 packet: ServerboundPacket::Play(Box::new(pkt)),
                             },
                         );
@@ -597,7 +608,10 @@ async fn reader_loop(
                     }
                     params.processor.push(
                         conn.id(),
-                        Inbound::Packet(ServerboundPacket::Play(Box::new(pkt))),
+                        Inbound::PlayPacket {
+                            seq,
+                            packet: Box::new(pkt),
+                        },
                     );
                 }
             }
@@ -608,10 +622,14 @@ async fn reader_loop(
         let n = match read_res {
             Ok(Ok(0)) => {
                 // EOF
+                conn.close_silent();
                 break;
             }
             Ok(Ok(n)) => n,
-            Ok(Err(_)) => break,
+            Ok(Err(_)) => {
+                conn.close_silent();
+                break;
+            }
             Err(_) => {
                 // 30s timeout closes directly without disconnect packet (`01` §9.4)
                 conn.close_silent();

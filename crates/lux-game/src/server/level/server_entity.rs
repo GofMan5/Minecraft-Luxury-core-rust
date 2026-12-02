@@ -35,6 +35,7 @@ pub struct ServerEntity {
     pub teleport_delay: i32,
     pub last_shared_flags: i8,
     pub last_pose: i32,
+    pub last_health: f32,
     pub last_skin_parts: u8,
     pub last_main_hand: i32,
     pub last_sim_data: Vec<EntityDataEntry>,
@@ -54,6 +55,7 @@ impl ServerEntity {
             teleport_delay: 0,
             last_shared_flags: snap.shared_flags,
             last_pose: snap.pose,
+            last_health: snap.health,
             last_skin_parts: snap.skin_parts,
             last_main_hand: snap.main_hand as i32,
             last_sim_data: snap.sim_data.clone(),
@@ -195,6 +197,14 @@ impl ServerEntity {
                     index: ed::DATA_POSE.id,
                     serializer: ed::DATA_POSE.serializer,
                     value: EntityDataValue::VarInt(target.pose),
+                });
+            }
+            if (target.health - self.last_health).abs() > 1.0e-5 {
+                self.last_health = target.health;
+                dirty_data.push(EntityDataEntry {
+                    index: ld::DATA_HEALTH_ID.id,
+                    serializer: ld::DATA_HEALTH_ID.serializer,
+                    value: EntityDataValue::Float(target.health),
                 });
             }
             if target.main_hand as i32 != self.last_main_hand {

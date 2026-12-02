@@ -41,6 +41,14 @@ pub struct LivingEntity {
 
 impl LivingEntity {
     pub fn new(id: i32, uuid: Uuid, pos: Vec3) -> Self {
+        Self::with_attributes(id, uuid, pos, AttributeMap::new_player_defaults())
+    }
+
+    pub fn new_mob(id: i32, uuid: Uuid, pos: Vec3) -> Self {
+        Self::with_attributes(id, uuid, pos, AttributeMap::empty_mob())
+    }
+
+    fn with_attributes(id: i32, uuid: Uuid, pos: Vec3, attributes: AttributeMap) -> Self {
         Self {
             entity: Entity::new(id, uuid, pos),
             y_head_rot: 0.0,
@@ -54,7 +62,7 @@ impl LivingEntity {
             last_hurt: 0.0,
             dead: false,
             effects: Vec::new(),
-            attributes: AttributeMap::new_player_defaults(),
+            attributes,
             absorption: 0.0,
         }
     }

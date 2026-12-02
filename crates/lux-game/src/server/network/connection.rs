@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -59,9 +59,10 @@ pub struct CommonShared {
     pub keep_alive_time: AtomicI64,
     pub latency: AtomicI32,
     pub closed: AtomicBool,
-    pub in_play: AtomicBool,
-    pub region_rx: AtomicI32,
-    pub region_rz: AtomicI32,
+    /// Single packed `(in_play << 63) | ((rx as u32) << 32) | (rz as u32)` to avoid torn reads
+    /// across concurrent diagonal region handoffs.
+    region_packed: AtomicU64,
+    play_seq: AtomicU64,
 }
 
 impl CommonShared {
@@ -72,35 +73,48 @@ impl CommonShared {
             keep_alive_time: AtomicI64::new(now_millis),
             latency: AtomicI32::new(latency),
             closed: AtomicBool::new(false),
-            in_play: AtomicBool::new(false),
-            region_rx: AtomicI32::new(0),
-            region_rz: AtomicI32::new(0),
+            region_packed: AtomicU64::new(0),
+            play_seq: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn next_play_seq(&self) -> u64 {
+        self.play_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[inline]
+    pub fn current_play_seq(&self) -> u64 {
+        self.play_seq.load(Ordering::Acquire)
     }
 
     pub fn latency(&self) -> i32 {
         self.latency.load(Ordering::Relaxed)
     }
 
+    #[inline]
     pub fn set_region(&self, rx: i32, rz: i32) {
-        self.region_rx.store(rx, Ordering::Release);
-        self.region_rz.store(rz, Ordering::Release);
-        self.in_play.store(true, Ordering::Release);
+        let hi = u64::from((rx as u32) & 0x7FFF_FFFF) << 32;
+        let lo = u64::from(rz as u32);
+        let packed = (1u64 << 63) | hi | lo;
+        self.region_packed.store(packed, Ordering::Release);
     }
 
+    #[inline]
     pub fn region(&self) -> Option<(i32, i32)> {
-        if self.in_play.load(Ordering::Acquire) {
-            Some((
-                self.region_rx.load(Ordering::Acquire),
-                self.region_rz.load(Ordering::Acquire),
-            ))
+        let packed = self.region_packed.load(Ordering::Acquire);
+        if (packed >> 63) != 0 {
+            let rx = (((packed << 1) as i64) >> 33) as i32;
+            let rz = (packed as u32) as i32;
+            Some((rx, rz))
         } else {
             None
         }
     }
 
+    #[inline]
     pub fn clear_region(&self) {
-        self.in_play.store(false, Ordering::Release);
+        self.region_packed.store(0, Ordering::Release);
     }
 }
 

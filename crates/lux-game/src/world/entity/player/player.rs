@@ -123,13 +123,8 @@ impl Player {
     pub fn tick_player(&mut self) -> (Vec<i32>, bool, bool) {
         self.living.recompute_attributes(&self.inventory);
         self.absorption = self.living.absorption;
-        while self.exhaustion >= 4.0 {
-            self.exhaustion -= 4.0;
-            if self.saturation > 0.0 {
-                self.saturation = (self.saturation - 1.0).max(0.0);
-            } else if self.food_level > 0 {
-                self.food_level -= 1;
-            }
+        if !self.exhaustion.is_finite() {
+            self.exhaustion = 0.0;
         }
         self.living.tick_living()
     }
@@ -137,6 +132,9 @@ impl Player {
     /// Vanilla `FoodData#tick` hunger regeneration & starvation (`(sync_health, apply_starve_damage)`).
     pub fn tick_food(&mut self, natural_regen: bool, difficulty_id: u8) -> (bool, bool) {
         let mut sync = false;
+        if !self.exhaustion.is_finite() {
+            self.exhaustion = 0.0;
+        }
         while self.exhaustion >= 4.0 {
             self.exhaustion -= 4.0;
             if self.saturation > 0.0 {
@@ -197,12 +195,14 @@ impl Player {
             return;
         }
         self.total_experience = self.total_experience.saturating_add(amount);
-        self.experience_progress += amount as f32 / self.xp_needed_for_next_level() as f32;
-        while self.experience_progress >= 1.0 {
-            self.experience_progress =
-                (self.experience_progress - 1.0) * self.xp_needed_for_next_level() as f32;
+        let needed = self.xp_needed_for_next_level().max(1);
+        self.experience_progress += amount as f32 / needed as f32;
+        while self.experience_progress >= 1.0 && self.experience_progress.is_finite() {
+            let cur_needed = self.xp_needed_for_next_level().max(1);
+            self.experience_progress = (self.experience_progress - 1.0) * cur_needed as f32;
             self.experience_level += 1;
-            self.experience_progress /= self.xp_needed_for_next_level() as f32;
+            let next_needed = self.xp_needed_for_next_level().max(1);
+            self.experience_progress /= next_needed as f32;
         }
     }
 

@@ -109,25 +109,17 @@ impl Default for AttributeMap {
 }
 
 impl AttributeMap {
+    /// Lightweight empty map for mobs (falls back to static default base values on `get_value`,
+    /// avoiding 15+ heap allocations per spawned mob).
+    pub fn empty_mob() -> Self {
+        Self {
+            instances: IndexMap::new(),
+        }
+    }
+
     pub fn new_player_defaults() -> Self {
         let mut instances = IndexMap::new();
-        for (name, base) in [
-            ("minecraft:max_health", 20.0),
-            ("minecraft:movement_speed", 0.1),
-            ("minecraft:attack_damage", 1.0),
-            ("minecraft:attack_speed", 4.0),
-            ("minecraft:armor", 0.0),
-            ("minecraft:armor_toughness", 0.0),
-            ("minecraft:gravity", 0.08),
-            ("minecraft:step_height", 0.6),
-            ("minecraft:safe_fall_distance", 3.0),
-            ("minecraft:fall_damage_multiplier", 1.0),
-            ("minecraft:knockback_resistance", 0.0),
-            ("minecraft:explosion_knockback_resistance", 0.0),
-            ("minecraft:block_interaction_range", 4.5),
-            ("minecraft:entity_interaction_range", 3.0),
-            ("minecraft:scale", 1.0),
-        ] {
+        for (name, base) in PLAYER_DEFAULT_ATTRIBUTES {
             instances.insert(name.to_string(), AttributeInstance::new(name, base));
         }
         Self { instances }
@@ -142,19 +134,39 @@ impl AttributeMap {
     }
 
     pub fn get(&self, raw: &str) -> Option<&AttributeInstance> {
-        let key = Self::normalize_attr(raw);
-        self.instances.get(&key)
+        if raw.contains(':') {
+            self.instances.get(raw)
+        } else {
+            let key = format!("minecraft:{raw}");
+            self.instances.get(&key)
+        }
     }
 
     pub fn get_or_insert(&mut self, raw: &str) -> &mut AttributeInstance {
-        let key = Self::normalize_attr(raw);
-        self.instances
-            .entry(key.clone())
-            .or_insert_with(|| AttributeInstance::new(&key, 0.0))
+        if raw.contains(':') {
+            if !self.instances.contains_key(raw) {
+                let default_base = default_attr_base(raw);
+                self.instances
+                    .insert(raw.to_string(), AttributeInstance::new(raw, default_base));
+            }
+            self.instances.get_mut(raw).expect("inserted attribute")
+        } else {
+            let key = format!("minecraft:{raw}");
+            if !self.instances.contains_key(&key) {
+                let default_base = default_attr_base(&key);
+                self.instances
+                    .insert(key.clone(), AttributeInstance::new(&key, default_base));
+            }
+            self.instances.get_mut(&key).expect("inserted attribute")
+        }
     }
 
     pub fn get_value(&self, raw: &str) -> f64 {
-        self.get(raw).map_or(0.0, AttributeInstance::value)
+        if let Some(inst) = self.get(raw) {
+            inst.value()
+        } else {
+            default_attr_base(raw)
+        }
     }
 
     pub fn set_base(&mut self, raw: &str, base: f64) {
@@ -166,101 +178,131 @@ impl AttributeMap {
     }
 
     /// Synchronizes transient modifiers from active `effects` and equipped `inv`, returning `true`
-    /// if any attribute value changed.
+    /// only if any attribute instance actually changed or became dirty.
     pub fn sync_equipment_and_effects(
         &mut self,
         effects: &[MobEffectInstance],
         inv: &PlayerInventory,
     ) -> bool {
-        for inst in self.instances.values_mut() {
-            inst.remove_by_prefix("minecraft:lux_");
-        }
+        let mut desired: [Option<(&'static str, &'static str, f64, AttributeOperation)>; 9] =
+            [None; 9];
+        let mut desired_len = 0usize;
+        let mut push_mod = |attr: &'static str,
+                            mod_id: &'static str,
+                            amount: f64,
+                            operation: AttributeOperation| {
+            if desired_len < desired.len() {
+                desired[desired_len] = Some((attr, mod_id, amount, operation));
+                desired_len += 1;
+            }
+        };
 
         // Armor defense + toughness
         let total_armor: i32 = inv.armor.iter().map(armor_defense).sum();
         if total_armor > 0 {
-            self.get_or_insert("minecraft:armor")
-                .add_or_replace_modifier(AttributeModifier {
-                    id: Identifier::vanilla("lux_armor_equip"),
-                    amount: f64::from(total_armor),
-                    operation: AttributeOperation::AddValue,
-                });
+            push_mod(
+                "minecraft:armor",
+                "minecraft:lux_armor_equip",
+                f64::from(total_armor),
+                AttributeOperation::AddValue,
+            );
         }
         let toughness = armor_toughness_total(&inv.armor);
         if toughness > 0.0 {
-            self.get_or_insert("minecraft:armor_toughness")
-                .add_or_replace_modifier(AttributeModifier {
-                    id: Identifier::vanilla("lux_toughness_equip"),
-                    amount: f64::from(toughness),
-                    operation: AttributeOperation::AddValue,
-                });
+            push_mod(
+                "minecraft:armor_toughness",
+                "minecraft:lux_toughness_equip",
+                f64::from(toughness),
+                AttributeOperation::AddValue,
+            );
         }
 
         // Weapon bonus (`attack_damage` base is 1.0)
         let dmg = f64::from(attack_damage(inv.get_selected()));
         if dmg > 1.0 {
-            self.get_or_insert("minecraft:attack_damage")
-                .add_or_replace_modifier(AttributeModifier {
-                    id: Identifier::vanilla("lux_weapon_damage"),
-                    amount: dmg - 1.0,
-                    operation: AttributeOperation::AddValue,
-                });
+            push_mod(
+                "minecraft:attack_damage",
+                "minecraft:lux_weapon_damage",
+                dmg - 1.0,
+                AttributeOperation::AddValue,
+            );
         }
 
         // Active MobEffect modifiers
         for eff in effects {
             let level = f64::from(eff.amplifier + 1);
             match eff.bare_name() {
-                "speed" => {
-                    self.get_or_insert("minecraft:movement_speed")
-                        .add_or_replace_modifier(AttributeModifier {
-                            id: Identifier::vanilla("lux_effect_speed"),
-                            amount: 0.20 * level,
-                            operation: AttributeOperation::AddMultipliedTotal,
-                        });
-                }
-                "slowness" => {
-                    self.get_or_insert("minecraft:movement_speed")
-                        .add_or_replace_modifier(AttributeModifier {
-                            id: Identifier::vanilla("lux_effect_slowness"),
-                            amount: -0.15 * level,
-                            operation: AttributeOperation::AddMultipliedTotal,
-                        });
-                }
-                "strength" => {
-                    self.get_or_insert("minecraft:attack_damage")
-                        .add_or_replace_modifier(AttributeModifier {
-                            id: Identifier::vanilla("lux_effect_strength"),
-                            amount: 3.0 * level,
-                            operation: AttributeOperation::AddValue,
-                        });
-                }
-                "weakness" => {
-                    self.get_or_insert("minecraft:attack_damage")
-                        .add_or_replace_modifier(AttributeModifier {
-                            id: Identifier::vanilla("lux_effect_weakness"),
-                            amount: -4.0 * level,
-                            operation: AttributeOperation::AddValue,
-                        });
-                }
-                "health_boost" => {
-                    self.get_or_insert("minecraft:max_health")
-                        .add_or_replace_modifier(AttributeModifier {
-                            id: Identifier::vanilla("lux_effect_health_boost"),
-                            amount: 4.0 * level,
-                            operation: AttributeOperation::AddValue,
-                        });
-                }
-                "slow_falling" => {
-                    self.get_or_insert("minecraft:gravity")
-                        .add_or_replace_modifier(AttributeModifier {
-                            id: Identifier::vanilla("lux_effect_slow_falling"),
-                            amount: -0.07,
-                            operation: AttributeOperation::AddValue,
-                        });
-                }
+                "speed" => push_mod(
+                    "minecraft:movement_speed",
+                    "minecraft:lux_effect_speed",
+                    0.20 * level,
+                    AttributeOperation::AddMultipliedTotal,
+                ),
+                "slowness" => push_mod(
+                    "minecraft:movement_speed",
+                    "minecraft:lux_effect_slowness",
+                    -0.15 * level,
+                    AttributeOperation::AddMultipliedTotal,
+                ),
+                "strength" => push_mod(
+                    "minecraft:attack_damage",
+                    "minecraft:lux_effect_strength",
+                    3.0 * level,
+                    AttributeOperation::AddValue,
+                ),
+                "weakness" => push_mod(
+                    "minecraft:attack_damage",
+                    "minecraft:lux_effect_weakness",
+                    -4.0 * level,
+                    AttributeOperation::AddValue,
+                ),
+                "health_boost" => push_mod(
+                    "minecraft:max_health",
+                    "minecraft:lux_effect_health_boost",
+                    4.0 * level,
+                    AttributeOperation::AddValue,
+                ),
+                "slow_falling" => push_mod(
+                    "minecraft:gravity",
+                    "minecraft:lux_effect_slow_falling",
+                    -0.07,
+                    AttributeOperation::AddValue,
+                ),
                 _ => {}
             }
+        }
+
+        // Remove stale transient `minecraft:lux_*` modifiers not present in `desired` without
+        // disturbing active unchanged modifiers (eliminates 20 Hz `UpdateAttributes` flooding).
+        for (attr_name, inst) in &mut self.instances {
+            let mut to_remove: Vec<String> = Vec::new();
+            for key in inst.modifiers.keys() {
+                if key.starts_with("minecraft:lux_") {
+                    let keep = desired[..desired_len]
+                        .iter()
+                        .flatten()
+                        .any(|&(a, m, _, _)| a == attr_name && m == key);
+                    if !keep {
+                        to_remove.push(key.clone());
+                    }
+                }
+            }
+            if !to_remove.is_empty() {
+                for key in to_remove {
+                    inst.modifiers.shift_remove(&key);
+                }
+                inst.dirty = true;
+            }
+        }
+
+        for &(attr, mod_id, amount, operation) in desired[..desired_len].iter().flatten() {
+            let bare = mod_id.strip_prefix("minecraft:").unwrap_or(mod_id);
+            self.get_or_insert(attr)
+                .add_or_replace_modifier(AttributeModifier {
+                    id: Identifier::vanilla(bare),
+                    amount,
+                    operation,
+                });
         }
 
         self.instances.values().any(|i| i.dirty)
@@ -286,14 +328,47 @@ impl AttributeMap {
     }
 }
 
+const PLAYER_DEFAULT_ATTRIBUTES: [(&str, f64); 15] = [
+    ("minecraft:max_health", 20.0),
+    ("minecraft:movement_speed", 0.1),
+    ("minecraft:attack_damage", 1.0),
+    ("minecraft:attack_speed", 4.0),
+    ("minecraft:armor", 0.0),
+    ("minecraft:armor_toughness", 0.0),
+    ("minecraft:gravity", 0.08),
+    ("minecraft:step_height", 0.6),
+    ("minecraft:safe_fall_distance", 3.0),
+    ("minecraft:fall_damage_multiplier", 1.0),
+    ("minecraft:knockback_resistance", 0.0),
+    ("minecraft:explosion_knockback_resistance", 0.0),
+    ("minecraft:block_interaction_range", 4.5),
+    ("minecraft:entity_interaction_range", 3.0),
+    ("minecraft:scale", 1.0),
+];
+
+#[inline]
+fn default_attr_base(raw: &str) -> f64 {
+    let bare = raw.strip_prefix("minecraft:").unwrap_or(raw);
+    match bare {
+        "max_health" => 20.0,
+        "movement_speed" => 0.1,
+        "attack_damage" | "fall_damage_multiplier" | "scale" => 1.0,
+        "attack_speed" => 4.0,
+        "gravity" => 0.08,
+        "step_height" => 0.6,
+        "safe_fall_distance" | "entity_interaction_range" => 3.0,
+        "block_interaction_range" => 4.5,
+        _ => 0.0,
+    }
+}
+
 fn armor_toughness_total(armor: &[lux_core::ItemStack; 4]) -> f32 {
     let mut sum = 0.0f32;
     for st in armor {
         if st.is_empty() {
             continue;
         }
-        let s = st.id.to_string();
-        let bare = s.strip_prefix("minecraft:").unwrap_or(&s);
+        let bare = st.id.path();
         if bare.starts_with("diamond_") {
             sum += 2.0;
         } else if bare.starts_with("netherite_") {

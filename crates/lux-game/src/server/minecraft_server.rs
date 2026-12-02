@@ -304,11 +304,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn send_packet_to_uuid(&self, uuid: Uuid, frame: PreparedFrame) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == uuid && s.is_player)
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid)
             && let Some(conn) = &snap.conn
         {
             conn.send(frame);
@@ -320,11 +316,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn send_to_conn(&self, conn_id: ConnId, msg: Component) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.conn_id == conn_id && s.is_player)
+        if let Some(snap) = self.entity_dir.find_player_by_conn(conn_id)
             && let Some(conn) = &snap.conn
             && let Ok(f) = PreparedFrame::new(&SystemChat {
                 content: msg,
@@ -336,11 +328,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn kick_player(&self, uuid: Uuid, reason: Component) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == uuid && s.is_player)
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid)
             && let Some(conn) = &snap.conn
         {
             conn.disconnect(reason);
@@ -348,12 +336,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn set_player_game_mode(&self, uuid: Uuid, mode: GameType) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == uuid)
-        {
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
             if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
                 sched.send_to_region(coord, RegionMsg::SetGameMode { uuid, mode });
@@ -362,12 +345,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn teleport_player(&self, uuid: Uuid, pos: Vec3, y_rot: f32, x_rot: f32) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == uuid)
-        {
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(uuid) {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
             if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
                 sched.send_to_region(
@@ -384,12 +362,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn give_item(&self, target_uuid: Uuid, stack: ItemStack) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == target_uuid)
-        {
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
             if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
                 sched.send_to_region(
@@ -410,12 +383,7 @@ impl CommandRuntime for RuntimeBridge {
         max_count: Option<i32>,
         requester_conn: Option<ConnId>,
     ) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == target_uuid)
-        {
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
             if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
                 sched.send_to_region(
@@ -432,12 +400,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn replace_entity_slot(&self, target_uuid: Uuid, slot_name: String, stack: ItemStack) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == target_uuid)
-        {
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
             if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
                 sched.send_to_region(
@@ -663,12 +626,7 @@ impl CommandRuntime for RuntimeBridge {
         amplifier: i32,
         clear: bool,
     ) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == target_uuid && s.is_player)
-        {
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
             if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
                 sched.send_to_region(
@@ -691,12 +649,7 @@ impl CommandRuntime for RuntimeBridge {
         attr_name: String,
         action: crate::commands::command_source_stack::AttributeAction,
     ) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == target_uuid && s.is_player)
-        {
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid) {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
             if let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref() {
                 sched.send_to_region(
@@ -716,11 +669,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn enchant_item(&self, target_uuid: Uuid, ench_id: i32, level: i32) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == target_uuid && s.is_player)
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid)
             && let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
         {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
@@ -743,11 +692,7 @@ impl CommandRuntime for RuntimeBridge {
         adv_id: Option<String>,
         crit: Option<String>,
     ) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == target_uuid && s.is_player)
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid)
             && let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
         {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
@@ -765,11 +710,7 @@ impl CommandRuntime for RuntimeBridge {
     }
 
     fn recipe_op(&self, target_uuid: Uuid, give: bool, recipe_id: Option<String>) {
-        if let Some(snap) = self
-            .entity_dir
-            .all_sorted()
-            .into_iter()
-            .find(|s| s.uuid == target_uuid && s.is_player)
+        if let Some(snap) = self.entity_dir.find_player_by_uuid(target_uuid)
             && let Some(sched) = self.scheduler.lock().expect("bridge lock").as_ref()
         {
             let coord = RegionCoord::from_chunk(snap.chunk, self.region_shift);
@@ -1467,8 +1408,25 @@ impl MinecraftServer {
             self.config.gamemode,
             self.config.difficulty,
         );
-        if flushed > 0 {
-            tracing::info!(flushed_chunks = flushed, "flushed dirty Anvil chunks");
+        let extra_stores: Vec<_> = self
+            .command_runtime
+            .dimensions
+            .read()
+            .expect("dims lock")
+            .iter()
+            .filter(|(id, _)| id.path() != "overworld")
+            .map(|(_, s)| Arc::clone(s))
+            .collect();
+        let mut total_flushed = flushed;
+        for store in extra_stores {
+            total_flushed +=
+                store.flush_dirty_chunks(self.overworld.clock.game_time, &self.compute_pool);
+            if let Some(rs) = &store.storage {
+                let _ = rs.close_all();
+            }
+        }
+        if total_flushed > 0 {
+            tracing::info!(flushed_chunks = total_flushed, "flushed dirty Anvil chunks");
         }
         if let Some(rs) = &self.overworld.region_storage {
             let _ = rs.close_all();
@@ -1653,9 +1611,17 @@ impl MinecraftServer {
             );
         }
 
-        // Periodic unticketed chunk eviction to keep long-flight/worldgen RAM flat.
-        if self.tick_count.is_multiple_of(100) {
-            let store = Arc::clone(&self.overworld.chunk_source.store);
+        // Periodic unticketed chunk eviction every ~1s to keep long-flight/worldgen RAM flat.
+        if self.tick_count.is_multiple_of(20) {
+            let mut stores = vec![Arc::clone(&self.overworld.chunk_source.store)];
+            {
+                let dims = self.command_runtime.dimensions.read().expect("dims lock");
+                for (id, st) in dims.iter() {
+                    if id.path() != "overworld" {
+                        stores.push(Arc::clone(st));
+                    }
+                }
+            }
             let game_time = self.overworld.clock.game_time;
             if self.config.threading.mode == ThreadingMode::Regional {
                 if self
@@ -1665,12 +1631,16 @@ impl MinecraftServer {
                 {
                     let guard = Arc::clone(&self.unload_in_flight);
                     self.compute_pool.spawn(move || {
-                        let _ = store.unload_unticketed(game_time);
+                        for store in stores {
+                            let _ = store.unload_unticketed(game_time);
+                        }
                         guard.store(false, Ordering::Release);
                     });
                 }
             } else {
-                let _ = store.unload_unticketed(game_time);
+                for store in stores {
+                    let _ = store.unload_unticketed(game_time);
+                }
             }
         }
 
@@ -1719,12 +1689,21 @@ impl MinecraftServer {
                     }
                 }
                 GlobalEvent::PlayerLeft {
-                    conn_id: _,
+                    conn_id,
                     uuid,
                     entity_id,
                     name,
                 } => {
-                    self.player_list.remove(uuid, entity_id, &name);
+                    self.player_list
+                        .remove_for_conn(Some(conn_id), uuid, entity_id, &name);
+                    if !self.player_list.players.contains_key(&uuid) {
+                        self.chat_sessions.write().remove_session(&uuid);
+                        self.command_runtime
+                            .player_dimensions
+                            .lock()
+                            .expect("dims lock")
+                            .shift_remove(&uuid);
+                    }
                     self.refresh_status_snapshot();
                 }
                 GlobalEvent::SavePlayerData { uuid, data } => {
@@ -1809,7 +1788,25 @@ impl MinecraftServer {
                             )
                         })
                     {
-                        self.player_list.remove(uuid, entity_id, &profile.name);
+                        if let Some((rx, rz)) = conn.common().region() {
+                            self.scheduler.send_to_region(
+                                RegionCoord { rx, rz },
+                                RegionMsg::RemovePlayer(conn_id),
+                            );
+                            conn.common().clear_region();
+                        }
+                        self.player_list.remove_for_conn(
+                            Some(conn_id),
+                            uuid,
+                            entity_id,
+                            &profile.name,
+                        );
+                        conn.setup_outbound_protocol(
+                            lux_protocol::ConnectionProtocol::Configuration,
+                        );
+                        conn.setup_inbound_protocol(
+                            lux_protocol::ConnectionProtocol::Configuration,
+                        );
                         let cookie = CommonListenerCookie {
                             game_profile: profile,
                             latency: 0,
@@ -2004,11 +2001,31 @@ impl MinecraftServer {
                         RegionCoord { rx, rz },
                         RegionMsg::Packet {
                             conn_id: conn.id(),
+                            seq: 0,
                             packet: ServerboundPacket::Play(play_pkt),
                         },
                     );
                 }
             }
+        }
+    }
+
+    pub fn handle_play_packet(
+        &mut self,
+        conn: &ConnRef,
+        seq: u64,
+        packet: ServerboundPacket,
+        _received_millis: i64,
+    ) {
+        if let Some((rx, rz)) = conn.common().region() {
+            self.scheduler.send_to_region(
+                RegionCoord { rx, rz },
+                RegionMsg::Packet {
+                    conn_id: conn.id(),
+                    seq,
+                    packet,
+                },
+            );
         }
     }
 
@@ -2090,11 +2107,26 @@ impl MinecraftServer {
         let cid = conn.id();
         self.configuring.shift_remove(&cid);
         if let Some((rx, rz)) = conn.common().region() {
+            conn.common().clear_region();
             self.scheduler
                 .send_to_region(RegionCoord { rx, rz }, RegionMsg::RemovePlayer(cid));
         } else if let Some(listed) = self.player_list.get_by_conn(cid).cloned() {
-            self.player_list
-                .remove(listed.profile.id, listed.entity_id, &listed.profile.name);
+            self.player_list.remove_for_conn(
+                Some(cid),
+                listed.profile.id,
+                listed.entity_id,
+                &listed.profile.name,
+            );
+            if !self.player_list.players.contains_key(&listed.profile.id) {
+                self.chat_sessions
+                    .write()
+                    .remove_session(&listed.profile.id);
+                self.command_runtime
+                    .player_dimensions
+                    .lock()
+                    .expect("dims lock")
+                    .shift_remove(&listed.profile.id);
+            }
             self.refresh_status_snapshot();
         }
     }

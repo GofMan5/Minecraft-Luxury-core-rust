@@ -109,6 +109,8 @@ pub fn init_chunk_light(chunk: &mut LevelChunk) {
         // Track lowest open skylight Y per column + highest non-opaque gaps below for overhangs
         let mut col_lowest_sky = [min_y; 256];
         let mut col_has_cavity_below = [false; 256];
+        let mut air_has_open = [false; OVERWORLD_SECTIONS];
+        let mut air_has_shadow = [false; OVERWORLD_SECTIONS];
 
         for z in 0..16 {
             for x in 0..16 {
@@ -129,12 +131,9 @@ pub fn init_chunk_light(chunk: &mut LevelChunk) {
                     }
                     if sec_idx < OVERWORLD_SECTIONS && sec_air[sec_idx] {
                         if open_sky {
-                            if chunk.light.sky[sec_idx + 1].is_some() {
-                                for y in (sec_bot_y..=sec_top_y).rev() {
-                                    chunk.light.set_sky(min_y, x, y, z, 15);
-                                }
-                            }
+                            air_has_open[sec_idx] = true;
                         } else {
+                            air_has_shadow[sec_idx] = true;
                             col_has_cavity_below[z * 16 + x] = true;
                             for y in (sec_bot_y..=sec_top_y).rev() {
                                 sky_val = sky_val.saturating_sub(1);
@@ -181,6 +180,39 @@ pub fn init_chunk_light(chunk: &mut LevelChunk) {
                     }
                 }
                 col_lowest_sky[z * 16 + x] = if open_sky { min_y } else { lowest_open };
+            }
+        }
+
+        // Materialize all-open, mixed open+shadow, and dark opaque ceiling sky sections so
+        // `implicit_sky_value` never leaks sky light 15 into caves/solid rock below.
+        for sec_idx in 0..=scan_top_sec {
+            let lsec = sec_idx + 1;
+            let is_act = active.get(lsec).copied().unwrap_or(false);
+            if sec_idx < OVERWORLD_SECTIONS && sec_air[sec_idx] {
+                if air_has_open[sec_idx] && !air_has_shadow[sec_idx] {
+                    if is_act {
+                        chunk.light.set_sky_section(lsec, Some(DataLayer::new(15)));
+                    }
+                } else if air_has_open[sec_idx] {
+                    if chunk.light.sky.get(lsec).is_some_and(Option::is_none) {
+                        chunk.light.set_sky_section(lsec, Some(DataLayer::new(0)));
+                    }
+                    let sec_bot_y = min_y + (sec_idx as i32) * 16;
+                    let sec_top_y = (sec_bot_y + 15).min(scan_top_y);
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            if col_lowest_sky[z * 16 + x] <= sec_bot_y {
+                                for y in sec_bot_y..=sec_top_y {
+                                    chunk.light.set_sky(min_y, x, y, z, 15);
+                                }
+                            }
+                        }
+                    }
+                } else if is_act && chunk.light.sky.get(lsec).is_some_and(Option::is_none) {
+                    chunk.light.set_sky_section(lsec, Some(DataLayer::new(0)));
+                }
+            } else if is_act && chunk.light.sky.get(lsec).is_some_and(Option::is_none) {
+                chunk.light.set_sky_section(lsec, Some(DataLayer::new(0)));
             }
         }
 

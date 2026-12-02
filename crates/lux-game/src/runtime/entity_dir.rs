@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::server::network::connection::ConnRef;
 
 const SHARDS: usize = 64;
-const CELL_SHIFT: i32 = 6; // 64x64 block spatial macro-cells (4x4 chunks)
+const CELL_SHIFT: i32 = 5; // 32x32 block spatial cells (2x2 chunks)
 
 /// Immutable snapshot of a player/entity visible to nearby viewers across regions.
 #[derive(Clone)]
@@ -63,7 +63,7 @@ struct DirectoryEntry {
 }
 
 /// 64-shard `IntOpenHashMap` directory keyed by `entity_id`, paired with a sharded spatial
-/// macro-cell grid (`CELL_SHIFT = 6`) for `O(local)` tracking queries and a player index.
+/// cell grid (`CELL_SHIFT = 5`, 32x32 blocks) for `O(local)` tracking queries and a player index.
 pub struct ShardedEntityDirectory {
     shards: Vec<RwLock<IntOpenHashMap<DirectoryEntry>>>,
     spatial: Vec<RwLock<LongOpenHashMap<Vec<Arc<EntitySnapshot>>>>>,
@@ -114,15 +114,17 @@ impl ShardedEntityDirectory {
 
     pub fn upsert_arc(&self, snap: Arc<EntitySnapshot>) {
         let eid = snap.entity_id;
+        let new_cell = Self::cell_key(snap.pos.x, snap.pos.z);
+        let idx = Self::shard_idx(eid);
+        // Lock order: `shards[idx]` -> `players` -> `spatial[..]`, matching `remove()` so concurrent
+        // removes can never leave an orphaned ghost in `shards`/`spatial`.
+        let mut map = self.shards[idx].write().expect("entity dir poisoned");
         if snap.is_player {
             self.players
                 .write()
                 .expect("entity players dir poisoned")
                 .insert(eid, Arc::clone(&snap));
         }
-        let new_cell = Self::cell_key(snap.pos.x, snap.pos.z);
-        let idx = Self::shard_idx(eid);
-        let mut map = self.shards[idx].write().expect("entity dir poisoned");
         let old_cell = map
             .insert(
                 eid,
@@ -220,7 +222,7 @@ impl ShardedEntityDirectory {
             let max_cz = lux_jcompat::mth::floor(z + r) >> CELL_SHIFT;
             let cell_span =
                 i64::from(max_cx - min_cx + 1).saturating_mul(i64::from(max_cz - min_cz + 1));
-            if cell_span > 0 && cell_span <= 256 {
+            if cell_span > 0 && cell_span <= 1024 {
                 for cx in min_cx..=max_cx {
                     for cz in min_cz..=max_cz {
                         let key = ChunkPos::new(cx, cz).as_long();
@@ -281,6 +283,16 @@ impl ShardedEntityDirectory {
     pub fn all_players(&self) -> Vec<Arc<EntitySnapshot>> {
         let map = self.players.read().expect("entity players dir poisoned");
         map.values().cloned().collect()
+    }
+
+    pub fn find_player_by_uuid(&self, uuid: Uuid) -> Option<Arc<EntitySnapshot>> {
+        let map = self.players.read().expect("entity players dir poisoned");
+        map.values().find(|s| s.uuid == uuid).map(Arc::clone)
+    }
+
+    pub fn find_player_by_conn(&self, conn_id: u64) -> Option<Arc<EntitySnapshot>> {
+        let map = self.players.read().expect("entity players dir poisoned");
+        map.values().find(|s| s.conn_id == conn_id).map(Arc::clone)
     }
 
     pub fn all_sorted(&self) -> Vec<EntitySnapshot> {

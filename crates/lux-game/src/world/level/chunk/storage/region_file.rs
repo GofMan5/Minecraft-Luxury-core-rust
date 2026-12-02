@@ -264,7 +264,7 @@ impl RegionFile {
             let ext = fs::read(self.external_path(pos))?;
             mode.decompress(&ext)?
         } else {
-            if declared_len == 0 || declared_len - 1 > buf.len().saturating_sub(5) {
+            if declared_len == 0 || declared_len - 1 > n.saturating_sub(5) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "truncated chunk stream in .mca",
@@ -284,6 +284,11 @@ impl RegionFile {
         let mut raw_nbt = Vec::new();
         write_nbt(tag, &mut raw_nbt)?;
         let compressed = self.compression.compress(&raw_nbt)?;
+        self.write_compressed_chunk(pos, &compressed)
+    }
+
+    /// Writes an already-compressed NBT payload to the chunk slot inside this `.mca` file.
+    pub fn write_compressed_chunk(&mut self, pos: ChunkPos, compressed: &[u8]) -> io::Result<()> {
         let idx = Self::slot(pos);
         let old_off = self.offsets[idx];
         let old_sec = (old_off >> 8) as usize;
@@ -300,7 +305,7 @@ impl RegionFile {
                 .external_dir
                 .join(format!("c.{}.{}.mcc.tmp", pos.x, pos.z));
             let ext_dst = self.external_path(pos);
-            fs::write(&ext_tmp, &compressed)?;
+            fs::write(&ext_tmp, compressed)?;
             fs::rename(ext_tmp, ext_dst)?;
 
             if old_sec >= HEADER_SECTORS && old_cnt > 0 {
@@ -328,7 +333,7 @@ impl RegionFile {
             let stream_len = (1 + compressed.len()) as u32;
             padded[0..4].copy_from_slice(&stream_len.to_be_bytes());
             padded[4] = self.compression as u8;
-            padded[5..5 + compressed.len()].copy_from_slice(&compressed);
+            padded[5..5 + compressed.len()].copy_from_slice(compressed);
 
             self.file
                 .seek(SeekFrom::Start((alloc_sec * SECTOR_BYTES) as u64))?;
@@ -394,15 +399,6 @@ impl RegionFileStorage {
 
     fn get_or_open(&self, pos: ChunkPos) -> io::Result<Arc<Mutex<RegionFile>>> {
         let key = Self::region_key(pos);
-        if let Some(cached) = self.try_get_cached(key) {
-            return Ok(cached);
-        }
-        let rx = pos.x >> 5;
-        let rz = pos.z >> 5;
-        let path = self.region_dir.join(format!("r.{rx}.{rz}.mca"));
-        let rf = RegionFile::open(&path, &self.region_dir, self.compression)?;
-        let arc = Arc::new(Mutex::new(rf));
-
         let mut evicted: Option<Arc<Mutex<RegionFile>>> = None;
         let out = {
             let mut guard = self.files.lock().expect("region storage lock");
@@ -412,6 +408,14 @@ impl RegionFileStorage {
                 existing.last_used = seq;
                 return Ok(Arc::clone(&existing.file));
             }
+            // Open inside the storage mutex so concurrent writers never race to zero-init
+            // a brand-new `.mca` file's 8 KiB header.
+            let rx = pos.x >> 5;
+            let rz = pos.z >> 5;
+            let path = self.region_dir.join(format!("r.{rx}.{rz}.mca"));
+            let rf = RegionFile::open(&path, &self.region_dir, self.compression)?;
+            let arc = Arc::new(Mutex::new(rf));
+
             if guard.1.len() >= MAX_OPEN_REGION_FILES {
                 let mut oldest: Option<(i64, u64)> = None;
                 for (&k, entry) in guard.1.iter() {
@@ -462,9 +466,14 @@ impl RegionFileStorage {
     }
 
     pub fn write_chunk(&self, pos: ChunkPos, tag: &CompoundTag) -> io::Result<()> {
+        // Encode NBT and compress outside `RegionFile` mutex so multiple threads writing
+        // to the same `.mca` run compression in parallel across all cores.
+        let mut raw_nbt = Vec::new();
+        write_nbt(tag, &mut raw_nbt)?;
+        let compressed = self.compression.compress(&raw_nbt)?;
         let rf = self.get_or_open(pos)?;
         let mut guard = rf.lock().expect("region file lock");
-        guard.write_chunk_nbt(pos, tag)
+        guard.write_compressed_chunk(pos, &compressed)
     }
 
     pub fn flush_all(&self) -> io::Result<()> {

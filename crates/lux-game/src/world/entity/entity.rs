@@ -121,16 +121,72 @@ impl Entity {
         on_ground: bool,
         reader: &mut ChunkBlockReader<'_>,
     ) -> Vec3 {
+        let dx_in = if delta.x.is_finite() {
+            delta.x.clamp(-16.0, 16.0)
+        } else {
+            0.0
+        };
+        let dy_in = if delta.y.is_finite() {
+            delta.y.clamp(-16.0, 16.0)
+        } else {
+            0.0
+        };
+        let dz_in = if delta.z.is_finite() {
+            delta.z.clamp(-16.0, 16.0)
+        } else {
+            0.0
+        };
+        let delta = Vec3::new(dx_in, dy_in, dz_in);
         if delta.x == 0.0 && delta.y == 0.0 && delta.z == 0.0 {
             return Vec3::ZERO;
         }
-        let sweep = start_aabb.expand_towards_vec(&delta).inflate(1.0);
-        let min_bx = lux_jcompat::mth::floor(sweep.min_x) - 1;
-        let max_bx = lux_jcompat::mth::floor(sweep.max_x) + 1;
+
+        // Fast-path for resting ground gravity checks (horizontal delta == 0, small negative dy):
+        // scan only the 1..4 columns directly underfoot instead of building a full 3D sweep box.
+        if on_ground && delta.x == 0.0 && delta.z == 0.0 && delta.y < 0.0 && delta.y >= -0.25 {
+            let min_fx = lux_jcompat::mth::floor(start_aabb.min_x + 1.0e-7);
+            let max_fx = lux_jcompat::mth::floor(start_aabb.max_x - 1.0e-7);
+            let min_fz = lux_jcompat::mth::floor(start_aabb.min_z + 1.0e-7);
+            let max_fz = lux_jcompat::mth::floor(start_aabb.max_z - 1.0e-7);
+            let fy_bot = lux_jcompat::mth::floor(start_aabb.min_y + delta.y - 0.5) - 1;
+            let fy_top = lux_jcompat::mth::floor(start_aabb.min_y + 1.0e-7);
+            let mut rem_y = delta.y;
+            'ground_scan: for bx in min_fx..=max_fx {
+                let cx = bx >> 4;
+                let lx = (bx & 15) as usize;
+                for bz in min_fz..=max_fz {
+                    let cp = ChunkPos::new(cx, bz >> 4);
+                    let lz = (bz & 15) as usize;
+                    let chunk = &reader.get_chunk(cp).chunk;
+                    for by in (fy_bot..=fy_top).rev() {
+                        let boxes = collision_boxes(chunk.get_block_state(lx, by, lz));
+                        if !boxes.is_empty() {
+                            rem_y = VoxelShape::collide_boxes_axis(
+                                boxes,
+                                Axis::Y,
+                                BlockPos::new(bx, by, bz),
+                                &start_aabb,
+                                rem_y,
+                            );
+                            if rem_y.abs() < 1.0e-7 {
+                                return Vec3::ZERO;
+                            }
+                        }
+                    }
+                    if rem_y == 0.0 {
+                        break 'ground_scan;
+                    }
+                }
+            }
+        }
+
+        let sweep = start_aabb.expand_towards_vec(&delta).inflate(1.0e-3);
+        let min_bx = lux_jcompat::mth::floor(sweep.min_x);
+        let max_bx = lux_jcompat::mth::floor(sweep.max_x);
         let min_by = lux_jcompat::mth::floor(sweep.min_y) - 1;
-        let max_by = lux_jcompat::mth::floor(sweep.max_y) + 1;
-        let min_bz = lux_jcompat::mth::floor(sweep.min_z) - 1;
-        let max_bz = lux_jcompat::mth::floor(sweep.max_z) + 1;
+        let max_by = lux_jcompat::mth::floor(sweep.max_y);
+        let min_bz = lux_jcompat::mth::floor(sweep.min_z);
+        let max_bz = lux_jcompat::mth::floor(sweep.max_z);
 
         let mut inline_buf: [(BlockPos, &'static [[f64; 6]]); 64] = [(BlockPos::ZERO, &[]); 64];
         let mut inline_len = 0usize;

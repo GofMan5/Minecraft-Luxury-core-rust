@@ -363,7 +363,10 @@ pub fn trigger_piston_event(
                 with_state_property(s, "type", if is_sticky { "sticky" } else { "normal" })
             })
             .unwrap_or(moving_base);
-        let retract_face = Direction::VALUES[(b1 as usize) & 7];
+        let retract_face = Direction::VALUES
+            .get((b1 as usize) & 7)
+            .copied()
+            .unwrap_or(dir);
         let base_default = default_state_by_name(block_name(state)).unwrap_or(state);
         let moved_piston =
             with_state_property(base_default, "facing", dir_name(retract_face)).unwrap_or(state);

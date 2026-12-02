@@ -688,7 +688,7 @@ pub struct MobState {
 
 impl MobState {
     pub fn new(id: i32, uuid: Uuid, pos: Vec3, species: &'static MobSpecies, seed: i64) -> Self {
-        let mut living = LivingEntity::new(id, uuid, pos);
+        let mut living = LivingEntity::new_mob(id, uuid, pos);
         living.max_health = species.max_health;
         living.health = species.max_health;
         living.movement_speed = species.movement_speed;
@@ -795,7 +795,11 @@ impl MobState {
             move_ctrl: MoveControl::default(),
             look_ctrl: LookControl::default(),
             rng: LegacyRandomSource::new(seed ^ i64::from(id)),
-            villager_profession: "minecraft:farmer".to_string(),
+            villager_profession: if species.id == "villager" {
+                "minecraft:farmer".to_string()
+            } else {
+                String::new()
+            },
             villager_level: 1,
             villager_xp: 0,
             villager_offers,
@@ -878,6 +882,27 @@ impl MobState {
         out
     }
 
+    /// Compact scalar signature of every input read by `sync_entity_data()`, letting
+    /// `SimEntity::publish_snapshot` skip allocating `Vec<EntityDataEntry>` when unchanged.
+    #[inline]
+    pub fn sync_data_signature(&self) -> u64 {
+        let mut sig = u64::from(self.living.health.to_bits()) << 32;
+        sig |= u64::from(self.living.entity.shared_flags as u8);
+        sig |= u64::from(!self.ai_enabled) << 8;
+        sig |= u64::from(self.target_entity_id.is_some()) << 9;
+        if self.species.is_ageable {
+            sig |= u64::from(self.age < 0) << 10;
+        }
+        let extra: u8 = match self.species.id {
+            "creeper" => ((self.swell_dir + 1) as u8) & 0x0F,
+            "sheep" => (self.wool_color & 0x0F) | if self.sheared { 0x10 } else { 0 },
+            "slime" => (self.slime_size as u8) & 0x1F,
+            _ => 0,
+        };
+        sig |= u64::from(extra) << 12;
+        sig
+    }
+
     pub fn tick(
         &mut self,
         chunks: &ShardedChunkStore,
@@ -931,20 +956,33 @@ impl MobState {
             self.attack_cooldown -= 1;
         }
 
-        // Daylight undead burn check
+        let cur_bp = BlockPos::new(
+            mth::floor(self.living.entity.pos.x),
+            mth::floor(self.living.entity.pos.y),
+            mth::floor(self.living.entity.pos.z),
+        );
+        let in_water = is_water_state(reader.get_block_state_at(cur_bp));
+
+        // Daylight undead burn check (extinguished by entering water)
+        let mut eye_in_water = in_water;
         if self.species.burns_in_daylight {
             let tod = day_time.rem_euclid(24000);
             if (0..12500).contains(&tod) {
                 let bp = BlockPos::new(
-                    mth::floor(self.living.entity.pos.x),
+                    cur_bp.x,
                     mth::floor(self.living.entity.pos.y + self.species.height * 0.5),
-                    mth::floor(self.living.entity.pos.z),
+                    cur_bp.z,
                 );
-                let in_water = is_water_state(reader.get_block_state_at(bp));
-                if !in_water && reader.get_sky_light_at(bp.offset(0, 1, 0)) >= 15 {
+                if bp.y != cur_bp.y {
+                    eye_in_water = is_water_state(reader.get_block_state_at(bp));
+                }
+                if !eye_in_water && reader.get_sky_light_at(bp.offset(0, 1, 0)) >= 15 {
                     self.remaining_fire_ticks = self.remaining_fire_ticks.max(80);
                 }
             }
+        }
+        if in_water || eye_in_water {
+            self.remaining_fire_ticks = 0;
         }
         if self.remaining_fire_ticks > 0 {
             self.remaining_fire_ticks -= 1;
@@ -959,13 +997,6 @@ impl MobState {
         } else {
             self.living.entity.set_shared_flag(eflags::ON_FIRE, false);
         }
-
-        let cur_bp = BlockPos::new(
-            mth::floor(self.living.entity.pos.x),
-            mth::floor(self.living.entity.pos.y),
-            mth::floor(self.living.entity.pos.z),
-        );
-        let in_water = is_water_state(reader.get_block_state_at(cur_bp));
 
         // AI update (Brain + GoalSelector + Navigation)
         if self.ai_enabled && !self.sitting {
@@ -1146,7 +1177,13 @@ impl MobState {
 
             let can_use = match kind {
                 GoalKind::Float => in_water && self.species.can_swim,
-                GoalKind::HurtByTarget => self.hurt_by_entity_id.is_some(),
+                GoalKind::HurtByTarget => self.hurt_by_entity_id.is_some_and(|hid| {
+                    candidates.iter().any(|c| {
+                        c.entity_id == hid
+                            && !c.dead
+                            && !matches!(c.game_mode, GameType::Creative | GameType::Spectator)
+                    })
+                }),
                 GoalKind::NearestAttackableTarget {
                     attack_players,
                     attack_monsters,
@@ -1496,29 +1533,44 @@ impl MobState {
         held: &ItemStack,
         actor_uuid: Uuid,
     ) -> (bool, Vec<ItemStack>) {
-        let bare = held
-            .id
-            .to_string()
-            .strip_prefix("minecraft:")
-            .unwrap_or("")
-            .to_string();
+        const WOOL_BY_COLOR: [&str; 16] = [
+            "white_wool",
+            "orange_wool",
+            "magenta_wool",
+            "light_blue_wool",
+            "yellow_wool",
+            "lime_wool",
+            "pink_wool",
+            "gray_wool",
+            "light_gray_wool",
+            "cyan_wool",
+            "purple_wool",
+            "blue_wool",
+            "brown_wool",
+            "green_wool",
+            "red_wool",
+            "black_wool",
+        ];
+        let bare = if held.id.namespace() == lux_core::identifier::DEFAULT_NAMESPACE {
+            held.id.path()
+        } else {
+            ""
+        };
         if self.species.id == "sheep" && bare == "shears" && !self.sheared && self.age >= 0 {
             self.sheared = true;
             let count = 1 + self.rng.next_int_bounded(3);
-            let wool = ItemStack::new(Identifier::vanilla("white_wool"), count);
+            let wool_name = WOOL_BY_COLOR[(self.wool_color as usize) & 0x0F];
+            let wool = ItemStack::new(Identifier::vanilla(wool_name), count);
             return (false, vec![wool]);
         }
-        if self.tamed_owner.is_none() && self.species.tame_items.contains(&bare.as_str()) {
+        if self.tamed_owner.is_none() && self.species.tame_items.contains(&bare) {
             if self.rng.next_int_bounded(3) == 0 {
                 self.tamed_owner = Some(actor_uuid);
                 self.living.health = self.living.max_health;
             }
             return (true, Vec::new());
         }
-        if self.species.breeding_items.contains(&bare.as_str())
-            && self.age == 0
-            && self.in_love <= 0
-        {
+        if self.species.breeding_items.contains(&bare) && self.age == 0 && self.in_love <= 0 {
             self.in_love = 600;
             return (true, Vec::new());
         }

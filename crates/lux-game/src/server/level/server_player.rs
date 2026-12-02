@@ -9,7 +9,7 @@ use lux_protocol::codec::OptionalVarInt;
 use lux_protocol::frame::PreparedFrame;
 use lux_protocol::packets::common::ClientInformation;
 use lux_protocol::packets::play::{
-    AcceptTeleportation, CommonPlayerSpawnInfo, ContainerSetSlot, DamageEvent, GameEvent,
+    self, AcceptTeleportation, CommonPlayerSpawnInfo, ContainerSetSlot, DamageEvent, GameEvent,
     HurtAnimation, PlayerCombatKill, PlayerPosition, PositionMoveRotation, RecipeBookAdd,
     RecipeBookRemove, RemoveMobEffect, Respawn, SetDefaultSpawnPosition, SetExperience, SetHealth,
     UpdateAttributes, UpdateMobEffect,
@@ -117,6 +117,8 @@ pub struct ServerPlayer {
     pub recipe_book_settings: [bool; 8],
     pub spawn_point: Option<lux_core::BlockPos>,
     pub pending_reconfigure: bool,
+    pub next_play_seq: u64,
+    pub reordered_packets: std::collections::BTreeMap<u64, play::Serverbound>,
 }
 
 impl std::fmt::Debug for ServerPlayer {
@@ -180,6 +182,8 @@ impl ServerPlayer {
             recipe_book_settings: [false; 8],
             spawn_point: None,
             pending_reconfigure: false,
+            next_play_seq: 1,
+            reordered_packets: std::collections::BTreeMap::new(),
         }
     }
 

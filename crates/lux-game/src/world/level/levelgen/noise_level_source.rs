@@ -54,63 +54,73 @@ impl NoiseLevelSource {
     }
 
     pub fn build_terrain(&self, chunk: &mut LevelChunk, biome_map: &IndexMap<String, i32>) {
-        let base = self.noise_gen.generate_chunk_base_cols(chunk.x, chunk.z);
-        let states = role_states();
-
-        let mut biome_ids = [self.default_biome_id; 16];
-        for (idx, &bname) in base.biome_cols.iter().enumerate() {
-            biome_ids[idx] = biome_map
-                .get(bname)
-                .copied()
-                .unwrap_or(self.default_biome_id);
+        std::thread_local! {
+            static BLOCKS_SCRATCH: std::cell::RefCell<Vec<BlockMaterialRole>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
-        for (sec_idx, sec) in chunk.sections.iter_mut().enumerate() {
-            sec.fill_biomes_2d(&biome_ids, self.biome_count);
-            let sec_wy = chunk.min_y + (sec_idx as i32) * 16;
-            if sec_wy < base.min_y || sec_wy + 16 > base.min_y + base.height as i32 {
-                continue;
+
+        let primary_biome = BLOCKS_SCRATCH.with(|cell| {
+            let mut blocks = cell.borrow_mut();
+            let biome_cols =
+                self.noise_gen
+                    .generate_chunk_base_cols_into(chunk.x, chunk.z, &mut blocks);
+            let base_min_y = self.noise_gen.settings.min_y;
+            let base_height = self.noise_gen.settings.height as usize;
+            let states = role_states();
+
+            let mut biome_ids = [self.default_biome_id; 16];
+            for (idx, &bname) in biome_cols.iter().enumerate() {
+                biome_ids[idx] = biome_map
+                    .get(bname)
+                    .copied()
+                    .unwrap_or(self.default_biome_id);
             }
-            let iy0 = (sec_wy - base.min_y) as usize;
-            let first = base.blocks[iy0];
-            let mut uniform = true;
-            'check_uniform: for lx in 0..16 {
-                for lz in 0..16 {
-                    let col_off = (lx * 16 + lz) * base.height + iy0;
-                    if base.blocks[col_off..col_off + 16]
-                        .iter()
-                        .any(|&r| r != first)
-                    {
-                        uniform = false;
-                        break 'check_uniform;
+            for (sec_idx, sec) in chunk.sections.iter_mut().enumerate() {
+                sec.fill_biomes_2d(&biome_ids, self.biome_count);
+                let sec_wy = chunk.min_y + (sec_idx as i32) * 16;
+                if sec_wy < base_min_y || sec_wy + 16 > base_min_y + base_height as i32 {
+                    continue;
+                }
+                let iy0 = (sec_wy - base_min_y) as usize;
+                let first = blocks[iy0];
+                let mut uniform = true;
+                'check_uniform: for lx in 0..16 {
+                    for lz in 0..16 {
+                        let col_off = (lx * 16 + lz) * base_height + iy0;
+                        if blocks[col_off..col_off + 16].iter().any(|&r| r != first) {
+                            uniform = false;
+                            break 'check_uniform;
+                        }
                     }
                 }
-            }
-            if uniform {
-                if first != BlockMaterialRole::Air {
-                    sec.fill_blocks_uniform(states[first as usize]);
-                    chunk.dirty = true;
-                }
-            } else {
-                for lx in 0..16 {
-                    for lz in 0..16 {
-                        let col_off = (lx * 16 + lz) * base.height + iy0;
-                        for (ly, &role) in base.blocks[col_off..col_off + 16].iter().enumerate() {
-                            if role != BlockMaterialRole::Air {
-                                sec.set_block_state(
-                                    lx as u32,
-                                    ly as u32,
-                                    lz as u32,
-                                    states[role as usize],
-                                );
-                                chunk.dirty = true;
+                if uniform {
+                    if first != BlockMaterialRole::Air {
+                        sec.fill_blocks_uniform(states[first as usize]);
+                        chunk.dirty = true;
+                    }
+                } else {
+                    for ly in 0..16 {
+                        for lz in 0..16 {
+                            for lx in 0..16 {
+                                let role = blocks[(lx * 16 + lz) * base_height + iy0 + ly];
+                                if role != BlockMaterialRole::Air {
+                                    sec.set_block_state(
+                                        lx as u32,
+                                        ly as u32,
+                                        lz as u32,
+                                        states[role as usize],
+                                    );
+                                    chunk.dirty = true;
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        let primary_biome = base.biome_cols[0];
+            biome_cols[0]
+        });
+
         carve_chunk(self.noise_gen.seed, self.noise_gen.dim, chunk);
         decorate_chunk(
             self.noise_gen.seed,

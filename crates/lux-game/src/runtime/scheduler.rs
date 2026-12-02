@@ -6,7 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -46,6 +46,8 @@ struct SharedScheduler {
     cv: Condvar,
     shutdown: AtomicBool,
     sprint_mode: AtomicBool,
+    finished_workers: AtomicUsize,
+    worker_total: usize,
     cfg: RegionConfig,
     server_view_distance: i32,
     entity_broadcast_pct: i32,
@@ -56,6 +58,7 @@ struct SharedScheduler {
     command_runtime: Arc<dyn CommandRuntime>,
     recipes: Arc<RwLock<Arc<RecipeBook>>>,
     pack: Arc<RwLock<Arc<VanillaPack>>>,
+    pack_epoch: Arc<AtomicU64>,
     maps: Arc<SharedMapStorage>,
     world_seed: i64,
     spawn_pos: lux_core::Vec3,
@@ -72,9 +75,13 @@ struct HubRouter {
 impl RegionRouter for HubRouter {
     fn send_to_region(&self, coord: RegionCoord, msg: RegionMsg) {
         if let Some(s) = self.sched.upgrade() {
-            let (inbox, idx) = ensure_region_slot(&s, coord);
-            inbox.push(msg);
-            unpark_region_slot(&s, idx);
+            dispatch_to_region(&s, coord, msg, true);
+        }
+    }
+
+    fn send_if_exists(&self, coord: RegionCoord, msg: RegionMsg) {
+        if let Some(s) = self.sched.upgrade() {
+            dispatch_to_region(&s, coord, msg, false);
         }
     }
 
@@ -83,30 +90,45 @@ impl RegionRouter for HubRouter {
     }
 }
 
-fn unpark_region_slot(shared: &Arc<SharedScheduler>, idx: usize) {
+fn dispatch_to_region(
+    shared: &Arc<SharedScheduler>,
+    coord: RegionCoord,
+    msg: RegionMsg,
+    create_if_missing: bool,
+) {
     let mut guard = shared.state.lock().expect("scheduler state poisoned");
-    if let Some(slot) = guard.slots.get_mut(idx)
-        && slot.parked
-    {
-        slot.parked = false;
-        guard.due.push(Reverse((Instant::now(), idx)));
-        shared.cv.notify_one();
+    if let Some(&idx) = guard.coords.get(&coord) {
+        guard.slots[idx].inbox.push(msg);
+        if guard.slots[idx].parked {
+            guard.slots[idx].parked = false;
+            guard.due.push(Reverse((Instant::now(), idx)));
+            shared.cv.notify_one();
+        }
+        return;
     }
+    if !create_if_missing {
+        return;
+    }
+    let idx = insert_region_slot_locked(&mut guard, shared, coord);
+    guard.slots[idx].inbox.push(msg);
+    shared.cv.notify_one();
 }
 
 fn ensure_region_inner(shared: &Arc<SharedScheduler>, coord: RegionCoord) -> Arc<RegionInbox> {
-    ensure_region_slot(shared, coord).0
-}
-
-fn ensure_region_slot(
-    shared: &Arc<SharedScheduler>,
-    coord: RegionCoord,
-) -> (Arc<RegionInbox>, usize) {
     let mut guard = shared.state.lock().expect("scheduler state poisoned");
     if let Some(&idx) = guard.coords.get(&coord) {
-        return (Arc::clone(&guard.slots[idx].inbox), idx);
+        return Arc::clone(&guard.slots[idx].inbox);
     }
+    let idx = insert_region_slot_locked(&mut guard, shared, coord);
+    shared.cv.notify_one();
+    Arc::clone(&guard.slots[idx].inbox)
+}
 
+fn insert_region_slot_locked(
+    guard: &mut SchedulerState,
+    shared: &Arc<SharedScheduler>,
+    coord: RegionCoord,
+) -> usize {
     let inbox = Arc::new(RegionInbox::new());
     let router: Arc<dyn RegionRouter> = Arc::new(HubRouter {
         sched: Arc::downgrade(shared),
@@ -140,6 +162,10 @@ fn ensure_region_slot(
         command_runtime: Arc::clone(&shared.command_runtime),
         recipes: Arc::clone(&shared.recipes),
         pack: Arc::clone(&shared.pack),
+        pack_epoch: Arc::clone(&shared.pack_epoch),
+        cached_pack_epoch: 0,
+        cached_pack: None,
+        cached_recipes: None,
         maps: Arc::clone(&shared.maps),
         router,
         metrics: Arc::clone(&shared.metrics),
@@ -150,13 +176,12 @@ fn ensure_region_slot(
     guard.coords.insert(coord, idx);
     guard.slots.push(SlotEntry {
         coord,
-        inbox: Arc::clone(&inbox),
+        inbox,
         world: Some(world),
         parked: false,
     });
     guard.due.push(Reverse((Instant::now(), idx)));
-    shared.cv.notify_one();
-    (inbox, idx)
+    idx
 }
 
 /// Multi-core region scheduler managing all spatial `RegionWorld` instances.
@@ -186,6 +211,11 @@ impl RegionScheduler {
     ) -> Self {
         let recipes_lock = Arc::new(RwLock::new(Arc::clone(&pack.recipes)));
         let pack_lock = Arc::new(RwLock::new(pack));
+        let worker_total = if cfg.mode == ThreadingMode::Regional {
+            cfg.tick_threads.max(1)
+        } else {
+            0
+        };
         let shared = Arc::new(SharedScheduler {
             state: Mutex::new(SchedulerState {
                 coords: BTreeMap::new(),
@@ -195,6 +225,8 @@ impl RegionScheduler {
             cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             sprint_mode: AtomicBool::new(false),
+            finished_workers: AtomicUsize::new(0),
+            worker_total,
             cfg,
             server_view_distance,
             entity_broadcast_pct,
@@ -205,6 +237,7 @@ impl RegionScheduler {
             command_runtime,
             recipes: Arc::clone(&recipes_lock),
             pack: Arc::clone(&pack_lock),
+            pack_epoch: Arc::new(AtomicU64::new(1)),
             maps,
             world_seed,
             spawn_pos,
@@ -215,12 +248,11 @@ impl RegionScheduler {
 
         let mut workers = Vec::new();
         if cfg.mode == ThreadingMode::Regional {
-            let count = cfg.tick_threads.max(1);
-            for i in 0..count {
+            for i in 0..worker_total {
                 let s = Arc::clone(&shared);
                 let h = thread::Builder::new()
                     .name(format!("lux-tick-{i}"))
-                    .stack_size(8 * 1024 * 1024)
+                    .stack_size(2 * 1024 * 1024)
                     .spawn(move || tick_worker_loop(&s))
                     .expect("spawn lux-tick worker");
                 workers.push(h);
@@ -260,11 +292,13 @@ impl RegionScheduler {
 
     pub fn set_recipes(&self, recipes: Arc<RecipeBook>) {
         *self.shared.recipes.write().expect("recipes lock poisoned") = recipes;
+        self.shared.pack_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_pack(&self, pack: Arc<VanillaPack>) {
         *self.shared.recipes.write().expect("recipes lock poisoned") = Arc::clone(&pack.recipes);
         *self.shared.pack.write().expect("pack lock poisoned") = pack;
+        self.shared.pack_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub fn region_count(&self) -> usize {
@@ -310,9 +344,7 @@ impl RegionScheduler {
     }
 
     pub fn send_to_region(&self, coord: RegionCoord, msg: RegionMsg) {
-        let (inbox, idx) = ensure_region_slot(&self.shared, coord);
-        inbox.push(msg);
-        unpark_region_slot(&self.shared, idx);
+        dispatch_to_region(&self.shared, coord, msg, true);
     }
 
     /// Runs one tick across all regions synchronously on the caller's thread (`ThreadingMode::Sequential`
@@ -354,13 +386,17 @@ impl RegionScheduler {
             let _g = self.shared.state.lock().expect("scheduler state poisoned");
             self.shared.cv.notify_all();
         }
-        // Wait until no worker holds any slot's `RegionWorld`
+        // Wait until no worker holds any slot's `RegionWorld` (or all workers have exited)
         loop {
             let busy = {
                 let guard = self.shared.state.lock().expect("scheduler state poisoned");
                 guard.slots.iter().any(|s| s.world.is_none())
             };
-            if !busy {
+            if !busy
+                || (self.shared.worker_total > 0
+                    && self.shared.finished_workers.load(Ordering::Acquire)
+                        >= self.shared.worker_total)
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -391,6 +427,14 @@ impl Drop for RegionScheduler {
 }
 
 fn tick_worker_loop(shared: &SharedScheduler) {
+    struct WorkerExitGuard<'a>(&'a SharedScheduler);
+    impl Drop for WorkerExitGuard<'_> {
+        fn drop(&mut self) {
+            self.0.finished_workers.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    let _exit_guard = WorkerExitGuard(shared);
+
     loop {
         let popped = {
             let mut guard = shared.state.lock().expect("scheduler state poisoned");
@@ -452,7 +496,9 @@ fn tick_worker_loop(shared: &SharedScheduler) {
             guard.slots[idx].parked = true;
         } else {
             guard.due.push(Reverse((next_deadline, idx)));
-            shared.cv.notify_one();
+            if next_deadline <= now && guard.due.len() > 1 {
+                shared.cv.notify_one();
+            }
         }
     }
 }

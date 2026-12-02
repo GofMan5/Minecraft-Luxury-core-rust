@@ -21,6 +21,10 @@ pub enum Inbound {
         transferred: bool,
     },
     Packet(ServerboundPacket),
+    PlayPacket {
+        seq: u64,
+        packet: Box<lux_protocol::packets::play::Serverbound>,
+    },
     Disconnected(Box<Component>),
 }
 
@@ -95,6 +99,9 @@ impl PacketProcessor {
                     server.start_configuration(cref, make_initial_cookie(profile, transferred));
                 }
                 Inbound::Packet(pkt) => server.handle_packet(&cref, pkt, now),
+                Inbound::PlayPacket { seq, packet } => {
+                    server.handle_play_packet(&cref, seq, ServerboundPacket::Play(packet), now)
+                }
                 Inbound::Disconnected(reason) => {
                     server.handle_disconnection(&cref, *reason);
                     self.connections

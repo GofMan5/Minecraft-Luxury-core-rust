@@ -96,6 +96,7 @@ pub struct SimEntity {
     pub entity: Entity,
     pub kind: SimEntityKind,
     pub cached_snapshot: Option<Arc<EntitySnapshot>>,
+    pub last_pub_sig: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +132,7 @@ impl SimEntity {
             entity,
             kind,
             cached_snapshot: None,
+            last_pub_sig: u64::MAX,
         }
     }
 
@@ -141,6 +143,7 @@ impl SimEntity {
             entity,
             kind: SimEntityKind::Mob(Box::new(mob)),
             cached_snapshot: None,
+            last_pub_sig: u64::MAX,
         }
     }
 
@@ -818,9 +821,13 @@ impl SimEntity {
     /// Publishes an updated snapshot to `dir` ONLY when pose or metadata actually changed,
     /// skipping String/Vec allocations and directory write locks for stationary entities.
     pub fn publish_snapshot(&mut self, dir: &ShardedEntityDirectory) {
-        let (y_head_rot, health) = match &self.kind {
-            SimEntityKind::Mob(m) => (m.living.y_head_rot, m.living.health),
-            _ => (self.entity.y_rot, 1.0),
+        let (y_head_rot, health, mob_sig) = match &self.kind {
+            SimEntityKind::Mob(m) => (
+                m.living.y_head_rot,
+                m.living.health,
+                Some(m.sync_data_signature()),
+            ),
+            _ => (self.entity.y_rot, 1.0, None),
         };
         if let Some(prev) = &self.cached_snapshot
             && prev.pos == self.entity.pos
@@ -834,13 +841,21 @@ impl SimEntity {
             && (prev.health - health).abs() <= 1.0e-5
             && prev.custom_name == self.entity.custom_name
             && prev.tags == self.entity.tags
-            && prev.sim_data == self.metadata_entries()
         {
-            return;
+            if let Some(sig) = mob_sig {
+                if sig == self.last_pub_sig {
+                    return;
+                }
+            } else if prev.sim_data == self.metadata_entries() {
+                return;
+            }
         }
         let arc = Arc::new(self.to_snapshot());
         dir.upsert_arc(Arc::clone(&arc));
         self.cached_snapshot = Some(arc);
+        if let Some(sig) = mob_sig {
+            self.last_pub_sig = sig;
+        }
     }
 
     pub fn to_snapshot(&self) -> EntitySnapshot {

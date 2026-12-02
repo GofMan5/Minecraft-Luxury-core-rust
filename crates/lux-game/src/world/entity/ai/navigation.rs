@@ -75,6 +75,15 @@ impl MoveControl {
         let Some(target) = self.wanted else {
             return;
         };
+        if !target.x.is_finite()
+            || !target.y.is_finite()
+            || !target.z.is_finite()
+            || !cur_pos.x.is_finite()
+            || !cur_pos.z.is_finite()
+        {
+            self.wanted = None;
+            return;
+        }
         let dx = target.x - cur_pos.x;
         let dy = target.y - cur_pos.y;
         let dz = target.z - cur_pos.z;

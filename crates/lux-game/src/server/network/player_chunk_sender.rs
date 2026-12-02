@@ -108,6 +108,13 @@ impl PlayerChunkSender {
             return;
         }
 
+        let can_send = self.unacknowledged_batches < self.max_unacknowledged_batches;
+        if !can_send
+            && (pool.worker_count() == 0 || self.pending.iter().all(|k| self.scheduled.contains(k)))
+        {
+            return;
+        }
+
         let mut pending_positions: Vec<ChunkPos> =
             self.pending.iter().map(|&k| ChunkPos::unpack(k)).collect();
         pending_positions
@@ -128,7 +135,7 @@ impl PlayerChunkSender {
             }
         }
 
-        if self.unacknowledged_batches >= self.max_unacknowledged_batches {
+        if !can_send {
             return;
         }
 

@@ -214,6 +214,24 @@ impl PlayerList {
     }
 
     pub fn remove(&mut self, uuid: Uuid, entity_id: i32, name: &str) {
+        self.remove_for_conn(None, uuid, entity_id, name);
+    }
+
+    /// Removes `uuid` from `PlayerList`, ignoring stale disconnect events whose `conn_id`
+    /// no longer matches an active duplicate reconnect.
+    pub fn remove_for_conn(
+        &mut self,
+        expected_conn_id: Option<ConnId>,
+        uuid: Uuid,
+        entity_id: i32,
+        name: &str,
+    ) {
+        if let Some(cid) = expected_conn_id
+            && let Some(cur) = self.players.get(&uuid)
+            && cur.conn_id != cid
+        {
+            return;
+        }
         if let Some(removed) = self.players.shift_remove(&uuid) {
             self.by_conn.shift_remove(&removed.conn_id);
 
@@ -563,10 +581,12 @@ pub fn place_new_player(
 
     conn.resume_flushing();
 
-    // Transfer player ownership to its spawn RegionWorld
+    // Transfer player ownership to its spawn RegionWorld BEFORE switching IO thread's route.
+    let mut sp = sp;
+    sp.next_play_seq = conn.common().current_play_seq() + 1;
     let coord = RegionCoord::from_chunk(spawn_chunk, region_shift);
-    conn.common().set_region(coord.rx, coord.rz);
     scheduler.send_to_region(coord, RegionMsg::SpawnPlayer(Box::new(sp)));
+    conn.common().set_region(coord.rx, coord.rz);
 
     // Keep reference to RegionWorld type clean
     let _ = std::mem::size_of::<Arc<RegionWorld>>();
