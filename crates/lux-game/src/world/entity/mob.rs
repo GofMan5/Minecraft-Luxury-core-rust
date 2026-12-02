@@ -886,6 +886,18 @@ impl MobState {
         candidates: &[AiTargetCandidate],
         breed_mates: &[AiBreedCandidate],
     ) -> AiTickOutcome {
+        let mut reader = ChunkBlockReader::new(chunks);
+        self.tick_with_reader(&mut reader, poi, day_time, candidates, breed_mates)
+    }
+
+    pub fn tick_with_reader(
+        &mut self,
+        reader: &mut ChunkBlockReader<'_>,
+        poi: &mut PoiManager,
+        day_time: i64,
+        candidates: &[AiTargetCandidate],
+        breed_mates: &[AiBreedCandidate],
+    ) -> AiTickOutcome {
         let mut out = AiTickOutcome::default();
         self.ticks_lived += 1;
 
@@ -928,8 +940,8 @@ impl MobState {
                     mth::floor(self.living.entity.pos.y + self.species.height * 0.5),
                     mth::floor(self.living.entity.pos.z),
                 );
-                let in_water = is_water_state(chunks.get_block_state_at(bp));
-                if !in_water && chunks.get_sky_light(bp.offset(0, 1, 0)) >= 15 {
+                let in_water = is_water_state(reader.get_block_state_at(bp));
+                if !in_water && reader.get_sky_light_at(bp.offset(0, 1, 0)) >= 15 {
                     self.remaining_fire_ticks = self.remaining_fire_ticks.max(80);
                 }
             }
@@ -953,14 +965,14 @@ impl MobState {
             mth::floor(self.living.entity.pos.y),
             mth::floor(self.living.entity.pos.z),
         );
-        let in_water = is_water_state(chunks.get_block_state_at(cur_bp));
+        let in_water = is_water_state(reader.get_block_state_at(cur_bp));
 
         // AI update (Brain + GoalSelector + Navigation)
         if self.ai_enabled && !self.sitting {
             if self.brain.enabled {
-                self.tick_brain(chunks, poi, day_time, candidates, &mut out);
+                self.tick_brain(reader, poi, day_time, candidates, &mut out);
             }
-            self.tick_goals(chunks, cur_bp, in_water, candidates, breed_mates, &mut out);
+            self.tick_goals(reader, cur_bp, in_water, candidates, breed_mates, &mut out);
             if out.creeper_explode {
                 self.living.dead = true;
                 return out;
@@ -987,12 +999,12 @@ impl MobState {
             self.living.entity.delta_movement.y -= if in_water { 0.02 } else { 0.08 };
         }
         let aabb = self.bounding_box();
-        let moved = Entity::collide_movement(
+        let moved = Entity::collide_movement_with_reader(
             aabb,
             self.living.entity.delta_movement,
             0.5,
             self.living.entity.on_ground,
-            chunks,
+            reader,
         );
         let hit_horiz = (moved.x - self.living.entity.delta_movement.x).abs() > 1.0e-5
             || (moved.z - self.living.entity.delta_movement.z).abs() > 1.0e-5;
@@ -1024,7 +1036,7 @@ impl MobState {
 
     fn tick_brain(
         &mut self,
-        chunks: &ShardedChunkStore,
+        reader: &mut ChunkBlockReader<'_>,
         poi: &mut PoiManager,
         day_time: i64,
         candidates: &[AiTargetCandidate],
@@ -1082,8 +1094,8 @@ impl MobState {
                 && self.nav.is_done()
                 && self.nav.recompute_cooldown <= 0
             {
-                self.nav.move_to_pos(
-                    chunks,
+                self.nav.move_to_pos_with_reader(
+                    reader,
                     self.living.entity.pos,
                     target_bp,
                     self.species.height as f32,
@@ -1099,7 +1111,7 @@ impl MobState {
 
     fn tick_goals(
         &mut self,
-        chunks: &ShardedChunkStore,
+        reader: &mut ChunkBlockReader<'_>,
         cur_bp: BlockPos,
         in_water: bool,
         candidates: &[AiTargetCandidate],
@@ -1111,17 +1123,17 @@ impl MobState {
         let follow_sq = self.species.follow_range * self.species.follow_range;
         let has_player_candidate = candidates.iter().any(|c| c.is_player && !c.dead);
 
-        // Validate current attack target
-        if let Some(tid) = self.target_entity_id {
-            let valid = candidates.iter().any(|c| {
+        // Validate current attack target once and cache reference for downstream goals
+        let mut current_target = self.target_entity_id.and_then(|tid| {
+            candidates.iter().find(|c| {
                 c.entity_id == tid
                     && !c.dead
                     && !matches!(c.game_mode, GameType::Creative | GameType::Spectator)
                     && c.pos.distance_to_sqr(&my_pos) <= follow_sq * 1.4
-            });
-            if !valid {
-                self.target_entity_id = None;
-            }
+            })
+        });
+        if self.target_entity_id.is_some() && current_target.is_none() {
+            self.target_entity_id = None;
         }
 
         let slot_count = self.goals.slots.len();
@@ -1145,7 +1157,7 @@ impl MobState {
                         false
                     } else {
                         found_attack_target = find_best_target(
-                            chunks,
+                            reader,
                             my_pos,
                             my_eye,
                             follow_sq,
@@ -1157,15 +1169,8 @@ impl MobState {
                     }
                 }
                 GoalKind::CreeperSwell => {
-                    if self.swell_dir > 0 {
-                        true
-                    } else if let Some(tid) = self.target_entity_id
-                        && let Some(t) = candidates.iter().find(|c| c.entity_id == tid)
-                    {
-                        t.pos.distance_to_sqr(&my_pos) < 9.0
-                    } else {
-                        false
-                    }
+                    self.swell_dir > 0
+                        || current_target.is_some_and(|t| t.pos.distance_to_sqr(&my_pos) < 9.0)
                 }
                 GoalKind::Panic { .. } => self.hurt_by_ticks > 0,
                 GoalKind::Breed { .. } => {
@@ -1242,27 +1247,27 @@ impl MobState {
                 }
                 GoalKind::HurtByTarget => {
                     if let Some(hid) = self.hurt_by_entity_id
-                        && candidates.iter().any(|c| {
+                        && let Some(c) = candidates.iter().find(|c| {
                             c.entity_id == hid
                                 && !c.dead
                                 && !matches!(c.game_mode, GameType::Creative | GameType::Spectator)
                         })
                     {
                         self.target_entity_id = Some(hid);
+                        current_target = Some(c);
                     }
                 }
                 GoalKind::NearestAttackableTarget { .. } => {
                     if let Some(tid) = found_attack_target {
                         self.target_entity_id = Some(tid);
+                        current_target = candidates.iter().find(|c| c.entity_id == tid);
                     }
                 }
                 GoalKind::CreeperSwell => {
                     self.nav.stop();
                     self.move_ctrl.stop();
-                    let still_close = self
-                        .target_entity_id
-                        .and_then(|tid| candidates.iter().find(|c| c.entity_id == tid))
-                        .is_some_and(|t| t.pos.distance_to_sqr(&my_pos) <= 49.0);
+                    let still_close =
+                        current_target.is_some_and(|t| t.pos.distance_to_sqr(&my_pos) <= 49.0);
                     if still_close {
                         self.swell_dir = 1;
                         self.swell += 1;
@@ -1275,9 +1280,7 @@ impl MobState {
                     }
                 }
                 GoalKind::MeleeAttack { speed } => {
-                    if let Some(tid) = self.target_entity_id
-                        && let Some(t) = candidates.iter().find(|c| c.entity_id == tid)
-                    {
+                    if let Some(t) = current_target {
                         self.look_ctrl
                             .set_look_at(Vec3::new(t.pos.x, t.pos.y + 1.4, t.pos.z));
                         let d2 = t.pos.distance_to_sqr(&my_pos);
@@ -1287,8 +1290,8 @@ impl MobState {
                                 mth::floor(t.pos.y),
                                 mth::floor(t.pos.z),
                             );
-                            let _ = self.nav.move_to_pos(
-                                chunks,
+                            let _ = self.nav.move_to_pos_with_reader(
+                                reader,
                                 my_pos,
                                 tbp,
                                 self.species.height as f32,
@@ -1321,9 +1324,7 @@ impl MobState {
                     interval,
                     range,
                 } => {
-                    if let Some(tid) = self.target_entity_id
-                        && let Some(t) = candidates.iter().find(|c| c.entity_id == tid)
-                    {
+                    if let Some(t) = current_target {
                         let target_eye = Vec3::new(t.pos.x, t.pos.y + 1.3, t.pos.z);
                         self.look_ctrl.set_look_at(target_eye);
                         let d2 = t.pos.distance_to_sqr(&my_pos);
@@ -1334,8 +1335,8 @@ impl MobState {
                                 mth::floor(t.pos.y),
                                 mth::floor(t.pos.z),
                             );
-                            let _ = self.nav.move_to_pos(
-                                chunks,
+                            let _ = self.nav.move_to_pos_with_reader(
+                                reader,
                                 my_pos,
                                 tbp,
                                 self.species.height as f32,
@@ -1351,7 +1352,7 @@ impl MobState {
                         }
                         if d2 <= r2
                             && self.attack_cooldown <= 0
-                            && has_line_of_sight(chunks, my_eye, target_eye)
+                            && has_line_of_sight_with_reader(reader, my_eye, target_eye)
                         {
                             self.attack_cooldown = interval;
                             let dx = target_eye.x - my_eye.x;
@@ -1370,8 +1371,8 @@ impl MobState {
                         let ox = self.rng.next_int_between_inclusive(-6, 6);
                         let oz = self.rng.next_int_between_inclusive(-6, 6);
                         let dst = cur_bp.offset(ox, 0, oz);
-                        let _ = self.nav.move_to_pos(
-                            chunks,
+                        let _ = self.nav.move_to_pos_with_reader(
+                            reader,
                             my_pos,
                             dst,
                             self.species.height as f32,
@@ -1390,8 +1391,8 @@ impl MobState {
                         self.look_ctrl
                             .set_look_at(Vec3::new(tp.x, tp.y + 1.5, tp.z));
                         if tp.distance_to_sqr(&my_pos) > 6.25 && self.nav.recompute_cooldown <= 0 {
-                            let _ = self.nav.move_to_pos(
-                                chunks,
+                            let _ = self.nav.move_to_pos_with_reader(
+                                reader,
                                 my_pos,
                                 BlockPos::new(mth::floor(tp.x), mth::floor(tp.y), mth::floor(tp.z)),
                                 self.species.height as f32,
@@ -1415,8 +1416,8 @@ impl MobState {
                             out.consume_love_partner = Some(mate_id);
                             out.spawn_baby_species = Some((self.species.id, my_pos));
                         } else if self.nav.recompute_cooldown <= 0 {
-                            let _ = self.nav.move_to_pos(
-                                chunks,
+                            let _ = self.nav.move_to_pos_with_reader(
+                                reader,
                                 my_pos,
                                 BlockPos::new(
                                     mth::floor(mate_pos.x),
@@ -1438,8 +1439,8 @@ impl MobState {
                         let ox = self.rng.next_int_between_inclusive(-8, 8);
                         let oz = self.rng.next_int_between_inclusive(-8, 8);
                         let dst = cur_bp.offset(ox, 0, oz);
-                        let _ = self.nav.move_to_pos(
-                            chunks,
+                        let _ = self.nav.move_to_pos_with_reader(
+                            reader,
                             my_pos,
                             dst,
                             self.species.height as f32,
@@ -1526,7 +1527,7 @@ impl MobState {
 }
 
 fn find_best_target(
-    chunks: &ShardedChunkStore,
+    reader: &mut ChunkBlockReader<'_>,
     my_pos: Vec3,
     my_eye: Vec3,
     follow_sq: f64,
@@ -1546,7 +1547,8 @@ fn find_best_target(
         if d2 > follow_sq || best.is_some_and(|(_, bd2)| d2 >= bd2) {
             continue;
         }
-        if has_line_of_sight(chunks, my_eye, Vec3::new(c.pos.x, c.pos.y + 1.4, c.pos.z)) {
+        if has_line_of_sight_with_reader(reader, my_eye, Vec3::new(c.pos.x, c.pos.y + 1.4, c.pos.z))
+        {
             best = Some((c.entity_id, d2));
         }
     }
@@ -1603,5 +1605,14 @@ fn find_love_mate(
 
 pub fn has_line_of_sight(chunks: &ShardedChunkStore, from: Vec3, to: Vec3) -> bool {
     let mut reader = ChunkBlockReader::new(chunks);
+    has_line_of_sight_with_reader(&mut reader, from, to)
+}
+
+#[inline]
+pub fn has_line_of_sight_with_reader(
+    reader: &mut ChunkBlockReader<'_>,
+    from: Vec3,
+    to: Vec3,
+) -> bool {
     raycast_boxes(|p| collision_boxes(reader.get_block_state_at(p)), from, to).is_none()
 }

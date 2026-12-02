@@ -60,9 +60,30 @@ pub fn init_chunk_light(chunk: &mut LevelChunk) {
 
     // Find highest section containing any block with light_dampening > 0 (above that everything is pure sky 15)
     let mut highest_opaque_sec: isize = -1;
+    let mut sec_air = [false; OVERWORLD_SECTIONS];
+    let mut sec_all_opaque = [false; OVERWORLD_SECTIONS];
     for (idx, sec) in chunk.sections.iter().enumerate().rev() {
-        if !sec.has_only_air() && sec.any_block_state_matches(|st| light_dampening(st) > 0) {
+        let only_air = sec.has_only_air();
+        if idx < OVERWORLD_SECTIONS {
+            sec_air[idx] = only_air;
+        }
+        if !only_air && sec.any_block_state_matches(|st| light_dampening(st) > 0) {
             highest_opaque_sec = idx as isize;
+            if idx < OVERWORLD_SECTIONS
+                && !sec.any_block_state_matches(|st| light_dampening(st) < 15)
+            {
+                sec_all_opaque[idx] = true;
+            }
+            for below in 0..idx {
+                let bsec = &chunk.sections[below];
+                let b_air = bsec.has_only_air();
+                if below < OVERWORLD_SECTIONS {
+                    sec_air[below] = b_air;
+                    if !b_air && !bsec.any_block_state_matches(|st| light_dampening(st) < 15) {
+                        sec_all_opaque[below] = true;
+                    }
+                }
+            }
             break;
         }
     }
@@ -84,6 +105,7 @@ pub fn init_chunk_light(chunk: &mut LevelChunk) {
     let mut block_bfs: VecDeque<(usize, i32, usize, u8)> = VecDeque::new();
 
     if scan_top_y >= min_y {
+        let scan_top_sec = highest_opaque_sec as usize;
         // Track lowest open skylight Y per column + highest non-opaque gaps below for overhangs
         let mut col_lowest_sky = [min_y; 256];
         let mut col_has_cavity_below = [false; 256];
@@ -93,30 +115,68 @@ pub fn init_chunk_light(chunk: &mut LevelChunk) {
                 let mut sky_val = 15u8;
                 let mut open_sky = true;
                 let mut lowest_open = scan_top_y + 1;
-                for y in (min_y..=scan_top_y).rev() {
-                    let state = chunk.get_block_state(x, y, z);
-                    let damp = light_dampening(state);
-                    if open_sky {
-                        if damp >= 15 {
-                            open_sky = false;
-                            sky_val = 0;
-                            lowest_open = y + 1;
-                        } else if damp > 0 {
-                            open_sky = false;
-                            sky_val = sky_val.saturating_sub(damp.max(1));
-                            lowest_open = y + 1;
+
+                for sec_idx in (0..=scan_top_sec).rev() {
+                    let sec_bot_y = min_y + (sec_idx as i32) * 16;
+                    let sec_top_y = (sec_bot_y + 15).min(scan_top_y);
+
+                    if sec_idx < OVERWORLD_SECTIONS
+                        && !open_sky
+                        && sky_val == 0
+                        && sec_all_opaque[sec_idx]
+                    {
+                        continue;
+                    }
+                    if sec_idx < OVERWORLD_SECTIONS && sec_air[sec_idx] {
+                        if open_sky {
+                            if chunk.light.sky[sec_idx + 1].is_some() {
+                                for y in (sec_bot_y..=sec_top_y).rev() {
+                                    chunk.light.set_sky(min_y, x, y, z, 15);
+                                }
+                            }
+                        } else {
+                            col_has_cavity_below[z * 16 + x] = true;
+                            for y in (sec_bot_y..=sec_top_y).rev() {
+                                sky_val = sky_val.saturating_sub(1);
+                                if sky_val > 0 {
+                                    chunk.light.set_sky(min_y, x, y, z, sky_val);
+                                    if sky_val > 1 {
+                                        sky_bfs.push_back((x, y, z, sky_val));
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
                         }
-                    } else if damp >= 15 {
-                        sky_val = 0;
-                    } else {
-                        col_has_cavity_below[z * 16 + x] = true;
-                        sky_val = sky_val.saturating_sub(damp.max(1));
+                        continue;
                     }
 
-                    if sky_val > 0 {
-                        chunk.light.set_sky(min_y, x, y, z, sky_val);
-                        if !open_sky && sky_val > 1 {
-                            sky_bfs.push_back((x, y, z, sky_val));
+                    let sec = &chunk.sections[sec_idx];
+                    for y in (sec_bot_y..=sec_top_y).rev() {
+                        let state = sec.get_block_state(x as u32, (y - sec_bot_y) as u32, z as u32);
+                        let damp = light_dampening(state);
+                        if open_sky {
+                            if damp >= 15 {
+                                open_sky = false;
+                                sky_val = 0;
+                                lowest_open = y + 1;
+                            } else if damp > 0 {
+                                open_sky = false;
+                                sky_val = sky_val.saturating_sub(damp.max(1));
+                                lowest_open = y + 1;
+                            }
+                        } else if damp >= 15 {
+                            sky_val = 0;
+                        } else {
+                            col_has_cavity_below[z * 16 + x] = true;
+                            sky_val = sky_val.saturating_sub(damp.max(1));
+                        }
+
+                        if sky_val > 0 {
+                            chunk.light.set_sky(min_y, x, y, z, sky_val);
+                            if !open_sky && sky_val > 1 {
+                                sky_bfs.push_back((x, y, z, sky_val));
+                            }
                         }
                     }
                 }

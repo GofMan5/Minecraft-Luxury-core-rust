@@ -961,12 +961,11 @@ impl ShardedChunkStore {
     }
 }
 
-/// Thread-local stack cache for chunk-local block lookups, eliminating repeated
-/// `RwLock::read` + `Arc::clone` traffic during entity collision & AI ticks.
+/// Thread-local stack 8-slot direct-mapped cache for chunk-local block & sky-light lookups,
+/// eliminating repeated `RwLock::read` + `Arc::clone` traffic across entities & pathfinding.
 pub struct ChunkBlockReader<'a> {
     store: &'a ShardedChunkStore,
-    last_pos: ChunkPos,
-    last_chunk: Option<Arc<PreparedChunk>>,
+    slots: [Option<(i64, Arc<PreparedChunk>)>; 8],
 }
 
 impl<'a> ChunkBlockReader<'a> {
@@ -974,18 +973,25 @@ impl<'a> ChunkBlockReader<'a> {
     pub fn new(store: &'a ShardedChunkStore) -> Self {
         Self {
             store,
-            last_pos: ChunkPos::new(i32::MAX, i32::MAX),
-            last_chunk: None,
+            slots: std::array::from_fn(|_| None),
         }
     }
 
     #[inline]
+    fn slot_idx(cp: ChunkPos) -> usize {
+        (cp.x.wrapping_mul(3) ^ cp.z) as usize & 7
+    }
+
+    #[inline]
     pub fn get_chunk(&mut self, cp: ChunkPos) -> &Arc<PreparedChunk> {
-        if self.last_chunk.is_none() || self.last_pos != cp {
-            self.last_pos = cp;
-            self.last_chunk = Some(self.store.get_or_build_sync(cp));
+        let key = cp.as_long();
+        let idx = Self::slot_idx(cp);
+        let hit = matches!(&self.slots[idx], Some((k, _)) if *k == key);
+        if !hit {
+            let chunk = self.store.get_or_build_sync(cp);
+            self.slots[idx] = Some((key, chunk));
         }
-        self.last_chunk.as_ref().expect("cached chunk present")
+        &self.slots[idx].as_ref().expect("cached chunk present").1
     }
 
     #[inline]
@@ -995,5 +1001,17 @@ impl<'a> ChunkBlockReader<'a> {
         ready
             .chunk
             .get_block_state((pos.x & 15) as usize, pos.y, (pos.z & 15) as usize)
+    }
+
+    #[inline]
+    pub fn get_sky_light_at(&mut self, pos: BlockPos) -> u8 {
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        let ready = self.get_chunk(cp);
+        ready.chunk.light.get_sky(
+            ready.chunk.min_y,
+            (pos.x & 15) as usize,
+            pos.y,
+            (pos.z & 15) as usize,
+        )
     }
 }

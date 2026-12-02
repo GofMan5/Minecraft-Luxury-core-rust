@@ -5,6 +5,7 @@
 
 pub mod path;
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -17,6 +18,17 @@ use crate::world::level::block_state_props::{
     block_name, collision_boxes, get_state_property, is_air, is_lava_state, is_water_state,
 };
 use path::{BlockPathType, Path};
+
+#[derive(Default)]
+struct PathFinderScratch {
+    nodes: Vec<(BlockPos, f32, f32, Option<usize>, bool)>,
+    by_pos: IndexMap<BlockPos, usize>,
+    heap: BinaryHeap<HeapEntry>,
+}
+
+thread_local! {
+    static PF_SCRATCH: RefCell<PathFinderScratch> = RefCell::new(PathFinderScratch::default());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct HeapEntry {
@@ -171,146 +183,179 @@ impl PathFinder {
         reach_dist: i32,
     ) -> Option<Path> {
         let mut reader = ChunkBlockReader::new(chunks);
+        self.find_path_with_reader(
+            &mut reader,
+            start,
+            target,
+            mob_height,
+            can_swim,
+            avoid_water,
+            reach_dist,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_path_with_reader(
+        &self,
+        reader: &mut ChunkBlockReader<'_>,
+        start: BlockPos,
+        target: BlockPos,
+        mob_height: f32,
+        can_swim: bool,
+        avoid_water: bool,
+        reach_dist: i32,
+    ) -> Option<Path> {
         let height_blocks = mth::ceil(f64::from(mob_height)).max(1);
-        let start_node = Self::snap_to_floor(&mut reader, start, 2)?;
+        let start_node = Self::snap_to_floor(reader, start, 2)?;
         let h0 = Self::heuristic(start_node, target);
 
-        let mut nodes: Vec<(BlockPos, f32, f32, Option<usize>, bool)> = Vec::with_capacity(64);
-        let mut by_pos: IndexMap<BlockPos, usize> = IndexMap::with_capacity(64);
-        nodes.push((start_node, 0.0, h0, None, false));
-        by_pos.insert(start_node, 0);
-
-        let mut heap = BinaryHeap::with_capacity(64);
-        heap.push(HeapEntry { idx: 0, f: h0 });
-
-        let mut best_idx = 0usize;
-        let mut best_h = h0;
-        let mut visited = 0usize;
-
-        while let Some(HeapEntry { idx, .. }) = heap.pop() {
-            if nodes[idx].4 {
-                continue;
-            }
-            nodes[idx].4 = true;
-            visited += 1;
-
-            let cur_pos = nodes[idx].0;
-            let cur_g = nodes[idx].1;
-            let dist_sq = (cur_pos.x - target.x).pow(2)
-                + (cur_pos.y - target.y).pow(2)
-                + (cur_pos.z - target.z).pow(2);
-            if dist_sq <= reach_dist * reach_dist {
-                best_idx = idx;
-                break;
-            }
-            if visited >= self.max_visited {
-                break;
+        PF_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let PathFinderScratch {
+                nodes,
+                by_pos,
+                heap,
+            } = &mut *sc;
+            nodes.clear();
+            by_pos.clear();
+            heap.clear();
+            if by_pos.capacity() > 1024 {
+                *by_pos = IndexMap::with_capacity(64);
             }
 
-            let cur_h = Self::heuristic(cur_pos, target);
-            if cur_h < best_h {
-                best_h = cur_h;
-                best_idx = idx;
-            }
+            nodes.push((start_node, 0.0, h0, None, false));
+            by_pos.insert(start_node, 0);
+            heap.push(HeapEntry { idx: 0, f: h0 });
 
-            let mut headroom_ok: Option<bool> = None;
+            let mut best_idx = 0usize;
+            let mut best_h = h0;
+            let mut visited = 0usize;
 
-            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let mut cand = None;
-                // Same level
-                let same = cur_pos.offset(dx, 0, dz);
-                if let Some(pt) = is_standable_cached(&mut reader, same, height_blocks, can_swim) {
-                    cand = Some((same, pt));
-                } else {
-                    // Step up 1 block (needs headroom above cur_pos)
-                    let ok = *headroom_ok.get_or_insert_with(|| {
-                        matches!(
-                            block_path_type_cached(
-                                &mut reader,
-                                cur_pos.offset(0, height_blocks, 0),
-                            ),
-                            BlockPathType::Open | BlockPathType::DoorOpen | BlockPathType::Water
-                        )
-                    });
-                    let up = cur_pos.offset(dx, 1, dz);
-                    if ok
-                        && let Some(pt) =
-                            is_standable_cached(&mut reader, up, height_blocks, can_swim)
-                    {
-                        cand = Some((up, pt));
-                    } else if matches!(
-                        block_path_type_cached(&mut reader, same),
-                        BlockPathType::Open | BlockPathType::Water
-                    ) {
-                        // Drop up to max_fall_distance
-                        for drop in 1..=self.max_fall_distance {
-                            let dpos = cur_pos.offset(dx, -drop, dz);
-                            if let Some(pt) =
-                                is_standable_cached(&mut reader, dpos, height_blocks, can_swim)
-                            {
-                                cand = Some((dpos, pt));
-                                break;
-                            }
-                            if !matches!(
-                                block_path_type_cached(&mut reader, dpos),
-                                BlockPathType::Open | BlockPathType::Water
-                            ) {
-                                break;
+            while let Some(HeapEntry { idx, .. }) = heap.pop() {
+                if nodes[idx].4 {
+                    continue;
+                }
+                nodes[idx].4 = true;
+                visited += 1;
+
+                let cur_pos = nodes[idx].0;
+                let cur_g = nodes[idx].1;
+                let dist_sq = (cur_pos.x - target.x).pow(2)
+                    + (cur_pos.y - target.y).pow(2)
+                    + (cur_pos.z - target.z).pow(2);
+                if dist_sq <= reach_dist * reach_dist {
+                    best_idx = idx;
+                    break;
+                }
+                if visited >= self.max_visited {
+                    break;
+                }
+
+                let cur_h = Self::heuristic(cur_pos, target);
+                if cur_h < best_h {
+                    best_h = cur_h;
+                    best_idx = idx;
+                }
+
+                let mut headroom_ok: Option<bool> = None;
+
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let mut cand = None;
+                    let same = cur_pos.offset(dx, 0, dz);
+                    if let Some(pt) = is_standable_cached(reader, same, height_blocks, can_swim) {
+                        cand = Some((same, pt));
+                    } else {
+                        let ok =
+                            *headroom_ok.get_or_insert_with(|| {
+                                matches!(
+                                    block_path_type_cached(
+                                        reader,
+                                        cur_pos.offset(0, height_blocks, 0),
+                                    ),
+                                    BlockPathType::Open
+                                        | BlockPathType::DoorOpen
+                                        | BlockPathType::Water
+                                )
+                            });
+                        let up = cur_pos.offset(dx, 1, dz);
+                        if ok
+                            && let Some(pt) =
+                                is_standable_cached(reader, up, height_blocks, can_swim)
+                        {
+                            cand = Some((up, pt));
+                        } else if matches!(
+                            block_path_type_cached(reader, same),
+                            BlockPathType::Open | BlockPathType::Water
+                        ) {
+                            for drop in 1..=self.max_fall_distance {
+                                let dpos = cur_pos.offset(dx, -drop, dz);
+                                if let Some(pt) =
+                                    is_standable_cached(reader, dpos, height_blocks, can_swim)
+                                {
+                                    cand = Some((dpos, pt));
+                                    break;
+                                }
+                                if !matches!(
+                                    block_path_type_cached(reader, dpos),
+                                    BlockPathType::Open | BlockPathType::Water
+                                ) {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
 
-                let Some((npos, pt)) = cand else {
-                    continue;
-                };
-                if avoid_water && pt == BlockPathType::Water {
-                    // still allowed with penalty, handled by malus
-                }
-                let step_cost = 1.0
-                    + if avoid_water && pt == BlockPathType::Water {
-                        8.0
-                    } else {
-                        pt.malus().max(0.0)
+                    let Some((npos, pt)) = cand else {
+                        continue;
                     };
-                let ng = cur_g + step_cost;
-                let nh = Self::heuristic(npos, target);
-                let nf = ng + nh;
-
-                if let Some(&existing_idx) = by_pos.get(&npos) {
-                    if !nodes[existing_idx].4 && ng < nodes[existing_idx].1 {
-                        nodes[existing_idx].1 = ng;
-                        nodes[existing_idx].2 = nf;
-                        nodes[existing_idx].3 = Some(idx);
-                        heap.push(HeapEntry {
-                            idx: existing_idx,
-                            f: nf,
-                        });
+                    if avoid_water && pt == BlockPathType::Water {
+                        // penalty applied below via step_cost
                     }
-                } else {
-                    let nidx = nodes.len();
-                    nodes.push((npos, ng, nf, Some(idx), false));
-                    by_pos.insert(npos, nidx);
-                    heap.push(HeapEntry { idx: nidx, f: nf });
+                    let step_cost = 1.0
+                        + if avoid_water && pt == BlockPathType::Water {
+                            8.0
+                        } else {
+                            pt.malus().max(0.0)
+                        };
+                    let ng = cur_g + step_cost;
+                    let nh = Self::heuristic(npos, target);
+                    let nf = ng + nh;
+
+                    if let Some(&existing_idx) = by_pos.get(&npos) {
+                        if !nodes[existing_idx].4 && ng < nodes[existing_idx].1 {
+                            nodes[existing_idx].1 = ng;
+                            nodes[existing_idx].2 = nf;
+                            nodes[existing_idx].3 = Some(idx);
+                            heap.push(HeapEntry {
+                                idx: existing_idx,
+                                f: nf,
+                            });
+                        }
+                    } else {
+                        let nidx = nodes.len();
+                        nodes.push((npos, ng, nf, Some(idx), false));
+                        by_pos.insert(npos, nidx);
+                        heap.push(HeapEntry { idx: nidx, f: nf });
+                    }
                 }
             }
-        }
 
-        let mut rev = Vec::new();
-        let mut cur = Some(best_idx);
-        while let Some(i) = cur {
-            rev.push(nodes[i].0);
-            cur = nodes[i].3;
-        }
-        rev.reverse();
-        if rev.len() <= 1 && rev.first().copied() != Some(target) {
-            return None;
-        }
-        let end_pos = *rev.last()?;
-        let reaches = (end_pos.x - target.x).abs() <= reach_dist
-            && (end_pos.z - target.z).abs() <= reach_dist
-            && (end_pos.y - target.y).abs() <= reach_dist + 1;
-        Some(Path::new(rev, target, reaches))
+            let mut rev = Vec::new();
+            let mut cur = Some(best_idx);
+            while let Some(i) = cur {
+                rev.push(nodes[i].0);
+                cur = nodes[i].3;
+            }
+            rev.reverse();
+            if rev.len() <= 1 && rev.first().copied() != Some(target) {
+                return None;
+            }
+            let end_pos = *rev.last()?;
+            let reaches = (end_pos.x - target.x).abs() <= reach_dist
+                && (end_pos.z - target.z).abs() <= reach_dist
+                && (end_pos.y - target.y).abs() <= reach_dist + 1;
+            Some(Path::new(rev, target, reaches))
+        })
     }
 
     fn snap_to_floor(

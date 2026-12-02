@@ -1,9 +1,22 @@
 //! Compressed-packet envelope (docs/protocol/01-connection-login.md §3).
 
-use std::io::{Read, Write};
+use std::cell::RefCell;
+use std::io::Read;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use flate2::Compression;
+use flate2::{Compression, FlushCompress, Status};
+
+struct DeflateScratch {
+    comp: flate2::Compress,
+    out: Vec<u8>,
+}
+
+thread_local! {
+    static ZLIB_COMPRESS: RefCell<DeflateScratch> = RefCell::new(DeflateScratch {
+        comp: flate2::Compress::new(Compression::default(), true),
+        out: Vec::with_capacity(16_384),
+    });
+}
 
 use crate::codec::{read_varint, write_varint};
 use crate::frame::FrameError;
@@ -32,11 +45,47 @@ pub fn compress_into(
     Ok(())
 }
 
-/// zlib stream (RFC 1950) at the default level.
+/// zlib stream (RFC 1950) at the default level, reusing a per-thread compressor and returning an
+/// exact-sized `Bytes` without slack heap capacity.
 pub fn deflate(raw: &[u8]) -> Bytes {
-    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
-    e.write_all(raw).expect("writing to a Vec cannot fail");
-    e.finish().expect("writing to a Vec cannot fail").into()
+    ZLIB_COMPRESS.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let DeflateScratch { comp, out } = &mut *sc;
+        comp.reset();
+        out.clear();
+        let initial_need = (raw.len() / 8).clamp(256, 16_384);
+        if out.capacity() < initial_need {
+            out.reserve(initial_need - out.capacity());
+        }
+        loop {
+            if out.len() == out.capacity() {
+                let extra = raw
+                    .len()
+                    .saturating_sub(comp.total_in() as usize)
+                    .clamp(256, 32_768);
+                out.reserve(extra);
+            }
+            let prev_in = comp.total_in() as usize;
+            let status = comp
+                .compress_vec(&raw[prev_in..], out, FlushCompress::Finish)
+                .expect("zlib compress into Vec cannot fail");
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok | Status::BufError => {
+                    if out.len() == out.capacity() {
+                        out.reserve(out.capacity().max(256));
+                    } else if comp.total_in() as usize >= raw.len() {
+                        out.reserve(256);
+                    }
+                }
+            }
+        }
+        let res = Bytes::copy_from_slice(out);
+        if out.capacity() > 131_072 {
+            *out = Vec::with_capacity(16_384);
+        }
+        res
+    })
 }
 
 // port: net.minecraft.network.CompressionDecoder#decode h=7499926d

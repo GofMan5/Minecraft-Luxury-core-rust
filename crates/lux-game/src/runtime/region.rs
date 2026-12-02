@@ -616,12 +616,13 @@ impl RegionWorld {
             let sim_ids: Vec<i32> = self.entities.keys().copied().collect();
             let mut removed_sim = Vec::new();
             let mut handoff_sim = Vec::new();
+            let mut chunk_reader = crate::runtime::chunk_store::ChunkBlockReader::new(&self.chunks);
 
             for sid in sim_ids {
                 if let Some(ent) = self.entities.get_mut(&sid) {
                     if matches!(ent.kind, SimEntityKind::Mob(_)) {
-                        ent.tick_mob(
-                            &self.chunks,
+                        ent.tick_mob_with_reader(
+                            &mut chunk_reader,
                             &mut self.poi,
                             day_time,
                             &ai_targets,

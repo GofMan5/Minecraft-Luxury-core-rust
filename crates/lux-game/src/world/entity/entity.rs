@@ -103,11 +103,23 @@ impl Entity {
     /// `Entity#collide` + `Entity#move`: resolves voxel `VoxelShape` collisions across
     /// `Y -> X -> Z` (with `step_height` step-up), updating position, ground state, and collision flags.
     pub fn collide_movement(
-        mut start_aabb: lux_core::AABB,
+        start_aabb: lux_core::AABB,
         delta: Vec3,
         step_height: f64,
         on_ground: bool,
         chunks: &ShardedChunkStore,
+    ) -> Vec3 {
+        let mut reader = ChunkBlockReader::new(chunks);
+        Self::collide_movement_with_reader(start_aabb, delta, step_height, on_ground, &mut reader)
+    }
+
+    /// Cached variant sharing `reader` across entities in the same `RegionWorld` tick.
+    pub fn collide_movement_with_reader(
+        mut start_aabb: lux_core::AABB,
+        delta: Vec3,
+        step_height: f64,
+        on_ground: bool,
+        reader: &mut ChunkBlockReader<'_>,
     ) -> Vec3 {
         if delta.x == 0.0 && delta.y == 0.0 && delta.z == 0.0 {
             return Vec3::ZERO;
@@ -120,7 +132,6 @@ impl Entity {
         let min_bz = lux_jcompat::mth::floor(sweep.min_z) - 1;
         let max_bz = lux_jcompat::mth::floor(sweep.max_z) + 1;
 
-        let mut reader = ChunkBlockReader::new(chunks);
         let mut inline_buf: [(BlockPos, &'static [[f64; 6]]); 64] = [(BlockPos::ZERO, &[]); 64];
         let mut inline_len = 0usize;
         let mut extra_shapes: Vec<(BlockPos, &'static [[f64; 6]])> = Vec::new();

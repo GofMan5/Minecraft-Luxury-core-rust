@@ -5,7 +5,7 @@
 use lux_core::{BlockPos, Vec3};
 use lux_jcompat::mth;
 
-use crate::runtime::chunk_store::ShardedChunkStore;
+use crate::runtime::chunk_store::{ChunkBlockReader, ShardedChunkStore};
 use crate::world::level::pathfinder::PathFinder;
 use crate::world::level::pathfinder::path::Path;
 
@@ -134,14 +134,39 @@ impl PathNavigation {
         speed_modifier: f64,
         reach_dist: i32,
     ) -> bool {
+        let mut reader = ChunkBlockReader::new(chunks);
+        self.move_to_pos_with_reader(
+            &mut reader,
+            cur_pos,
+            target,
+            mob_height,
+            can_swim,
+            avoid_water,
+            speed_modifier,
+            reach_dist,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_to_pos_with_reader(
+        &mut self,
+        reader: &mut ChunkBlockReader<'_>,
+        cur_pos: Vec3,
+        target: BlockPos,
+        mob_height: f32,
+        can_swim: bool,
+        avoid_water: bool,
+        speed_modifier: f64,
+        reach_dist: i32,
+    ) -> bool {
         let start = BlockPos::new(
             mth::floor(cur_pos.x),
             mth::floor(cur_pos.y),
             mth::floor(cur_pos.z),
         );
         let pf = PathFinder::default();
-        if let Some(p) = pf.find_path(
-            chunks,
+        if let Some(p) = pf.find_path_with_reader(
+            reader,
             start,
             target,
             mob_height,

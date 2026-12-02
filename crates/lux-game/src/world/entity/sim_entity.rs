@@ -13,7 +13,7 @@ use lux_protocol::packets::common::HumanoidArm;
 use lux_protocol::packets::play::{EntityDataEntry, EntityDataValue};
 use uuid::Uuid;
 
-use crate::runtime::chunk_store::ShardedChunkStore;
+use crate::runtime::chunk_store::{ChunkBlockReader, ShardedChunkStore};
 use crate::runtime::entity_dir::{EntitySnapshot, ShardedEntityDirectory};
 use crate::world::entity::ai::{AiBreedCandidate, AiTargetCandidate};
 use crate::world::entity::entity::Entity;
@@ -739,11 +739,34 @@ impl SimEntity {
         effects: &mut SimTickEffects,
         next_id: &mut impl FnMut() -> i32,
     ) {
+        let mut reader = ChunkBlockReader::new(chunks);
+        self.tick_mob_with_reader(
+            &mut reader,
+            poi,
+            day_time,
+            candidates,
+            breed_mates,
+            effects,
+            next_id,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_mob_with_reader(
+        &mut self,
+        reader: &mut ChunkBlockReader<'_>,
+        poi: &mut PoiManager,
+        day_time: i64,
+        candidates: &[AiTargetCandidate],
+        breed_mates: &[AiBreedCandidate],
+        effects: &mut SimTickEffects,
+        next_id: &mut impl FnMut() -> i32,
+    ) {
         let SimEntityKind::Mob(m) = &mut self.kind else {
             return;
         };
         m.living.entity.pos = self.entity.pos;
-        let out = m.tick(chunks, poi, day_time, candidates, breed_mates);
+        let out = m.tick_with_reader(reader, poi, day_time, candidates, breed_mates);
         self.entity.pos = m.living.entity.pos;
         self.entity.delta_movement = m.living.entity.delta_movement;
         self.entity.y_rot = m.living.entity.y_rot;

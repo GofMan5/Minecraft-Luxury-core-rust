@@ -36,11 +36,12 @@ impl ChunkLightData {
     /// Maps world `y` (`-80..=335` for Overworld) to `(light_sec_idx, local_y 0..15)`.
     #[inline]
     pub fn y_to_light_sec(&self, min_y: i32, y: i32) -> Option<(usize, usize)> {
-        let rel_sec = ((y - min_y).div_euclid(16)) + 1;
+        let rel = y - min_y;
+        let rel_sec = (rel >> 4) + 1;
         if rel_sec < 0 || (rel_sec as usize) >= self.sky.len() {
             return None;
         }
-        let local_y = y.rem_euclid(16) as usize;
+        let local_y = (rel & 15) as usize;
         Some((rel_sec as usize, local_y))
     }
 
