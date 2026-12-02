@@ -7,7 +7,7 @@ use lux_core::BlockPos;
 use lux_jcompat::random::{LegacyRandomSource, RandomSource};
 
 use crate::world::level::block_state_props::{
-    block_behaviour, block_name, default_state_by_name, get_state_property, is_air,
+    block_behaviour, block_name, default_state_by_name, get_state_property, is_random_ticking,
     with_state_property,
 };
 use crate::world::level::chunk::level_chunk::LevelChunk;
@@ -46,7 +46,7 @@ pub fn tick_chunk_random(
             let ly = (r >> 8) & 15;
             let wy = base_y + ly as i32;
             let state = sec.get_block_state(lx as u32, ly as u32, lz as u32);
-            if is_air(state) {
+            if !is_random_ticking(state) {
                 continue;
             }
             let wx = (chunk.x << 4) + lx as i32;

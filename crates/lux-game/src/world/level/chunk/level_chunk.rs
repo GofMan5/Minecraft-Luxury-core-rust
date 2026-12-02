@@ -123,16 +123,39 @@ impl LevelChunk {
     }
 
     pub fn recompute_heightmaps(&mut self) {
-        let top_y = self.min_y + self.height - 1;
-        for z in 0..16 {
-            for x in 0..16 {
-                let mut found_y = self.min_y;
-                for y in (self.min_y..=top_y).rev() {
-                    if !is_air_state(self.get_block_state(x, y, z)) {
-                        found_y = y + 1;
-                        break;
+        let mut heights = [self.min_y; 256];
+        let mut resolved = [false; 256];
+        let mut remaining = 256usize;
+        for (sec_idx, sec) in self.sections.iter().enumerate().rev() {
+            if sec.has_only_air() {
+                continue;
+            }
+            let sec_base_y = self.min_y + (sec_idx as i32) * 16;
+            for z in 0..16 {
+                let row_off = z * 16;
+                for x in 0..16 {
+                    let col = row_off + x;
+                    if resolved[col] {
+                        continue;
+                    }
+                    for ly in (0..16u32).rev() {
+                        if !is_air_state(sec.get_block_state(x as u32, ly, z as u32)) {
+                            heights[col] = sec_base_y + ly as i32 + 1;
+                            resolved[col] = true;
+                            remaining -= 1;
+                            break;
+                        }
                     }
                 }
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        for z in 0..16 {
+            let row_off = z * 16;
+            for x in 0..16 {
+                let found_y = heights[row_off + x];
                 for hm in &mut self.heightmaps {
                     hm.set_height(x, z, found_y);
                 }

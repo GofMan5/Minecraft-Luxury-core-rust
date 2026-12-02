@@ -1036,7 +1036,7 @@ impl CommandRuntime for RuntimeBridge {
     fn set_player_permission(&self, uuid: Uuid, level: u8) {
         if let Some(snap) = self
             .entity_dir
-            .all_sorted()
+            .all_players()
             .into_iter()
             .find(|s| s.uuid == uuid)
         {
@@ -1140,6 +1140,7 @@ pub struct MinecraftServer {
     pending_reload: Option<PendingReload>,
     last_scheduler_sprint: bool,
     unload_in_flight: Arc<AtomicBool>,
+    has_tick_functions: bool,
 }
 
 impl MinecraftServer {
@@ -1197,12 +1198,13 @@ impl MinecraftServer {
         let storage = Arc::new(SharedCommandStorage::new());
         let tick_rate = Arc::new(SharedTickRateManager::new());
         let functions = Arc::new(SharedFunctionManager::default());
-        {
+        let has_tick_functions = {
             let src_fn = &pack.functions;
             let mut lib = functions.library.write().expect("fn lib lock");
             lib.functions = src_fn.functions.clone();
             lib.tags = src_fn.tags.clone();
-        }
+            lib.tags.contains_key("minecraft:tick")
+        };
         let game_time_atomic = Arc::new(AtomicI64::new(overworld.clock.game_time));
         let day_time_atomic = Arc::new(AtomicI64::new(overworld.clock.total_ticks));
         let weather = Arc::new(Mutex::new((false, false, 0)));
@@ -1357,6 +1359,7 @@ impl MinecraftServer {
             pending_reload: None,
             last_scheduler_sprint: false,
             unload_in_flight: Arc::new(AtomicBool::new(false)),
+            has_tick_functions,
         }
     }
 
@@ -1470,6 +1473,7 @@ impl MinecraftServer {
         if let Some(rs) = &self.overworld.region_storage {
             let _ = rs.close_all();
         }
+        self.admin.write().save_usercache_if_dirty();
     }
 
     // port: net.minecraft.server.MinecraftServer#tickServer h=c1cabee3
@@ -1490,17 +1494,14 @@ impl MinecraftServer {
         self.drain_global_events();
         self.poll_pending_reload();
 
-        // Tick configuring sessions
+        // Tick configuring sessions (zero-alloc disjoint field borrow)
         let now_ms = monotonic_millis();
-        let cfg_ids: Vec<ConnId> = self.configuring.keys().copied().collect();
-        for cid in cfg_ids {
-            if let Some(sess) = self.configuring.get_mut(&cid) {
-                sess.tick(
-                    now_ms,
-                    &self.overworld.chunk_source.store,
-                    &self.compute_pool,
-                );
-            }
+        for sess in self.configuring.values_mut() {
+            sess.tick(
+                now_ms,
+                &self.overworld.chunk_source.store,
+                &self.compute_pool,
+            );
         }
 
         // Sync clocks (respecting `advance_time` gamerule and `/time set`/`add`) & broadcast every 20 ticks
@@ -1617,17 +1618,19 @@ impl MinecraftServer {
                     }
                 }
             }
-            let tick_fns = self
-                .functions
-                .library
-                .read()
-                .expect("fn lock")
-                .get_tag(&lux_core::Identifier::vanilla("tick"));
-            if !tick_fns.is_empty() {
-                let console = self.command_source_console();
-                crate::server::commands::function_command::execute_function_list(
-                    &console, &tick_fns, None,
-                );
+            if self.has_tick_functions {
+                let tick_fns = self
+                    .functions
+                    .library
+                    .read()
+                    .expect("fn lock")
+                    .get_tag(&lux_core::Identifier::vanilla("tick"));
+                if !tick_fns.is_empty() {
+                    let console = self.command_source_console();
+                    crate::server::commands::function_command::execute_function_list(
+                        &console, &tick_fns, None,
+                    );
+                }
             }
         }
 
@@ -1677,9 +1680,19 @@ impl MinecraftServer {
         // PlayerList periodic latency broadcast (every 600 ticks)
         self.player_list.tick_latency();
 
-        // Status snapshot refresh every 5 seconds
+        // Status snapshot & dirty usercache flush every 5 seconds
         if self.last_status_rebuild.elapsed() >= Duration::from_secs(5) {
             self.refresh_status_snapshot();
+            if let Some((path, items)) = self.admin.write().take_dirty_usercache_snapshot() {
+                if self.config.threading.mode == ThreadingMode::Regional {
+                    self.compute_pool.spawn(move || {
+                        let _ =
+                            crate::server::players::admin_lists::flush_json_array(&path, &items);
+                    });
+                } else {
+                    let _ = crate::server::players::admin_lists::flush_json_array(&path, &items);
+                }
+            }
         }
     }
 
@@ -1778,6 +1791,7 @@ impl MinecraftServer {
                     for s in extra_stores {
                         s.flush_dirty_chunks(self.overworld.clock.game_time, &self.compute_pool);
                     }
+                    self.admin.write().save_usercache_if_dirty();
                 }
                 GlobalEvent::ReconfigurePlayer(conn_id) => {
                     if let Some((uuid, entity_id, profile, conn, allows_listing)) = self
@@ -1865,6 +1879,7 @@ impl MinecraftServer {
                     let mut lib = self.functions.library.write().expect("fn lock");
                     lib.functions = new_arc.functions.functions.clone();
                     lib.tags = new_arc.functions.tags.clone();
+                    self.has_tick_functions = lib.tags.contains_key("minecraft:tick");
                 }
                 let load_fns = self
                     .functions
@@ -1883,11 +1898,8 @@ impl MinecraftServer {
                 }) {
                     self.player_list.broadcast_all(&frame);
                 }
-                if let Ok(frame) =
-                    PreparedFrame::new(&new_arc.recipes.to_recipe_book_add_packet(true))
-                {
-                    self.player_list.broadcast_all(&frame);
-                }
+                self.player_list
+                    .broadcast_all(&new_arc.play_frames.recipe_book_add);
                 self.pack = new_arc;
             }
             Ok(Err(err)) => {
@@ -1940,17 +1952,21 @@ impl MinecraftServer {
         profile: &GameProfile,
         addr: SocketAddr,
     ) -> Result<(), Box<Component>> {
-        let admin = self.admin.read();
-        self.player_list.can_player_login_with_admin(
-            addr,
-            profile,
-            &self.config.operators,
-            &admin,
-        )?;
-        drop(admin);
-        self.admin
-            .write()
-            .record_user_cache(profile.id, &profile.name);
+        let need_cache_update = {
+            let admin = self.admin.read();
+            self.player_list.can_player_login_with_admin(
+                addr,
+                profile,
+                &self.config.operators,
+                &admin,
+            )?;
+            admin.needs_usercache_update(profile.id, &profile.name)
+        };
+        if need_cache_update {
+            self.admin
+                .write()
+                .record_user_cache(profile.id, &profile.name);
+        }
         let _ = self.player_list.kick_duplicates(profile.id);
         Ok(())
     }
@@ -1998,7 +2014,7 @@ impl MinecraftServer {
 
     fn finish_configuration_into_play(&mut self, sess: ConfigSession) {
         let profile = sess.cookie.game_profile;
-        {
+        let (need_cache_update, combined_ops) = {
             let admin = self.admin.read();
             if let Err(reason) = self.player_list.can_player_login_with_admin(
                 sess.conn.remote_address(),
@@ -2009,17 +2025,23 @@ impl MinecraftServer {
                 sess.conn.disconnect(*reason);
                 return;
             }
-        }
-        self.admin
-            .write()
-            .record_user_cache(profile.id, &profile.name);
-        self.player_list.kick_duplicates(profile.id);
-        let mut combined_ops = self.config.operators.clone();
-        for u in self.admin.read().ops.keys() {
-            if !combined_ops.contains(u) {
-                combined_ops.push(*u);
+            let need_cache = admin.needs_usercache_update(profile.id, &profile.name);
+            let mut ops = self.config.operators.clone();
+            if !admin.ops.is_empty() {
+                for u in admin.ops.keys() {
+                    if !ops.contains(u) {
+                        ops.push(*u);
+                    }
+                }
             }
+            (need_cache, ops)
+        };
+        if need_cache_update {
+            self.admin
+                .write()
+                .record_user_cache(profile.id, &profile.name);
         }
+        self.player_list.kick_duplicates(profile.id);
         let server_data = ServerData {
             motd: Component::literal(&self.config.motd),
             icon_bytes: self.config.status_favicon_bytes.clone(),

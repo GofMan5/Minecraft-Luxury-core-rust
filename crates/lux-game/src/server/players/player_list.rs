@@ -12,7 +12,7 @@ use lux_protocol::frame::PreparedFrame;
 use lux_protocol::packets::play::{
     ChangeDifficulty, CommonPlayerSpawnInfo, ContainerSetContent, EntityEvent, GameEvent, Login,
     PlayerInfoRemove, PostEffects, SetChunkCacheCenter, SetDefaultSpawnPosition, SetHeldSlot,
-    SetTime, SystemChat, UpdateRecipes,
+    SetTime, SystemChat,
 };
 use lux_protocol::types::player_info::action as pi_action;
 use lux_protocol::types::{PlayerInfoEntry, PlayerInfoUpdate};
@@ -398,13 +398,16 @@ pub fn place_new_player(
     }));
 
     // 5. update_recipes + recipe_book_add + advancements
-    send(PreparedFrame::new(&UpdateRecipes));
-    send(PreparedFrame::new(
-        &pack.recipes.to_recipe_book_add_packet(true),
-    ));
-    send(PreparedFrame::new(
-        &sp.advancements.full_sync_packet(&pack.advancements),
-    ));
+    conn.send(pack.play_frames.update_recipes.clone());
+    conn.send(pack.play_frames.recipe_book_add.clone());
+    if sp.advancements.is_empty() {
+        sp.advancements.mark_initial_sent();
+        conn.send(pack.play_frames.advancements_full.clone());
+    } else {
+        send(PreparedFrame::new(
+            &sp.advancements.full_sync_packet(&pack.advancements),
+        ));
+    }
 
     // 6. entity_event (op level)
     send(PreparedFrame::new(&EntityEvent {
@@ -413,7 +416,7 @@ pub fn place_new_player(
     }));
 
     // 7. commands
-    send(PreparedFrame::new(&commands.to_packet(perm_level)));
+    conn.send(commands.packet_frame(perm_level));
 
     // 10. system_chat joined -> existing players BEFORE inserting joiner
     let joined_msg =

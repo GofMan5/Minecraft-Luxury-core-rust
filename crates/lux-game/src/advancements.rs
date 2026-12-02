@@ -218,6 +218,15 @@ pub struct PlayerAdvancements {
 }
 
 impl PlayerAdvancements {
+    pub fn is_empty(&self) -> bool {
+        self.progress.is_empty() && self.dirty_ids.is_empty()
+    }
+
+    pub fn mark_initial_sent(&mut self) {
+        self.initial_sent = true;
+        self.dirty_ids.clear();
+    }
+
     pub fn is_done(&self, tree: &AdvancementTree, id: &str) -> bool {
         let Some(def) = tree.entries.get(id) else {
             return false;

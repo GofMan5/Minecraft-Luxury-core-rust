@@ -271,6 +271,8 @@ pub struct AdminListsState {
     pub whitelist: IndexMap<Uuid, WhiteListEntry>,
     pub ops: IndexMap<Uuid, OpEntry>,
     pub usercache: IndexMap<Uuid, CachedProfileEntry>,
+    pub usercache_dirty: bool,
+    usercache_file_written: bool,
     pub whitelist_enabled: bool,
     pub enforce_whitelist: bool,
     pub default_op_level: u8,
@@ -290,6 +292,8 @@ impl AdminListsState {
             whitelist: IndexMap::new(),
             ops: IndexMap::new(),
             usercache: IndexMap::new(),
+            usercache_dirty: false,
+            usercache_file_written: false,
             whitelist_enabled,
             enforce_whitelist,
             default_op_level: 4,
@@ -349,6 +353,9 @@ impl AdminListsState {
                     self.usercache.insert(e.uuid, e);
                 }
             }
+            self.usercache_file_written = true;
+        } else {
+            self.usercache_file_written = dir.join("usercache.json").is_file();
         }
     }
 
@@ -395,6 +402,33 @@ impl AdminListsState {
         }
     }
 
+    pub fn save_usercache_if_dirty(&mut self) {
+        if self.usercache_dirty {
+            self.save_usercache();
+            self.usercache_dirty = false;
+            self.usercache_file_written = self.base_dir.is_some();
+        }
+    }
+
+    pub fn take_dirty_usercache_snapshot(&mut self) -> Option<(PathBuf, Vec<Value>)> {
+        if !self.usercache_dirty {
+            return None;
+        }
+        self.usercache_dirty = false;
+        let dir = self.base_dir.as_ref()?;
+        self.usercache_file_written = true;
+        let items: Vec<Value> = self
+            .usercache
+            .values()
+            .map(CachedProfileEntry::to_json)
+            .collect();
+        Some((dir.join("usercache.json"), items))
+    }
+
+    pub fn needs_usercache_update(&self, uuid: Uuid, name: &str) -> bool {
+        !self.usercache_file_written || self.usercache.get(&uuid).is_none_or(|e| e.name != name)
+    }
+
     pub fn record_user_cache(&mut self, uuid: Uuid, name: &str) {
         let expires = SystemTime::now() + std::time::Duration::from_secs(30 * 86_400);
         self.usercache.insert(
@@ -405,7 +439,13 @@ impl AdminListsState {
                 expires_on: format_utc_mc_timestamp(expires),
             },
         );
-        self.save_usercache();
+        if !self.usercache_file_written && self.base_dir.is_some() {
+            self.usercache_file_written = true;
+            self.usercache_dirty = false;
+            self.save_usercache();
+        } else if self.base_dir.is_some() {
+            self.usercache_dirty = true;
+        }
     }
 
     pub fn resolve_uuid_by_name(&self, name: &str) -> Option<Uuid> {
@@ -485,6 +525,10 @@ fn read_json_array(path: &Path) -> Option<Vec<Value>> {
         Value::Array(arr) => Some(arr),
         _ => None,
     }
+}
+
+pub fn flush_json_array(path: &Path, items: &[Value]) -> std::io::Result<()> {
+    write_json_array(path, items)
 }
 
 fn write_json_array(path: &Path, items: &[Value]) -> std::io::Result<()> {

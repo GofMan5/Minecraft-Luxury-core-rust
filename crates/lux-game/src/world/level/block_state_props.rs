@@ -14,6 +14,7 @@ const FLAG_AIR: u8 = 1 << 0;
 const FLAG_CAN_OCCLUDE: u8 = 1 << 1;
 const FLAG_WATER: u8 = 1 << 2;
 const FLAG_LAVA: u8 = 1 << 3;
+const FLAG_RANDOM_TICKING: u8 = 1 << 4;
 
 const COL_EMPTY: u8 = 0;
 const COL_FULL_CUBE: u8 = 1;
@@ -161,6 +162,10 @@ fn build_state_table() -> Box<[StateMeta]> {
         let is_water = bare == "water";
         let is_lava = bare == "lava";
         let air = matches!(bare, "air" | "cave_air" | "void_air");
+        let random_ticking = matches!(
+            bare,
+            "grass_block" | "ice" | "wheat" | "carrots" | "potatoes" | "beetroots" | "farmland"
+        );
         let next_first = BLOCKS
             .get(block_idx + 1)
             .map_or(STATE_COUNT, |b| b.first_state);
@@ -172,7 +177,8 @@ fn build_state_table() -> Box<[StateMeta]> {
             let flags = (u8::from(air) * FLAG_AIR)
                 | (u8::from(can_occlude) * FLAG_CAN_OCCLUDE)
                 | (u8::from(is_water) * FLAG_WATER)
-                | (u8::from(is_lava) * FLAG_LAVA);
+                | (u8::from(is_lava) * FLAG_LAVA)
+                | (u8::from(random_ticking) * FLAG_RANDOM_TICKING);
             let collision_id = compute_collision_id(bare, &props, air);
             table.push(StateMeta {
                 block_id: block_idx as u16,
@@ -579,6 +585,11 @@ pub fn is_lava_state(state: u16) -> bool {
 #[inline]
 pub fn is_liquid_state(state: u16) -> bool {
     (state_meta(state).flags & (FLAG_WATER | FLAG_LAVA)) != 0
+}
+
+#[inline]
+pub fn is_random_ticking(state: u16) -> bool {
+    (state_meta(state).flags & FLAG_RANDOM_TICKING) != 0
 }
 
 pub fn default_state_by_name(name: &str) -> Option<u16> {

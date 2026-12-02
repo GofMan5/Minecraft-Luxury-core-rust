@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::codec::{DecodeError, read_varint, write_varint};
-use crate::compression::{compress_into, decompress, deflate};
+use crate::codec::{DecodeError, read_varint, varint_size, write_varint};
+use crate::compression::{decompress, deflate};
 use crate::crypto::{Cfb8Dec, Cfb8Enc, cipher_pair};
 use crate::{EncodeError, Packet};
 
@@ -96,6 +96,9 @@ impl FrameReader {
         }
         self.buf.advance(header);
         let body = self.buf.split_to(len).freeze();
+        if self.buf.is_empty() && self.buf.capacity() > 65_536 {
+            self.buf = BytesMut::new();
+        }
         match self.threshold {
             None => Ok(Some(body)),
             Some(t) => decompress(body, t).map(Some),
@@ -235,37 +238,54 @@ impl PreparedFrame {
             if *raw_len > crate::compression::MAXIMUM_UNCOMPRESSED_LENGTH {
                 return Err(FrameError::PacketTooBig(*raw_len));
             }
-            let mut env = BytesMut::with_capacity(compressed.len() + 5);
-            write_varint(&mut env, *raw_len as i32);
-            env.put_slice(compressed);
-            if env.len() > MAX_FRAME_BODY {
-                return Err(FrameError::FrameTooLarge(env.len()));
+            let frame_len = varint_size(*raw_len as i32) + compressed.len();
+            if frame_len > MAX_FRAME_BODY {
+                return Err(FrameError::FrameTooLarge(frame_len));
             }
-            write_varint(out, env.len() as i32);
-            out.put_slice(&env);
+            out.reserve(varint_size(frame_len as i32) + frame_len);
+            write_varint(out, frame_len as i32);
+            write_varint(out, *raw_len as i32);
+            out.put_slice(compressed);
             return Ok(());
         }
 
         let body = self.body();
-        let inner = match threshold {
-            None => body.clone(),
-            Some(t) => {
-                let mut env = BytesMut::new();
-                let deflated_closure = || match &self.inner.payload {
-                    FramePayload::Raw { body, compressed } => {
-                        compressed.get_or_init(|| deflate(body)).clone()
-                    }
-                    FramePayload::Compact { compressed, .. } => compressed.clone(),
-                };
-                compress_into(body, t, deflated_closure, &mut env)?;
-                env.freeze()
+        let Some(t) = threshold else {
+            if body.len() > MAX_FRAME_BODY {
+                return Err(FrameError::FrameTooLarge(body.len()));
             }
+            out.reserve(varint_size(body.len() as i32) + body.len());
+            write_varint(out, body.len() as i32);
+            out.put_slice(body);
+            return Ok(());
         };
-        if inner.len() > MAX_FRAME_BODY {
-            return Err(FrameError::FrameTooLarge(inner.len()));
+
+        if body.len() > crate::compression::MAXIMUM_UNCOMPRESSED_LENGTH {
+            return Err(FrameError::PacketTooBig(body.len()));
         }
-        write_varint(out, inner.len() as i32);
-        out.put_slice(&inner);
+        if body.len() < t as usize {
+            let frame_len = 1 + body.len();
+            if frame_len > MAX_FRAME_BODY {
+                return Err(FrameError::FrameTooLarge(frame_len));
+            }
+            out.reserve(varint_size(frame_len as i32) + frame_len);
+            write_varint(out, frame_len as i32);
+            out.put_u8(0);
+            out.put_slice(body);
+        } else {
+            let deflated: &[u8] = match &self.inner.payload {
+                FramePayload::Raw { body, compressed } => compressed.get_or_init(|| deflate(body)),
+                FramePayload::Compact { compressed, .. } => compressed,
+            };
+            let frame_len = varint_size(body.len() as i32) + deflated.len();
+            if frame_len > MAX_FRAME_BODY {
+                return Err(FrameError::FrameTooLarge(frame_len));
+            }
+            out.reserve(varint_size(frame_len as i32) + frame_len);
+            write_varint(out, frame_len as i32);
+            write_varint(out, body.len() as i32);
+            out.put_slice(deflated);
+        }
         Ok(())
     }
 }

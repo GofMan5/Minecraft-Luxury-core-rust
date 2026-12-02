@@ -1234,9 +1234,7 @@ impl RegionWorld {
                     }) {
                         p.conn.send(f);
                     }
-                    if let Ok(f) = PreparedFrame::new(&self.commands.to_packet(level)) {
-                        p.conn.send(f);
-                    }
+                    p.conn.send(self.commands.packet_frame(level));
                 }
             }
             RegionMsg::KickPlayer { uuid, reason } => {

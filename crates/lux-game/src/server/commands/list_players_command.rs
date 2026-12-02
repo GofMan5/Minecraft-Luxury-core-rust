@@ -23,7 +23,7 @@ fn format_list(
     let Some(rt) = source.runtime() else {
         return Ok(0);
     };
-    let players = rt.entity_dir().all_sorted();
+    let players = rt.entity_dir().all_players();
     let max = rt.max_players();
     let names: Vec<String> = players
         .iter()

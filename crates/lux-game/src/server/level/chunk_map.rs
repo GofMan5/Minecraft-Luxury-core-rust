@@ -45,16 +45,11 @@ impl ViewerTracker {
         let v_pos = viewer.position();
         let viewer_spectator = viewer.game_mode == GameType::Spectator;
 
-        let candidates = dir.query_range_sorted_arc(self_id, v_pos.x, v_pos.z, range_sq);
-
-        let mut visible_snaps = Vec::with_capacity(candidates.len());
-        for snap in candidates {
+        let mut visible_snaps = dir.query_range_sorted_arc(self_id, v_pos.x, v_pos.z, range_sq);
+        visible_snaps.retain(|snap| {
             let broadcast = viewer_spectator || snap.game_mode != GameType::Spectator;
-            if !broadcast || !viewer.chunk_sender.has_sent_chunk(snap.chunk) {
-                continue;
-            }
-            visible_snaps.push(snap);
-        }
+            broadcast && viewer.chunk_sender.has_sent_chunk(snap.chunk)
+        });
 
         // Remove entities that left visibility or disconnected (binary search on sorted IDs)
         let mut to_remove = Vec::new();

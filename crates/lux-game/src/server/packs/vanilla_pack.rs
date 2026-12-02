@@ -16,7 +16,9 @@ use lux_protocol::packets::configuration::{
     UpdateEnabledFeatures, UpdateTags,
 };
 
-use crate::advancements::AdvancementTree;
+use lux_protocol::packets::play::UpdateRecipes;
+
+use crate::advancements::{AdvancementTree, PlayerAdvancements};
 use crate::commands::functions::FunctionLibrary;
 use crate::server::packs::pack_repository::{
     PackRepository, resolve_minecraft_data_dir, resolve_world_datapacks_dir,
@@ -48,6 +50,14 @@ pub struct PrebuiltConfigFrames {
     pub update_tags: PreparedFrame,
 }
 
+/// Pre-encoded Play-state join/reload frames shared across all players via `PreparedFrame` clone.
+#[derive(Clone)]
+pub struct PrebuiltPlayFrames {
+    pub update_recipes: PreparedFrame,
+    pub recipe_book_add: PreparedFrame,
+    pub advancements_full: PreparedFrame,
+}
+
 /// Active data packs (`vanilla` + `world/datapacks/*`), synced registries, tags, and config frames.
 #[derive(Clone)]
 pub struct VanillaPack {
@@ -65,6 +75,7 @@ pub struct VanillaPack {
     pub trim_material_ids: Arc<IndexMap<String, i32>>,
     pub trim_pattern_ids: Arc<IndexMap<String, i32>>,
     pub config_frames: PrebuiltConfigFrames,
+    pub play_frames: PrebuiltPlayFrames,
     pub offered_packs: Vec<KnownPack>,
     /// True when every entry in `synced_registries` belongs to one of `offered_packs`.
     all_entries_match_offered: bool,
@@ -300,6 +311,16 @@ impl VanillaPack {
             PreparedFrame::new(&UpdateTags { tags: tags.clone() }).expect("update_tags frame");
         update_tags.precompress();
 
+        let update_recipes = PreparedFrame::new(&UpdateRecipes).expect("update_recipes frame");
+        update_recipes.precompress();
+        let recipe_book_add = PreparedFrame::new(&recipes.to_recipe_book_add_packet(true))
+            .expect("recipe_book_add frame");
+        recipe_book_add.precompress();
+        let advancements_full =
+            PreparedFrame::new(&PlayerAdvancements::default().full_sync_packet(&advancements))
+                .expect("advancements_full frame");
+        advancements_full.precompress();
+
         let extract_id_map = |reg_name: &str| -> IndexMap<String, i32> {
             let mut map = IndexMap::new();
             if let Some(reg) = synced_registries
@@ -336,6 +357,11 @@ impl VanillaPack {
                 select_known_packs,
                 registry_data,
                 update_tags,
+            },
+            play_frames: PrebuiltPlayFrames {
+                update_recipes,
+                recipe_book_add,
+                advancements_full,
             },
             offered_packs,
             all_entries_match_offered,

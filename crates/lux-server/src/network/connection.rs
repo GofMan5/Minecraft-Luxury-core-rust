@@ -396,12 +396,18 @@ async fn writer_loop(
                     break;
                 }
                 raw_buf.clear();
+                if raw_buf.capacity() > 65_536 {
+                    raw_buf = Vec::new();
+                }
             }
             if !buf.is_empty() {
                 if write_half.write_all(&buf).await.is_err() {
                     break;
                 }
                 buf.clear();
+                if buf.capacity() > 65_536 {
+                    buf = BytesMut::with_capacity(8192);
+                }
             }
         }
         if want_close {

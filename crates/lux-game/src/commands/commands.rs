@@ -1,12 +1,13 @@
 //! port: net.minecraft.commands.Commands @26.3
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use indexmap::IndexMap;
 use lux_brigadier::tree::CommandNode as BrigNode;
 use lux_brigadier::{CommandDispatcher, StringReader};
 use lux_core::chat::Component;
 use lux_data::builtin_registries::COMMAND_ARGUMENT_TYPE;
+use lux_protocol::frame::PreparedFrame;
 use lux_protocol::packets::play::Commands as CommandsPacket;
 use lux_protocol::types::command_node::flags;
 use lux_protocol::types::{ArgumentProps, CommandNode as WireNode, NodeStub, StringType};
@@ -37,6 +38,7 @@ use crate::server::commands::{
 /// `ServerCommand` dispatcher & wire tree serializer (`net.minecraft.commands.Commands`).
 pub struct Commands {
     pub dispatcher: CommandDispatcher<CommandSourceStack>,
+    cached_frames: [OnceLock<PreparedFrame>; 5],
 }
 
 impl Default for Commands {
@@ -85,7 +87,22 @@ impl Commands {
         misc_m7_commands::register(&dispatcher);
         misc_m8_commands::register(&dispatcher);
         admin_commands::register(&dispatcher);
-        Self { dispatcher }
+        Self {
+            dispatcher,
+            cached_frames: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    /// Returns a cached, precompressed `Commands` frame for `permission_level` (`0..=4`).
+    pub fn packet_frame(&self, permission_level: u8) -> PreparedFrame {
+        let lvl = permission_level.min(4);
+        self.cached_frames[usize::from(lvl)]
+            .get_or_init(|| {
+                let frame = PreparedFrame::new(&self.to_packet(lvl)).expect("commands frame");
+                frame.precompress();
+                frame
+            })
+            .clone()
     }
 
     pub fn suggestions(
