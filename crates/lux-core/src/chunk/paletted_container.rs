@@ -347,6 +347,10 @@ impl<T: Copy + Eq + Debug> PalettedContainer<T> {
         &self.data.storage
     }
 
+    pub fn value_for_id(&self, id: i32) -> T {
+        self.value_for(id)
+    }
+
     pub fn palette(&self) -> &Palette<T> {
         &self.data.palette
     }

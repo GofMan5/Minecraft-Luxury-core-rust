@@ -27,6 +27,7 @@ pub enum Inbound {
 pub struct PacketProcessor {
     queue: Mutex<VecDeque<(ConnId, Inbound)>>,
     connections: Mutex<IndexMap<ConnId, Arc<ConnHandle>>>,
+    tick_scratch: Mutex<Vec<Arc<ConnHandle>>>,
     rate_limit: i32,
     tick_second_counter: Mutex<i32>,
 }
@@ -36,6 +37,7 @@ impl PacketProcessor {
         Self {
             queue: Mutex::new(VecDeque::new()),
             connections: Mutex::new(IndexMap::new()),
+            tick_scratch: Mutex::new(Vec::new()),
             rate_limit,
             tick_second_counter: Mutex::new(0),
         }
@@ -68,10 +70,20 @@ impl PacketProcessor {
     pub fn drain_and_process(&self, server: &mut MinecraftServer, now: i64) {
         let items: Vec<(ConnId, Inbound)> = {
             let mut q = self.queue.lock().expect("packet queue poisoned");
+            if q.is_empty() {
+                return;
+            }
             q.drain(..).collect()
         };
-        for (conn_id, msg) in items {
-            let Some(handle) = self.get(conn_id) else {
+        let handles: Vec<Option<Arc<ConnHandle>>> = {
+            let map = self.connections.lock().expect("connections lock poisoned");
+            items
+                .iter()
+                .map(|(conn_id, _)| map.get(conn_id).cloned())
+                .collect()
+        };
+        for ((conn_id, msg), handle_opt) in items.into_iter().zip(handles) {
+            let Some(handle) = handle_opt else {
                 continue;
             };
             let cref: ConnRef = handle;
@@ -95,10 +107,15 @@ impl PacketProcessor {
     }
 
     pub fn tick_all(&self, server: &mut MinecraftServer) {
-        let handles: Vec<Arc<ConnHandle>> = {
+        let mut handles = self
+            .tick_scratch
+            .lock()
+            .expect("tick scratch lock poisoned");
+        handles.clear();
+        {
             let map = self.connections.lock().expect("connections lock poisoned");
-            map.values().cloned().collect()
-        };
+            handles.extend(map.values().cloned());
+        }
         let mut tick_sec = false;
         {
             let mut cnt = self
@@ -113,9 +130,9 @@ impl PacketProcessor {
         }
 
         let mut closed = Vec::new();
-        for handle in handles {
+        for handle in handles.iter() {
             if !handle.is_connected() {
-                closed.push(handle);
+                closed.push(Arc::clone(handle));
                 continue;
             }
             if tick_sec {
@@ -124,6 +141,8 @@ impl PacketProcessor {
             let cref: ConnRef = handle.clone();
             server.tick_listener(&cref);
         }
+        handles.clear();
+        drop(handles);
 
         for handle in closed {
             let cref: ConnRef = handle.clone();

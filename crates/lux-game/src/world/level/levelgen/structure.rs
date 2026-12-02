@@ -334,9 +334,25 @@ fn build_end_tower(chunk: &mut LevelChunk) {
 
 fn find_chunk_center_y(chunk: &LevelChunk, lx: usize, lz: usize) -> Option<i32> {
     let air = default_state_by_name("minecraft:air").unwrap_or(0);
-    (chunk.min_y + 1..chunk.min_y + chunk.height - 16)
-        .rev()
-        .find(|&y| chunk.get_block_state(lx, y, lz) != air)
+    let min_allowed = chunk.min_y + 1;
+    let max_allowed = chunk.min_y + chunk.height - 17;
+    for (sec_idx, sec) in chunk.sections.iter().enumerate().rev() {
+        if sec.has_only_air() {
+            continue;
+        }
+        let sec_base_y = chunk.min_y + (sec_idx as i32) * 16;
+        let top_ly = (max_allowed - sec_base_y).min(15);
+        let bot_ly = (min_allowed - sec_base_y).max(0);
+        if top_ly < bot_ly {
+            continue;
+        }
+        for ly in (bot_ly..=top_ly).rev() {
+            if sec.get_block_state(lx as u32, ly as u32, lz as u32) != air {
+                return Some(sec_base_y + ly);
+            }
+        }
+    }
+    None
 }
 
 fn attach_loot_chest(chunk: &mut LevelChunk, lx: usize, y: i32, lz: usize, loot_table: &str) {

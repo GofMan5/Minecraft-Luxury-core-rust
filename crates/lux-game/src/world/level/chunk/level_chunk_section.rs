@@ -73,6 +73,12 @@ pub fn block_strategy() -> Strategy<u16> {
 }
 
 pub fn biome_strategy(biome_count: i32) -> Strategy<i32> {
+    static DEFAULT_67: OnceLock<Strategy<i32>> = OnceLock::new();
+    if biome_count == 67 {
+        return DEFAULT_67
+            .get_or_init(|| Strategy::for_biomes(Arc::new(BiomeIdMap { count: 67 })))
+            .clone();
+    }
     Strategy::for_biomes(Arc::new(BiomeIdMap { count: biome_count }))
 }
 
@@ -115,6 +121,23 @@ impl LevelChunkSection {
 
     pub fn set_biome(&mut self, x: u32, y: u32, z: u32, biome_id: i32) {
         self.biomes.set(x, y, z, biome_id);
+    }
+
+    pub fn fill_blocks_uniform(&mut self, state: u16) {
+        self.states = PalettedContainer::new(state, block_strategy());
+        self.non_empty_block_count = if is_air_state(state) { 0 } else { 4096 };
+    }
+
+    pub fn fill_biomes_uniform(&mut self, biome_id: i32, biome_count: i32) {
+        self.biomes = PalettedContainer::new(biome_id, biome_strategy(biome_count));
+    }
+
+    pub fn states_container(&self) -> &PalettedContainer<u16> {
+        &self.states
+    }
+
+    pub fn biomes_container(&self) -> &PalettedContainer<i32> {
+        &self.biomes
     }
 
     /// Sets all 4x4x4 quart biomes across a section from a 4x4 column table, keeping a `Single`

@@ -64,22 +64,47 @@ impl NoiseLevelSource {
                 .copied()
                 .unwrap_or(self.default_biome_id);
         }
-        for sec in &mut chunk.sections {
+        for (sec_idx, sec) in chunk.sections.iter_mut().enumerate() {
             sec.fill_biomes_2d(&biome_ids, self.biome_count);
-        }
-
-        let max_iy = base.height.min(chunk.height as usize);
-        for lx in 0..16 {
-            for lz in 0..16 {
-                let col_base = (lx * 16 + lz) * base.height;
-                for iy in 0..max_iy {
-                    let wy = base.min_y + iy as i32;
-                    if wy < chunk.min_y || wy >= chunk.min_y + chunk.height {
-                        continue;
+            let sec_wy = chunk.min_y + (sec_idx as i32) * 16;
+            if sec_wy < base.min_y || sec_wy + 16 > base.min_y + base.height as i32 {
+                continue;
+            }
+            let iy0 = (sec_wy - base.min_y) as usize;
+            let first = base.blocks[iy0];
+            let mut uniform = true;
+            'check_uniform: for lx in 0..16 {
+                for lz in 0..16 {
+                    let col_off = (lx * 16 + lz) * base.height + iy0;
+                    if base.blocks[col_off..col_off + 16]
+                        .iter()
+                        .any(|&r| r != first)
+                    {
+                        uniform = false;
+                        break 'check_uniform;
                     }
-                    let role = base.blocks[col_base + iy];
-                    if role != BlockMaterialRole::Air {
-                        chunk.set_block_state_raw(lx, wy, lz, states[role as usize]);
+                }
+            }
+            if uniform {
+                if first != BlockMaterialRole::Air {
+                    sec.fill_blocks_uniform(states[first as usize]);
+                    chunk.dirty = true;
+                }
+            } else {
+                for lx in 0..16 {
+                    for lz in 0..16 {
+                        let col_off = (lx * 16 + lz) * base.height + iy0;
+                        for (ly, &role) in base.blocks[col_off..col_off + 16].iter().enumerate() {
+                            if role != BlockMaterialRole::Air {
+                                sec.set_block_state(
+                                    lx as u32,
+                                    ly as u32,
+                                    lz as u32,
+                                    states[role as usize],
+                                );
+                                chunk.dirty = true;
+                            }
+                        }
                     }
                 }
             }

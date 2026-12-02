@@ -953,6 +953,10 @@ impl ShardedChunkStore {
             self.generator.build_terrain(&mut chunk);
         }
         init_chunk_light(&mut chunk);
+        if self.storage.is_none() {
+            // Fresh deterministic chunks without persistence can evict freely once unticketed.
+            chunk.dirty = false;
+        }
         self.package_chunk(chunk)
     }
 }

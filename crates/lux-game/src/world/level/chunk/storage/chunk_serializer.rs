@@ -1,7 +1,7 @@
 //! port: net.minecraft.world.level.chunk.storage.SerializableChunkData @26.3
 
 use indexmap::IndexMap;
-use lux_core::chunk::SimpleBitStorage;
+use lux_core::chunk::{Palette, PalettedContainer, SimpleBitStorage};
 use lux_data::version;
 use lux_jcompat::{JavaString, mth};
 use lux_nbt::{CompoundTag, ListTag, Tag};
@@ -11,29 +11,63 @@ use crate::world::level::block_state_props::{decode_state_nbt, encode_state_nbt}
 use crate::world::level::chunk::level_chunk::LevelChunk;
 use crate::world::level::lighting::data_layer::DataLayer;
 
-/// Packs a 4096-entry or 64-entry palette into Anvil's NBT `{ palette, data }` representation.
-/// Uses `SimpleBitStorage` (non-spanning words) matching vanilla chunk disk codecs (`PalettedContainer$Codec`).
-fn pack_disk_container<T: Copy + Eq + std::hash::Hash, F: Fn(T) -> Tag>(
-    count: usize,
+/// Packs a `PalettedContainer` into Anvil's NBT `{ palette, data }`, with O(1) `Single` fast path
+/// and direct linear `storage.get(i)` traversal matching YZX section storage layout 1:1.
+fn pack_disk_container<T: Copy + Eq + std::hash::Hash + std::fmt::Debug, F: Fn(T) -> Tag>(
+    container: &PalettedContainer<T>,
+    default_val: T,
     min_bits: i32,
-    get_val: impl Fn(usize) -> T,
     to_tag: F,
 ) -> CompoundTag {
+    if let Palette::Single(val_opt) = container.palette() {
+        let mut palette_list = ListTag::new();
+        palette_list.push_and_unwrap(to_tag(val_opt.unwrap_or(default_val)));
+        let mut tag = CompoundTag::new();
+        tag.insert("palette", Tag::List(palette_list));
+        return tag;
+    }
+
+    let storage = container.storage();
+    let count = storage.size() as usize;
     let mut palette_vals: Vec<T> = Vec::new();
-    let mut palette_idx: IndexMap<T, i32> = IndexMap::new();
     let mut indices = Vec::with_capacity(count);
 
-    for i in 0..count {
-        let v = get_val(i);
-        let id = if let Some(&idx) = palette_idx.get(&v) {
-            idx
-        } else {
-            let idx = palette_vals.len() as i32;
-            palette_vals.push(v);
-            palette_idx.insert(v, idx);
-            idx
-        };
-        indices.push(id);
+    match container.palette() {
+        Palette::Linear { values, .. } | Palette::HashMap { values, .. } => {
+            let mut remap = vec![-1i32; values.len()];
+            for i in 0..count {
+                let pid = storage.get(i as i32) as usize;
+                let id = match remap.get(pid).copied() {
+                    Some(mapped) if mapped >= 0 => mapped,
+                    _ => {
+                        let v = values.get(pid).copied().unwrap_or(default_val);
+                        let new_id = palette_vals.len() as i32;
+                        palette_vals.push(v);
+                        if let Some(slot) = remap.get_mut(pid) {
+                            *slot = new_id;
+                        }
+                        new_id
+                    }
+                };
+                indices.push(id);
+            }
+        }
+        _ => {
+            let mut palette_idx: IndexMap<T, i32> = IndexMap::new();
+            for i in 0..count {
+                let pid = storage.get(i as i32);
+                let v = container.value_for_id(pid);
+                let id = if let Some(&idx) = palette_idx.get(&v) {
+                    idx
+                } else {
+                    let idx = palette_vals.len() as i32;
+                    palette_vals.push(v);
+                    palette_idx.insert(v, idx);
+                    idx
+                };
+                indices.push(id);
+            }
+        }
     }
 
     let mut palette_list = ListTag::new();
@@ -45,11 +79,11 @@ fn pack_disk_container<T: Copy + Eq + std::hash::Hash, F: Fn(T) -> Tag>(
     tag.insert("palette", Tag::List(palette_list));
     if palette_vals.len() > 1 {
         let bits = mth::ceillog2(palette_vals.len() as i32).max(min_bits);
-        let mut storage = SimpleBitStorage::new(bits, count as i32);
+        let mut out_storage = SimpleBitStorage::new(bits, count as i32);
         for (i, &id) in indices.iter().enumerate() {
-            storage.set(i as i32, id);
+            out_storage.set(i as i32, id);
         }
-        tag.insert("data", Tag::LongArray(storage.raw().to_vec()));
+        tag.insert("data", Tag::LongArray(out_storage.raw().to_vec()));
     }
     tag
 }
@@ -83,35 +117,17 @@ pub fn serialize_chunk(
 
         if block_sec_idx >= 0 && (block_sec_idx as usize) < chunk.sections.len() {
             let sec = &chunk.sections[block_sec_idx as usize];
-            let block_states_tag = pack_disk_container(
-                4096,
-                4,
-                |i| {
-                    let y = (i >> 8) & 15;
-                    let z = (i >> 4) & 15;
-                    let x = i & 15;
-                    sec.get_block_state(x as u32, y as u32, z as u32)
-                },
-                |st| Tag::Compound(encode_state_nbt(st)),
-            );
+            let block_states_tag = pack_disk_container(sec.states_container(), 0u16, 4, |st| {
+                Tag::Compound(encode_state_nbt(st))
+            });
             sec_tag.insert("block_states", Tag::Compound(block_states_tag));
 
-            let biomes_tag = pack_disk_container(
-                64,
-                1,
-                |i| {
-                    let y = (i >> 4) & 3;
-                    let z = (i >> 2) & 3;
-                    let x = i & 3;
-                    sec.get_biome(x as u32, y as u32, z as u32)
-                },
-                |bid| {
-                    let name = biome_names
-                        .get(bid as usize)
-                        .map_or("minecraft:plains", String::as_str);
-                    Tag::String(JavaString::from(name))
-                },
-            );
+            let biomes_tag = pack_disk_container(sec.biomes_container(), 0i32, 1, |bid| {
+                let name = biome_names
+                    .get(bid as usize)
+                    .map_or("minecraft:plains", String::as_str);
+                Tag::String(JavaString::from(name))
+            });
             sec_tag.insert("biomes", Tag::Compound(biomes_tag));
         }
 
@@ -234,12 +250,7 @@ pub fn deserialize_chunk(
                     if palette.len() == 1 {
                         let st = palette[0];
                         if st != 0 {
-                            for i in 0..4096 {
-                                let y = ((i >> 8) & 15) as u32;
-                                let z = ((i >> 4) & 15) as u32;
-                                let x = (i & 15) as u32;
-                                sec.set_block_state(x, y, z, st);
-                            }
+                            sec.fill_blocks_uniform(st);
                         }
                     } else if let Some(Tag::LongArray(longs)) = bs_tag.get("data") {
                         let bits = mth::ceillog2(palette.len() as i32).max(4);
@@ -272,13 +283,7 @@ pub fn deserialize_chunk(
                 }
                 if !palette.is_empty() {
                     if palette.len() == 1 {
-                        let bid = palette[0];
-                        for i in 0..64 {
-                            let y = ((i >> 4) & 3) as u32;
-                            let z = ((i >> 2) & 3) as u32;
-                            let x = (i & 3) as u32;
-                            sec.set_biome(x, y, z, bid);
-                        }
+                        sec.fill_biomes_uniform(palette[0], biome_count);
                     } else if let Some(Tag::LongArray(longs)) = bio_tag.get("data") {
                         let bits = mth::ceillog2(palette.len() as i32).max(1);
                         if let Ok(storage) =

@@ -87,6 +87,10 @@ fn carve_tunnel(
     let max_wx = f64::from(chunk.x * 16 + 16) + 4.0;
     let min_wz = f64::from(chunk.z * 16) - 4.0;
     let max_wz = f64::from(chunk.z * 16 + 16) + 4.0;
+    let reach = f64::from(len.max(0)) + radius + 0.5;
+    if x < min_wx - reach || x > max_wx + reach || z < min_wz - reach || z > max_wz + reach {
+        return;
+    }
 
     for step in 0..len {
         let frac = f64::from(step) / f64::from(len.max(1));
@@ -119,6 +123,10 @@ fn carve_ravine(
     let max_wx = f64::from(chunk.x * 16 + 16) + 4.0;
     let min_wz = f64::from(chunk.z * 16) - 4.0;
     let max_wz = f64::from(chunk.z * 16 + 16) + 4.0;
+    let reach = 56.0;
+    if x < min_wx - reach || x > max_wx + reach || z < min_wz - reach || z > max_wz + reach {
+        return;
+    }
     for step in 0..48 {
         if x >= min_wx && x <= max_wx && z >= min_wz && z <= max_wz {
             carve_ellipsoid(chunk, x, y, z, 2.2, 11.0, air, water, lava, bedrock);
@@ -167,11 +175,14 @@ fn carve_ellipsoid(
                 if cur == bedrock || cur == water {
                     continue;
                 }
+                let fill = if wy <= -54 { lava } else { air };
+                if cur == fill {
+                    continue;
+                }
                 // Protect water ceiling above caves
                 if chunk.get_block_state(lx as usize, wy + 1, lz as usize) == water {
                     continue;
                 }
-                let fill = if wy <= -54 { lava } else { air };
                 chunk.set_block_state_raw(lx as usize, wy, lz as usize, fill);
             }
         }

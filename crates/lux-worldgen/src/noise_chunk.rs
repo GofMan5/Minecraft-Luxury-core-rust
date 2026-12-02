@@ -157,21 +157,21 @@ impl NoiseWorldGenerator {
             }
         }
 
-        // 3. Trilinearly interpolate & fill blocks + surface rules
+        // 3. Trilinearly interpolate cell-by-cell with conservative uniform-cell fast paths
         let mut blocks = vec![BlockMaterialRole::Air; 16 * 16 * height];
-        for lx in 0..16 {
-            let cx = lx / cw;
-            let fx = (lx % cw) as f64 / (cw as f64);
-            for lz in 0..16 {
-                let cz = lz / cw;
-                let fz = (lz % cw) as f64 / (cw as f64);
-                let biome = biome_cols[(lx / 4) * 4 + (lz / 4)];
-                let col_base = (lx * 16 + lz) * height;
+        let max_wy = min_y + height as i32 - 1;
+        let sea_level = self.settings.sea_level;
+        let cell_cols = 16 / cw;
+        let cell_rows = height / ch;
 
-                for iy in 0..height {
-                    let cy = iy / ch;
-                    let fy = (iy % ch) as f64 / (ch as f64);
-                    let wy = min_y + iy as i32;
+        for cx in 0..cell_cols {
+            let lx0 = cx * cw;
+            for cz in 0..cell_cols {
+                let lz0 = cz * cw;
+                for cy in 0..cell_rows {
+                    let iy0 = cy * ch;
+                    let wy0 = min_y + iy0 as i32;
+                    let wy1 = wy0 + ch as i32 - 1;
 
                     let d000 = grid[(cx * nz + cz) * ny + cy];
                     let d100 = grid[((cx + 1) * nz + cz) * ny + cy];
@@ -182,57 +182,124 @@ impl NoiseWorldGenerator {
                     let d011 = grid[(cx * nz + (cz + 1)) * ny + cy + 1];
                     let d111 = grid[((cx + 1) * nz + (cz + 1)) * ny + cy + 1];
 
-                    let density =
-                        lerp3_f64(fx, fy, fz, d000, d100, d010, d110, d001, d101, d011, d111);
+                    let min_d = d000
+                        .min(d100)
+                        .min(d010)
+                        .min(d110)
+                        .min(d001)
+                        .min(d101)
+                        .min(d011)
+                        .min(d111);
+                    let max_d = d000
+                        .max(d100)
+                        .max(d010)
+                        .max(d110)
+                        .max(d001)
+                        .max(d101)
+                        .max(d011)
+                        .max(d111);
 
-                    let role = if wy <= min_y
-                        || (self.dim == DimensionKind::Nether && wy >= min_y + height as i32 - 1)
-                    {
-                        if self.dim == DimensionKind::End {
-                            if density > 0.0 {
-                                BlockMaterialRole::EndStone
-                            } else {
-                                BlockMaterialRole::Air
+                    let interior_y =
+                        wy0 > min_y && (self.dim != DimensionKind::Nether || wy1 < max_wy);
+                    if interior_y && max_d <= -1e-9 && wy0 > sea_level {
+                        // Entire 4x8x4 cell above sea level is strictly air (pre-zeroed in `blocks`).
+                        continue;
+                    }
+                    if interior_y && min_d > 1e-9 {
+                        let solid_role = match self.dim {
+                            DimensionKind::Overworld if wy1 < 0 => {
+                                Some(BlockMaterialRole::Deepslate)
                             }
-                        } else {
-                            BlockMaterialRole::Bedrock
-                        }
-                    } else if density > 0.0 {
-                        match self.dim {
-                            DimensionKind::Overworld => {
-                                if wy < 0 {
-                                    BlockMaterialRole::Deepslate
-                                } else {
-                                    BlockMaterialRole::Stone
+                            DimensionKind::Overworld if wy0 >= 0 => Some(BlockMaterialRole::Stone),
+                            DimensionKind::End => Some(BlockMaterialRole::EndStone),
+                            _ => None,
+                        };
+                        if let Some(fill_role) = solid_role {
+                            for dx in 0..cw {
+                                for dz in 0..cw {
+                                    let base = ((lx0 + dx) * 16 + (lz0 + dz)) * height + iy0;
+                                    blocks[base..base + ch].fill(fill_role);
                                 }
                             }
-                            DimensionKind::Nether => {
-                                if biome == "minecraft:soul_sand_valley" {
-                                    BlockMaterialRole::SoulSand
+                            continue;
+                        }
+                    }
+
+                    for dx in 0..cw {
+                        let lx = lx0 + dx;
+                        let fx = dx as f64 / (cw as f64);
+                        for dz in 0..cw {
+                            let lz = lz0 + dz;
+                            let fz = dz as f64 / (cw as f64);
+                            let biome = biome_cols[(lx / 4) * 4 + (lz / 4)];
+                            let col_base = (lx * 16 + lz) * height;
+                            for dy in 0..ch {
+                                let iy = iy0 + dy;
+                                let fy = dy as f64 / (ch as f64);
+                                let wy = min_y + iy as i32;
+
+                                let density = lerp3_f64(
+                                    fx, fy, fz, d000, d100, d010, d110, d001, d101, d011, d111,
+                                );
+
+                                let role = if wy <= min_y
+                                    || (self.dim == DimensionKind::Nether && wy >= max_wy)
+                                {
+                                    if self.dim == DimensionKind::End {
+                                        if density > 0.0 {
+                                            BlockMaterialRole::EndStone
+                                        } else {
+                                            BlockMaterialRole::Air
+                                        }
+                                    } else {
+                                        BlockMaterialRole::Bedrock
+                                    }
+                                } else if density > 0.0 {
+                                    match self.dim {
+                                        DimensionKind::Overworld => {
+                                            if wy < 0 {
+                                                BlockMaterialRole::Deepslate
+                                            } else {
+                                                BlockMaterialRole::Stone
+                                            }
+                                        }
+                                        DimensionKind::Nether => {
+                                            if biome == "minecraft:soul_sand_valley" {
+                                                BlockMaterialRole::SoulSand
+                                            } else {
+                                                BlockMaterialRole::Netherrack
+                                            }
+                                        }
+                                        DimensionKind::End => BlockMaterialRole::EndStone,
+                                    }
+                                } else if wy <= sea_level {
+                                    match self.dim {
+                                        DimensionKind::Overworld => BlockMaterialRole::Water,
+                                        DimensionKind::Nether => BlockMaterialRole::Lava,
+                                        DimensionKind::End => BlockMaterialRole::Air,
+                                    }
+                                } else if self.dim == DimensionKind::Overworld && wy <= -54 {
+                                    BlockMaterialRole::Lava
                                 } else {
-                                    BlockMaterialRole::Netherrack
-                                }
+                                    BlockMaterialRole::Air
+                                };
+                                blocks[col_base + iy] = role;
                             }
-                            DimensionKind::End => BlockMaterialRole::EndStone,
                         }
-                    } else if wy <= self.settings.sea_level {
-                        match self.dim {
-                            DimensionKind::Overworld => BlockMaterialRole::Water,
-                            DimensionKind::Nether => BlockMaterialRole::Lava,
-                            DimensionKind::End => BlockMaterialRole::Air,
-                        }
-                    } else if self.dim == DimensionKind::Overworld && wy <= -54 {
-                        BlockMaterialRole::Lava
-                    } else {
-                        BlockMaterialRole::Air
-                    };
-                    blocks[col_base + iy] = role;
+                    }
                 }
+            }
+        }
 
-                // Surface top-down pass (Overworld grass/dirt/sand/snow)
-                if self.dim == DimensionKind::Overworld {
+        // Surface top-down pass (Overworld grass/dirt/sand/snow — only applies at `wy >= sea_level - 2`)
+        if self.dim == DimensionKind::Overworld {
+            let iy_min_surface = (sea_level - 2 - min_y).max(0) as usize;
+            for lx in 0..16 {
+                for lz in 0..16 {
+                    let biome = biome_cols[(lx / 4) * 4 + (lz / 4)];
+                    let col_base = (lx * 16 + lz) * height;
                     let mut depth_below_air = 0i32;
-                    for iy in (0..height).rev() {
+                    for iy in (iy_min_surface..height).rev() {
                         let role = blocks[col_base + iy];
                         if role == BlockMaterialRole::Air {
                             depth_below_air = 0;
@@ -248,7 +315,7 @@ impl NoiseWorldGenerator {
                         ) {
                             depth_below_air += 1;
                             let wy = min_y + iy as i32;
-                            if wy >= self.settings.sea_level - 2 && depth_below_air <= 4 {
+                            if depth_below_air <= 4 {
                                 blocks[col_base + iy] = match biome {
                                     "minecraft:desert" | "minecraft:beach" => {
                                         if depth_below_air <= 3 {
@@ -267,7 +334,7 @@ impl NoiseWorldGenerator {
                                         }
                                     }
                                     _ => {
-                                        if depth_below_air == 1 && wy >= self.settings.sea_level {
+                                        if depth_below_air == 1 && wy >= sea_level {
                                             BlockMaterialRole::GrassBlock
                                         } else {
                                             BlockMaterialRole::Dirt
